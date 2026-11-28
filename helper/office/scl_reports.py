@@ -15,6 +15,7 @@ from helper.diagram.scl_report3.report import render_r3_visuals
 from helper.diagram.scl_report5 import render_r5_scores_chart
 from helper.office.word_helper import (
     generate_fifth_report_documents,
+    generate_sixth_report_documents,
     generate_forth_report_documents,
     generate_third_report_documents,
 )
@@ -186,6 +187,15 @@ def _format_report3_dynamic_scores(replacements: Mapping[str, Any]) -> dict[str,
         if not _REPORT3_SCORE_NUMBER_RE.fullmatch(score):
             raise ValueError(f"Invalid dynamic Report3 score for {key}: {value!r}")
         formatted[key] = score.translate(_PERSIAN_SCORE_TRANSLATION)
+    return formatted
+
+
+def _format_report5_dynamic_scores(replacements: Mapping[str, Any]) -> dict[str, Any]:
+    """Show Report5 out-of-10 scores in Persian digits, matching the chart labels (6.0 -> ۶)."""
+    formatted = _format_report3_dynamic_scores(replacements)
+    for key, value in formatted.items():
+        if key.endswith("scorefast") and str(value).endswith("٫۰"):
+            formatted[key] = str(value)[:-2]
     return formatted
 
 
@@ -383,7 +393,7 @@ def _report5_renderer(context: SCLReportContext, output_dir: Path, assets_dir: P
     )
     generate_fifth_report_documents(
         user_directory=output_dir,
-        user_report_info=dict(context.report5_user_info),
+        user_report_info=_format_report5_dynamic_scores(context.report5_user_info),
         image_names=["image2.png"],
         user_report_pictures=[chart],
         phone=context.student.phone,
@@ -393,10 +403,23 @@ def _report5_renderer(context: SCLReportContext, output_dir: Path, assets_dir: P
     return output_dir / "Report5.pdf"
 
 
+def _report6_renderer(context: SCLReportContext, output_dir: Path, assets_dir: Path) -> Path:
+    # Report6 worksheets use the same per-factor level blocks as Report5.
+    generate_sixth_report_documents(
+        user_directory=output_dir,
+        user_report_info=_format_report5_dynamic_scores(context.report5_user_info),
+        phone=context.student.phone,
+        needed=list(context.report5_needed),
+        unneeded=list(context.report5_unneeded),
+    )
+    return output_dir / "Report6.pdf"
+
+
 SCL_REPORT_REGISTRY: Mapping[str, SCLReportSpec] = MappingProxyType({
     "report3": SCLReportSpec("report3", "Report3.pdf", True, _report3_renderer),
     "report4": SCLReportSpec("report4", "Report4.pdf", True, _report4_renderer),
     "report5": SCLReportSpec("report5", "Report5.pdf", True, _report5_renderer),
+    "report6": SCLReportSpec("report6", "Report6.pdf", True, _report6_renderer),
 })
 
 
@@ -456,6 +479,7 @@ def render_scl_report_set(context: SCLReportContext, output_dir: Path | str) -> 
     active_specs = [SCL_REPORT_REGISTRY["report3"], SCL_REPORT_REGISTRY["report4"]]
     if context.report5_categories and context.report5_values:
         active_specs.append(SCL_REPORT_REGISTRY["report5"])
+        active_specs.append(SCL_REPORT_REGISTRY["report6"])
 
     staged_outputs = []
     with tempfile.TemporaryDirectory(prefix="scl-report-job-", dir=output_dir) as temporary:

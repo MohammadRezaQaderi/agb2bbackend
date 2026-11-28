@@ -82,7 +82,15 @@ ADVISOR_REPORTS = {
             "download_action": "get_scl_third_pdf",
             "file_name": "Report5.pdf",
             "download_name": "اجمالی.pdf",
-        }
+        },
+        {
+            "id": "scl-fourth-report",
+            "title": "کاربرگ‌ها (ویژه مشاور)",
+            "icon": "advisor",
+            "download_action": "get_scl_fourth_pdf",
+            "file_name": "Report6.pdf",
+            "download_name": "کاربرگ‌ها.pdf",
+        },
     ],
 }
 

@@ -14,14 +14,22 @@ from typing import Iterable, List, Mapping, Sequence, Tuple
 import config
 from lxml import etree
 from PIL import Image, ImageOps
-from config import REPORT1_TEMPLATE_PATH, REPORT2_TEMPLATE_PATH, REPORT3_TEMPLATE_PATH, REPORT5_TEMPLATE_PATH
+from config import (
+    REPORT1_TEMPLATE_PATH,
+    REPORT2_TEMPLATE_PATH,
+    REPORT3_TEMPLATE_PATH,
+    REPORT5_TEMPLATE_PATH,
+    REPORT6_TEMPLATE_PATH,
+)
 
 # Template locations (config-driven)
 REPORT1_TEMPLATE = Path(REPORT1_TEMPLATE_PATH)
 REPORT2_TEMPLATE = Path(REPORT2_TEMPLATE_PATH)
 REPORT3_TEMPLATE = Path(REPORT3_TEMPLATE_PATH)
 REPORT5_TEMPLATE = Path(REPORT5_TEMPLATE_PATH)
-DONT_REMOVE = ["Report1.pdf", "Report2.pdf", "Report3.pdf", "Report4.pdf", "Report5.pdf", "labels.json",
+REPORT6_TEMPLATE = Path(REPORT6_TEMPLATE_PATH)
+DONT_REMOVE = ["Report1.pdf", "Report2.pdf", "Report3.pdf", "Report4.pdf", "Report5.pdf", "Report6.pdf",
+               "labels.json",
                "user_info.json", "report_text_replacements.json", "scl_calc_data.json"]
 FIRST_REPORT_GRAPHIC_EFFECTS = (
     '<effectLst><outerShdw blurRad="107950" dist="12700" dir="5400000" algn="ctr"><srgbClr val="000000"/></outerShdw></effectLst>',
@@ -1502,6 +1510,51 @@ def generate_forth_report_documents(
         raise RuntimeError(f"Failed to generate SCL Report4 study-skills documents: {exc}") from exc
 
 
+def _generate_scl_level_report_documents(
+        template: Path,
+        report_name: str,
+        user_directory: Path | str,
+        user_report_info: dict,
+        phone: str,
+        needed: list[str],
+        unneeded: list[str],
+        image_replacements: Sequence[Tuple[str, Path | str]] = (),
+) -> None:
+    """Fill an SCL level-based template (Report5/Report6): names, level blocks, images."""
+    folder_word = Path(user_directory) / f"Tree{report_name}"
+    unzip_word_file(template, folder_word)
+
+    tree_path = folder_word / "word"
+    tree = load_xml_file(tree_path / "document.xml")
+
+    if image_replacements:
+        replace_images_in_word_folder(
+            folder_word,
+            [old for old, _ in image_replacements],
+            [new for _, new in image_replacements],
+        )
+
+    replace_texts_in_headers(
+        folder_word,
+        ["studentname", "instname", "conname"],
+        [user_report_info.get(key, "") for key in ("studentname", "instname", "conname")],
+    )
+    # Keep only the block for the student's level in each factor (<prefix>fast1..4).
+    tree = remove_labeled_texts(tree, unneeded, needed)
+    # Cover tokens such as "#name" are split across runs in the templates, so
+    # use the run-spanning SCL replacer.
+    tree = _replace_scl_report3_text_tokens(
+        tree, {str(key): str(value) for key, value in user_report_info.items()}
+    )
+    save_xml_to_file(tree, tree_path / "document.xml")
+
+    destination_docx = Path(user_directory) / f"{report_name}{phone}.docx"
+    destination_pdf = Path(user_directory) / f"{report_name}.pdf"
+    zip_word_folder(folder_word, destination_docx)
+    convert_docx_to_pdf(destination_docx, destination_pdf)
+    remove_unneeded_files(user_directory, DONT_REMOVE)
+
+
 def generate_fifth_report_documents(
         user_directory: Path | str,
         user_report_info: dict,
@@ -1512,53 +1565,42 @@ def generate_fifth_report_documents(
         unneeded: list[str],
         image_replacements: Sequence[Tuple[str, Path | str]] = (),
 ) -> None:
-    """Generate fifth report docx/pdf with bar chart and provided data."""
+    """Generate the SCL counselor summary (Report5) with its score chart."""
     try:
-        folder_word = Path(user_directory) / "Tree5"
-        unzip_word_file(REPORT5_TEMPLATE, folder_word)
-
-        tree_path = folder_word / "word"
-        tree = load_xml_file(tree_path / "document.xml")
-
-        # Replace images in word folder
-        replace_images_in_word_folder(folder_word, image_names, user_report_pictures)
-
-        # Replace additional images if provided (e.g., logo)
-        if image_replacements:
-            old_image_files = [old_img for old_img, _ in image_replacements]
-            new_image_files = [new_img for _, new_img in image_replacements]
-            replace_images_in_word_folder(folder_word, old_image_files, new_image_files)
-
-        # Prepare tag names and values for text replacement
-        tag_names = [f"{key}" for key in user_report_info.keys()]
-        tag_values = [str(value) for value in user_report_info.values()]
-
-        # Handle header replacements (studentname, instname, conname)
-        header_tags = ["studentname", "instname", "conname"]
-        header_values = [
-            user_report_info.get("studentname", ""),
-            user_report_info.get("instname", ""),
-            user_report_info.get("conname", "")
-        ]
-
-        # Replace in headers
-        replace_texts_in_headers(
-            folder_word, header_tags, header_values
+        _generate_scl_level_report_documents(
+            REPORT5_TEMPLATE,
+            "Report5",
+            user_directory,
+            user_report_info,
+            phone,
+            needed,
+            unneeded,
+            [*zip(image_names, user_report_pictures), *image_replacements],
         )
-        tree = remove_labeled_texts(tree, unneeded, needed)
-
-        # Replace texts in document body
-        tree = replace_texts(tree, tag_names, tag_values)
-
-        save_xml_to_file(tree, tree_path / "document.xml")
-
-        destination_docx = Path(user_directory) / f"Report5{phone}.docx"
-        destination_pdf = Path(user_directory) / "Report5.pdf"
-        zip_word_folder(folder_word, destination_docx)
-        convert_docx_to_pdf(destination_docx, destination_pdf)
-        remove_unneeded_files(user_directory, DONT_REMOVE)
     except Exception as exc:
         raise RuntimeError(f"Failed to generate fifth report documents: {exc}") from exc
+
+
+def generate_sixth_report_documents(
+        user_directory: Path | str,
+        user_report_info: dict,
+        phone: str,
+        needed: list[str],
+        unneeded: list[str],
+) -> None:
+    """Generate the SCL four-week worksheets (Report6) for the student's levels."""
+    try:
+        _generate_scl_level_report_documents(
+            REPORT6_TEMPLATE,
+            "Report6",
+            user_directory,
+            user_report_info,
+            phone,
+            needed,
+            unneeded,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Failed to generate sixth report documents: {exc}") from exc
 
 
 # Backwards compatibility aliases
