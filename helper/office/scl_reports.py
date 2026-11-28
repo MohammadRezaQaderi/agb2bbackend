@@ -69,6 +69,29 @@ class SCLReportContext:
     active_ocd_count_asset: str | None
 
 
+# One student-facing name per severity level, matching the wording of the SCL
+# DOCX templates and the supplied chart sources (نرمال / خفیف / متوسط / شدید).
+# Band boundaries are identical to the legacy get_statefast_value: 0–1, 1–2, 2–3, 3+.
+SCL_LEVEL_NAMES: tuple[str, ...] = ("نرمال", "خفیف", "متوسط", "شدید")
+
+
+def scl_level_index(value: float) -> int:
+    """Return the 0-based severity band (0=normal … 3=severe) for a 0–4 factor score."""
+    value = max(0.0, float(value))
+    if value < 1:
+        return 0
+    if value < 2:
+        return 1
+    if value < 3:
+        return 2
+    return 3
+
+
+def scl_level_name(value: float) -> str:
+    """Return the student-facing severity name used across every SCL report."""
+    return SCL_LEVEL_NAMES[scl_level_index(value)]
+
+
 def make_scl_report_context(**values: Any) -> SCLReportContext:
     """Freeze mutable scheduler values at the scoring/rendering boundary."""
     for name in (

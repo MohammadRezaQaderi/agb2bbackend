@@ -36,7 +36,7 @@ from helper.quiz.runtime_provider import resolve_attempt_runtime
 from helper.office.excel_helper import compute_brain_info
 from quiz_packages.ag.legacy_v1.reports import *
 from quiz_packages.scl.legacy_v1.report_bookmarks import CALC_DATA, COLOR_TAGS, USER_TAGS_INFO
-from quiz_packages.scl.legacy_v1.reports import get_interfast_value, get_report_text, get_statefast_value
+from quiz_packages.scl.legacy_v1.reports import get_interfast_value, get_report_text
 from quiz_packages.scl.legacy_v1.scoring import bookmark_scl_object
 from helper.office.word_helper import (
     generate_first_report_documents,
@@ -47,6 +47,7 @@ from helper.office.scl_reports import (
     SCL_REPORT3_HIDDEN_MARKER_REPLACEMENTS,
     make_scl_report_context,
     render_scl_report_set,
+    scl_level_name,
     select_scl_report3_media,
     select_scl_score_image_name,
 )
@@ -1002,7 +1003,7 @@ class AGReportScheduler:
                 if not prefix:
                     continue
                 value = scl_calc_data[key]
-                state = get_statefast_value(value)
+                state = scl_level_name(value)
                 priority = get_interfast_value(value)
                 severity_states[key] = state
                 priorities[key] = priority
@@ -1050,7 +1051,7 @@ class AGReportScheduler:
                 if not prefix:
                     continue
                 value = scl_calc_data[key]
-                report5_text_replacements[f"{prefix}statefast"] = get_statefast_value(value)
+                report5_text_replacements[f"{prefix}statefast"] = scl_level_name(value)
                 report5_text_replacements[f"{prefix}interfast"] = get_interfast_value(value)
                 report5_text_replacements[f"{prefix}scorefast"] = str(round_to_quarter(value * 2.5))
                 fast_labels = [f"{prefix}fast{index}" for index in range(1, 5)]

@@ -39,11 +39,12 @@ R3_FACTOR_KEY_MAP: Mapping[str, tuple[str, str]] = MappingProxyType({
     "truma": ("truma", "ptsd"),
 })
 
+# Chart level (1–4) for each shared SCL severity name (see scl_reports.SCL_LEVEL_NAMES).
 R3_STATE_LEVELS = MappingProxyType({
     "نرمال": 1,
-    "نیازمند توجه": 2,
-    "نگران کننده": 3,
-    "بحرانی": 4,
+    "خفیف": 2,
+    "متوسط": 3,
+    "شدید": 4,
 })
 
 R3_LAYER_CALC_KEYS = MappingProxyType({
@@ -99,12 +100,12 @@ def order_r3_layer_factor_ids(keys, factor_scores: Mapping[str, float]) -> tuple
     return tuple(key for _, key, _ in available)
 
 def build_r3_chart_scores(context) -> dict[str, dict[str, int | float]]:
-    """Convert existing 0–4 SCL values to the chart's 0–100 and 1–4 contract.
+    """Convert existing 0–4 SCL values to the chart's out-of-10 and 1–4 contract.
 
-    R3's displayed score is the already-computed out-of-10 ``scorefast`` value.
-    Multiplying that presentation value by ten produces the chart's 0–100 scale.
-    Severity levels come from the existing severity-state calculation, retaining
-    its exact 0/1/2/3 boundaries.
+    R3's displayed score is the already-computed out-of-10 ``scorefast`` value,
+    so the overview chart shows exactly the number printed in the report text
+    and roadmaps. Severity levels come from the shared severity names, retaining
+    the exact 0/1/2/3 boundaries.
     """
     expected_calc_keys = {calc_key for calc_key, _ in R3_FACTOR_KEY_MAP.values()}
     missing = expected_calc_keys - set(context.factor_scores)
@@ -123,17 +124,17 @@ def build_r3_chart_scores(context) -> dict[str, dict[str, int | float]]:
         if score10 is None:
             raise ValueError(f"Missing Report3 out-of-10 score for {calc_key}")
         try:
-            score100 = float(score10) * 10
+            score = float(score10)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid Report3 out-of-10 score for {calc_key}: {score10!r}") from exc
-        if not 0 <= score100 <= 100:
-            raise ValueError(f"R3 presentation score outside 0–100 range: {calc_key}={score100}")
-        scores[chart_key] = {"score": score100, "level": R3_STATE_LEVELS[state]}
+        if not 0 <= score <= 10:
+            raise ValueError(f"R3 presentation score outside 0–10 range: {calc_key}={score}")
+        scores[chart_key] = {"score": score, "level": R3_STATE_LEVELS[state]}
     return scores
 
 
 def build_r3_overview_svg(context) -> str:
-    svg = chart_overview.chart(build_r3_chart_scores(context), vmax=100, thresholds=[0.25, 0.5, 0.75])
+    svg = chart_overview.chart(build_r3_chart_scores(context), vmax=10, thresholds=[0.25, 0.5, 0.75])
     root = etree.fromstring(svg.encode("utf-8"))
     view_box = [float(value) for value in root.get("viewBox", "0 0 180 0").split()]
     if len(view_box) != 4 or view_box[3] <= 0:
@@ -142,7 +143,7 @@ def build_r3_overview_svg(context) -> str:
     root.set("height", f"{height + 7:g}mm")
     root.set("viewBox", f"0 0 {width:g} {height + 7:g}")
     root.append(etree.fromstring(text(
-        width / 2, height + 5, "نمره نرمال‌شده روی مقیاس ۰ تا ۱۰۰", size=3.4,
+        width / 2, height + 5, "نمره هر عامل از ۱۰", size=3.4,
         fill="#6B7280", anchor="middle",
     ).encode("utf-8")))
     return etree.tostring(root, encoding="unicode")
