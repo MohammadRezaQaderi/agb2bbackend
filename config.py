@@ -73,7 +73,7 @@ SCL_ASSET_DIR = Path(_env("AG_SCL_ASSET_DIR", PICS_WORD_SCL_DIR))
 # Keep the legacy exported name and AG_REPORT3_TEMPLATE_PATH override intact.
 REPORT3_TEMPLATE_PATH = SCL_REPORT3_TEMPLATE_PATH
 REPORT5_TEMPLATE_PATH = Path(
-    _env("AG_REPORT5_TEMPLATE_PATH", str(Path(BASE_PATH) / "FileAG" / "Report5.docx"))
+    _env("AG_REPORT5_TEMPLATE_PATH", str(SCL_TEMPLATE_DIR / "Report5.docx"))
 )
 OCD_TEMPLATE_PATH = Path(
     _env("AG_OCD_TEMPLATE_PATH", str(Path(BASE_PATH) / "FileAG" / "ocd.docx"))

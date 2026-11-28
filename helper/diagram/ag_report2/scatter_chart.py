@@ -91,6 +91,9 @@ def render_scatter_chart(items, branches=None, label_top=4, width=1600, height=1
     s.append(f'<rect x="{left + 8}" y="{_n(ty - 42)}" width="100" height="36" rx="18" fill="#FFFFFF" stroke="#C5C9DD" stroke-width="2"/>')
     s.append(f'<text x="{left + 58}" y="{_n(ty - 16)}" text-anchor="middle" font-size="22" font-weight="bold" fill="{INK}">صفر</text>')
     pts = []
+    pops = [max(0.0, float(d.get("popularity", 0) or 0)) for d in items if d["branch"] in bidx]
+    pop_max = max(pops, default=0.0)
+    r_min, r_max = W * 0.006, W * 0.0175
     for d in items:
         if d["branch"] not in bidx:
             continue
@@ -98,10 +101,10 @@ def render_scatter_chart(items, branches=None, label_top=4, width=1600, height=1
         col = branches[i][1]
         cx = right - col_w * i - col_w / 2 + _jit(d["name"] + d["branch"]) * col_w * 0.33
         cy = y(d["fit"])
-        # The legacy Matplotlib plot passed Ratio as marker area (points²).
-        # With this 1600-unit, 6.25-inch drawing, 2*sqrt(Ratio) preserves
-        # approximately the same displayed circle area without changing Ratio.
-        rr = 2 * math.sqrt(max(0.0, float(d.get("popularity", 0) or 0)))
+        # Circle area tracks Ratio relative to the most popular field, so the
+        # largest circle is always clearly visible regardless of Ratio's scale.
+        pop = max(0.0, float(d.get("popularity", 0) or 0))
+        rr = r_min + (r_max - r_min) * (math.sqrt(pop / pop_max) if pop_max > 0 else 0)
         pts.append((rr, cx, cy, col, d))
     for rr, cx, cy, col, d in sorted(pts, key=lambda p: -p[0]):
         s.append(f'<circle cx="{_n(cx)}" cy="{_n(cy)}" r="{_n(rr)}" fill="{col}" fill-opacity="0.45" stroke="{col}" stroke-width="3"/>')

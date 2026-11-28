@@ -1091,6 +1091,9 @@ class AGReportScheduler:
             )
             report5_user_info = {
                 **user_info,
+                "#name": student_name,
+                "#con_name": consultant_name,
+                "#inst_name": institute_name,
                 **other_report_text_replacements,
                 **report5_text_replacements,
             }

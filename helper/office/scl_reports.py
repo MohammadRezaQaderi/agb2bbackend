@@ -11,8 +11,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
-from helper.diagram import bar
 from helper.diagram.scl_report3.report import render_r3_visuals
+from helper.diagram.scl_report5 import render_r5_scores_chart
 from helper.office.word_helper import (
     generate_fifth_report_documents,
     generate_forth_report_documents,
@@ -163,8 +163,9 @@ SCL_REPORT3_OCD_SUBTYPE_TARGETS = MappingProxyType({
 })
 
 # The bottom illustration slots are explicitly associated with the DOCX labels:
-# right-to-left Normal, Mild, Moderate, Severe. Count selection is computed only
-# from active subtype scores; it is not derived from the overall OCD severity.
+# right-to-left Normal, Mild, Moderate, Severe (slot 1..4). Like every other
+# factor page, the highlighted slot follows the overall OCD severity level so it
+# always matches the "وضعیت شما" text printed beneath it.
 SCL_REPORT3_OCD_COUNT_ASSETS = MappingProxyType({
     1: "ocd11.png", 2: "ocd22.png", 3: "ocd33.png", 4: "ocd44.png",
 })
@@ -191,30 +192,22 @@ def _format_report3_dynamic_scores(replacements: Mapping[str, Any]) -> dict[str,
 def report3_ocd_media_for_active_subtypes(
         active_subtypes: tuple[str, ...], count_asset: str | None,
 ) -> tuple[tuple[str, str], ...]:
-    """Return explicit subtype/count artwork targets from the shared calculation."""
+    """Return subtype artwork targets plus the severity-level illustration."""
     if len(set(active_subtypes)) != len(active_subtypes):
         raise ValueError("Report3 active OCD subtype list contains duplicates")
     unknown = set(active_subtypes) - set(SCL_REPORT3_OCD_SUBTYPE_TARGETS)
     if unknown:
         raise ValueError(f"Unknown active SCL OCD subtypes: {sorted(unknown)}")
 
-    active_count = len(active_subtypes)
-    expected_asset = SCL_REPORT3_OCD_COUNT_ASSETS.get(active_count)
-    if count_asset != expected_asset:
-        raise ValueError(
-            "Report3 OCD count asset does not match active subtype count: "
-            f"count={active_count}, expected={expected_asset!r}, received={count_asset!r}"
-        )
-
     media = [
         (SCL_REPORT3_OCD_SUBTYPE_TARGETS[subtype], f"{subtype}.png")
         for subtype in active_subtypes
     ]
-    if active_count:
-        target = SCL_REPORT3_OCD_COUNT_TARGETS.get(active_count)
-        if target is None or expected_asset is None:
-            raise ValueError(f"No Report3 OCD count illustration mapping for count {active_count}")
-        media.append((target, expected_asset))
+    if count_asset is not None:
+        slot = next((k for k, v in SCL_REPORT3_OCD_COUNT_ASSETS.items() if v == count_asset), None)
+        if slot is None:
+            raise ValueError(f"Unknown Report3 OCD level illustration: {count_asset!r}")
+        media.append((SCL_REPORT3_OCD_COUNT_TARGETS[slot], count_asset))
     return tuple(media)
 
 SCL_REPORT3_HIDDEN_MARKER_REPLACEMENTS = MappingProxyType({
@@ -242,7 +235,10 @@ def select_scl_report3_media(
             count = bookmark_scl_object[subtype]["count"]
             subtype_scores[subtype] = float(ocd_labels.get(subtype, 0)) / count
     active_subtypes = tuple(key for key, value in subtype_scores.items() if value > 2)
-    count_asset = SCL_REPORT3_OCD_COUNT_ASSETS.get(len(active_subtypes))
+    count_asset = (
+        SCL_REPORT3_OCD_COUNT_ASSETS[scl_level_index(factor_scores["ocd"]) + 1]
+        if "ocd" in factor_scores else None
+    )
 
     for factor, choices in SCL_REPORT3_IMAGE_MAP.items():
         if factor not in factor_scores:
@@ -378,32 +374,19 @@ def _report4_renderer(context: SCLReportContext, output_dir: Path, assets_dir: P
 def _report5_renderer(context: SCLReportContext, output_dir: Path, assets_dir: Path) -> Path:
     if not context.report5_categories or not context.report5_values:
         raise ValueError("Report5 renderer requires chart categories and values")
-    chart_prefix = bar.create_bar_chart(
-        categories=list(context.report5_categories),
-        title="ﯽﺘﺧﺎﻨﺸﻧﺍﻭﺭ ﻞﻣﺍﻮﻋ ﯼﻪﺴﯾﺎﻘﻣ ﺭﺍﺩﻮﻤﻧ",
-        values=list(context.report5_values),
-        colors=list(context.report5_colors),
-        rotation=45,
-        size=8,
-        path=assets_dir,
-        filename="image1",
+    # image2.png is the template's score-chart frame (sized for chart_scores' aspect).
+    chart = render_r5_scores_chart(
+        context.factor_scores,
+        context.severity_states,
+        context.report5_user_info,
+        Path(assets_dir) / "report5_scores_chart.png",
     )
-    chart = Path(f"{chart_prefix}.png")
-    if not chart.is_file():
-        raise FileNotFoundError(f"SCL Report5 overview chart was not created: {chart}")
-    images = [("image4.png", chart)]
-    if context.student.logo_path:
-        logo = Path(context.student.logo_path)
-        if not logo.is_file():
-            raise FileNotFoundError(f"SCL Report5 logo file is missing: {logo}")
-        images.append(("image21.png", logo))
     generate_fifth_report_documents(
         user_directory=output_dir,
         user_report_info=dict(context.report5_user_info),
-        image_names=["image4.png"],
+        image_names=["image2.png"],
         user_report_pictures=[chart],
         phone=context.student.phone,
-        image_replacements=images[1:],
         needed=list(context.report5_needed),
         unneeded=list(context.report5_unneeded),
     )
