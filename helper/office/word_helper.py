@@ -1,29 +1,35 @@
 import copy
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, Mapping, Sequence, Tuple
 
 import config
 from lxml import etree
-from PIL import Image
-from config import REPORT1_TEMPLATE_PATH, REPORT2_TEMPLATE_PATH, REPORT3_TEMPLATE_PATH, REPORT5_TEMPLATE_PATH, \
-    OCD_TEMPLATE_PATH, ANX_TEMPLATE_PATH, DEP_TEMPLATE_PATH
+from PIL import Image, ImageOps
+from config import (
+    REPORT1_TEMPLATE_PATH,
+    REPORT2_TEMPLATE_PATH,
+    REPORT3_TEMPLATE_PATH,
+    REPORT5_TEMPLATE_PATH,
+    REPORT6_TEMPLATE_PATH,
+)
 
 # Template locations (config-driven)
 REPORT1_TEMPLATE = Path(REPORT1_TEMPLATE_PATH)
 REPORT2_TEMPLATE = Path(REPORT2_TEMPLATE_PATH)
 REPORT3_TEMPLATE = Path(REPORT3_TEMPLATE_PATH)
 REPORT5_TEMPLATE = Path(REPORT5_TEMPLATE_PATH)
-OCD_TEMPLATE = Path(OCD_TEMPLATE_PATH)
-ANX_TEMPLATE = Path(ANX_TEMPLATE_PATH)
-DEP_TEMPLATE = Path(DEP_TEMPLATE_PATH)
-DONT_REMOVE = ["Report1.pdf", "Report2.pdf", "Report3.pdf", "Report4.pdf", "Report5.pdf", "labels.json",
+REPORT6_TEMPLATE = Path(REPORT6_TEMPLATE_PATH)
+DONT_REMOVE = ["Report1.pdf", "Report2.pdf", "Report3.pdf", "Report4.pdf", "Report5.pdf", "Report6.pdf",
+               "labels.json",
                "user_info.json", "report_text_replacements.json", "scl_calc_data.json"]
 FIRST_REPORT_GRAPHIC_EFFECTS = (
     '<effectLst><outerShdw blurRad="107950" dist="12700" dir="5400000" algn="ctr"><srgbClr val="000000"/></outerShdw></effectLst>',
@@ -249,47 +255,96 @@ def replace_texts_across_runs(
         xml_tree: etree.ElementTree,
         replacements: dict[str, str],
 ) -> etree.ElementTree:
-    """Replace paragraph text even when a Word token is split across styled runs."""
+    """Replace original paragraph tokens, including tokens split across Word runs."""
     if xml_tree is None:
         return xml_tree
 
     ordered = sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
     for paragraph in (node for node in xml_tree.iter() if get_xml_tag_without_ns(node.tag) == "p"):
         text_nodes = [node for node in paragraph.iter() if get_xml_tag_without_ns(node.tag) == "t"]
-        for old, replacement in ordered:
-            replacement = str(replacement).replace("\t", " ").replace("\r", " ").replace("\n", " ")
-            while text_nodes:
-                combined = "".join(node.text or "" for node in text_nodes)
-                start = combined.find(old)
-                if start < 0:
-                    break
-                end = start + len(old)
-                cursor = 0
-                start_index = end_index = 0
-                start_offset = end_offset = 0
-                for index, node in enumerate(text_nodes):
-                    node_text = node.text or ""
-                    node_end = cursor + len(node_text)
-                    if cursor <= start < node_end or (start == cursor and not node_text):
-                        start_index = index
-                        start_offset = start - cursor
-                    if cursor < end <= node_end:
-                        end_index = index
-                        end_offset = end - cursor
-                        break
-                    cursor = node_end
-
-                first_text = text_nodes[start_index].text or ""
-                if start_index == end_index:
-                    text_nodes[start_index].text = first_text[:start_offset] + replacement + first_text[end_offset:]
-                    continue
-
-                last_text = text_nodes[end_index].text or ""
-                text_nodes[start_index].text = first_text[:start_offset] + replacement
-                for index in range(start_index + 1, end_index):
-                    text_nodes[index].text = ""
-                text_nodes[end_index].text = last_text[end_offset:]
+        original = "".join(node.text or "" for node in text_nodes)
+        matches = _find_report1_text_token_spans(original, ordered)
+        for start, end, _, replacement in reversed(matches):
+            _replace_text_range(text_nodes, start, end, replacement)
     return xml_tree
+
+
+def _is_report1_word_char(char: str) -> bool:
+    return char == "_" or char.isalnum() or unicodedata.category(char).startswith("M")
+
+
+def _is_ascii_report1_placeholder(token: str) -> bool:
+    return (
+        token.startswith("#")
+        and len(token) > 1
+        and token[1].isascii()
+        and (token[1].isalpha() or token[1] == "_")
+    )
+
+
+def _find_report1_text_token_spans(
+        text: str,
+        ordered_replacements: Sequence[Tuple[str, str]],
+) -> list[Tuple[int, int, str, str]]:
+    """Find non-overlapping token occurrences in original text using word boundaries."""
+    matches = []
+    index = 0
+    while index < len(text):
+        match = None
+        for token, replacement in ordered_replacements:
+            if not token or not text.startswith(token, index):
+                continue
+            end = index + len(token)
+            if _is_report1_word_char(token[0]) and index and _is_report1_word_char(text[index - 1]):
+                continue
+            if end < len(text):
+                if _is_ascii_report1_placeholder(token):
+                    # ASCII-named placeholders can directly precede Persian prose
+                    # (e.g. #inst_nameنام); only ASCII identifier chars extend them.
+                    if text[end].isascii() and (text[end].isalnum() or text[end] == "_"):
+                        continue
+                elif _is_report1_word_char(token[-1]) and _is_report1_word_char(text[end]):
+                    continue
+            value = str(replacement).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+            match = (index, end, token, value)
+            break
+        if match is None:
+            index += 1
+        else:
+            matches.append(match)
+            index = match[1]
+    return matches
+
+
+def _replace_text_range(text_nodes: Sequence[etree._Element], start: int, end: int, replacement: str) -> None:
+    """Apply one original-text span while retaining existing Word run placement."""
+    cursor = 0
+    start_index = end_index = None
+    start_offset = end_offset = 0
+    for index, node in enumerate(text_nodes):
+        node_text = node.text or ""
+        node_end = cursor + len(node_text)
+        if start_index is None and (cursor <= start < node_end or (start == cursor and not node_text)):
+            start_index = index
+            start_offset = start - cursor
+        if cursor < end <= node_end:
+            end_index = index
+            end_offset = end - cursor
+            break
+        cursor = node_end
+
+    if start_index is None or end_index is None:
+        return
+    first_text = text_nodes[start_index].text or ""
+    if start_index == end_index:
+        text_nodes[start_index].text = first_text[:start_offset] + replacement + first_text[end_offset:]
+        return
+
+    last_text = text_nodes[end_index].text or ""
+    text_nodes[start_index].text = first_text[:start_offset] + replacement
+    for index in range(start_index + 1, end_index):
+        text_nodes[index].text = ""
+    text_nodes[end_index].text = last_text[end_offset:]
 
 
 def _polish_report1_question_mark_size(xml_tree: etree.ElementTree) -> None:
@@ -306,6 +361,19 @@ def _polish_report1_question_mark_size(xml_tree: etree.ElementTree) -> None:
         for size_tag in (f"{{{word_ns}}}sz", f"{{{word_ns}}}szCs"):
             for size in paragraph.iter(size_tag):
                 size.set(f"{{{word_ns}}}val", "30")
+
+
+def _find_unresolved_report1_tokens(text: str, replacement_keys: Iterable[str]) -> list[str]:
+    """Find unresolved original template markers, respecting Persian word boundaries."""
+    replacement_keys = {key for key in replacement_keys if key}
+    candidates = set(replacement_keys)
+    candidates.add("سلام")
+    candidates.update(re.findall(r"#[A-Za-z_][A-Za-z0-9_]*", text))
+    candidates.update(re.findall(r"#[\u0600-\u06FF][\w\u0600-\u06FF]*", text))
+    candidates.update(re.findall(r"سلا{2,}م", text))
+    ordered = [(token, "") for token in sorted(candidates, key=len, reverse=True)]
+    return sorted({token for _, _, token, _ in _find_report1_text_token_spans(text, ordered)
+                   if token not in replacement_keys})
 
 
 def remove_labeled_texts(xml_tree: etree.ElementTree, labels: list[str], excepts: list[str]):
@@ -374,6 +442,49 @@ def replace_images_in_word_folder(
     """Replace multiple images inside the docx media folder."""
     for old, new in zip(old_image_files, new_image_files):
         replace_image_in_word_folder(source_folder, old, new)
+
+
+def _replace_report2_logo(source_folder: Path | str, source_file: Path | str) -> None:
+    """Replace Report2's shared header logo while preserving its media aspect ratio."""
+    target = Path(source_folder) / "word" / "media" / "image15.jpeg"
+    if not target.is_file():
+        raise FileNotFoundError("DOCX media target does not exist: image15.jpeg")
+    with Image.open(target) as original:
+        target_size = original.size
+    with Image.open(source_file) as opened:
+        logo = ImageOps.exif_transpose(opened).convert("RGBA")
+    logo.thumbnail(target_size, Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", target_size, "white")
+    x = (target_size[0] - logo.width) // 2
+    y = (target_size[1] - logo.height) // 2
+    canvas.paste(logo, (x, y), logo.getchannel("A"))
+    canvas.save(target, format="JPEG", quality=95)
+
+
+def _replace_scl_report3_image(source_folder: Path | str, target_name: str, source_file: Path | str) -> None:
+    """Replace Report3 media without distorting the source image's aspect ratio."""
+    target = Path(source_folder) / "word" / "media" / target_name
+    source = Path(source_file)
+    if not target.is_file():
+        raise FileNotFoundError(f"SCL Report3 template media target is missing: {target_name}")
+    if not source.is_file():
+        raise FileNotFoundError(f"SCL Report3 replacement asset is missing: {source}")
+    with Image.open(target) as target_image:
+        target_size = target_image.size
+        target_format = target_image.format or target.suffix.lstrip(".").upper()
+        target_mode = target_image.mode
+    with Image.open(source) as opened:
+        replacement = ImageOps.exif_transpose(opened).convert("RGBA")
+    replacement.thumbnail(target_size, Image.Resampling.LANCZOS)
+    if target_mode == "RGBA":
+        canvas = Image.new("RGBA", target_size, (255, 255, 255, 0))
+        canvas.alpha_composite(replacement, ((target_size[0] - replacement.width) // 2,
+                                             (target_size[1] - replacement.height) // 2))
+    else:
+        canvas = Image.new("RGB", target_size, "white")
+        canvas.paste(replacement, ((target_size[0] - replacement.width) // 2,
+                                   (target_size[1] - replacement.height) // 2), replacement.getchannel("A"))
+    canvas.save(target, format=target_format)
 
 
 def _refresh_ids(row: etree._Element) -> None:
@@ -769,17 +880,16 @@ def generate_first_report_documents(
             xml_parts.extend((folder_word / "word").glob("footer*.xml"))
             for xml_part in xml_parts:
                 tree = load_xml_file(xml_part)
-                tree = replace_texts_across_runs(tree, replacements)
-                _polish_report1_question_mark_size(tree)
                 unresolved = []
                 for paragraph in (node for node in tree.iter() if get_xml_tag_without_ns(node.tag) == "p"):
                     text = "".join(
                         node.text or "" for node in paragraph.iter() if get_xml_tag_without_ns(node.tag) == "t"
                     )
-                    if "#" in text or "سلا" in text:
-                        unresolved.append(text)
+                    unresolved.extend(_find_unresolved_report1_tokens(text, replacements))
                 if unresolved:
                     raise ValueError(f"Unresolved AG Report 1 template tokens in {xml_part.name}: {unresolved[:3]}")
+                tree = replace_texts_across_runs(tree, replacements)
+                _polish_report1_question_mark_size(tree)
                 save_xml_to_file(tree, xml_part)
 
             destination_docx = Path(user_directory) / f"Report1{phone}.docx"
@@ -795,8 +905,8 @@ def generate_first_report_documents(
 
 def generate_second_report_documents(
         user_directory: Path | str,
-        fields_matched: Sequence,
-        fields_benchmark_name: Sequence,
+        fields_matched: Mapping[int, Sequence],
+        fields_benchmark_name: Mapping[int, Sequence],
         image_names: Sequence[str],
         user_report_pictures: Sequence[Path | str],
         tag_names: Sequence[str],
@@ -813,7 +923,11 @@ def generate_second_report_documents(
             folder_word = Path(temporary) / "docx"
             unzip_word_file(REPORT2_TEMPLATE, folder_word)
             tree_path = folder_word / "word"
-            replace_images_in_word_folder(folder_word, image_names, user_report_pictures)
+            for image_name, image_path in zip(image_names, user_report_pictures):
+                if image_name == "image15.jpeg":
+                    _replace_report2_logo(folder_word, image_path)
+                else:
+                    replace_image_in_word_folder(folder_word, image_name, image_path)
 
             replacements = {
                 key: _persianize_user_visible_numbers(value)
@@ -821,21 +935,36 @@ def generate_second_report_documents(
             }
             tree = replace_texts_across_runs(load_xml_file(tree_path / "document.xml"), replacements)
 
-            for index, _ in enumerate(fields_matched):
-                _insert_report2_table_values(
-                    tree,
-                    fields_benchmark_name[index][0][1],
-                    _persianize_table_values(fields_matched[index][0]),
-                    fields_benchmark_name[index][0][0],
+            if set(fields_matched) != set(fields_benchmark_name):
+                raise ValueError(
+                    "Report2 branch data/template mapping differs: "
+                    f"data={sorted(fields_matched)}, template={sorted(fields_benchmark_name)}"
                 )
-                other_fields = fields_benchmark_name[index][1][1]
-                _insert_report2_other_values(
+            for branch_id in sorted(fields_benchmark_name):
+                benchmark = fields_benchmark_name[branch_id]
+                recommended_fields = benchmark[0][1]
+                recommended_placeholder = recommended_fields[0]
+                if not _insert_report2_table_values(
+                    tree,
+                    recommended_fields,
+                    _persianize_table_values(fields_matched[branch_id][0]),
+                    recommended_placeholder,
+                ):
+                    raise ValueError(
+                        f"Report2 recommended-field table not found for BranchId {branch_id}: "
+                        f"{recommended_placeholder}"
+                    )
+                other_fields = benchmark[1][1]
+                if not _insert_report2_other_values(
                     tree,
                     other_fields,
-                    _persianize_table_values(fields_matched[index][1]),
+                    _persianize_table_values(fields_matched[branch_id][1]),
                     other_fields[0],
                     other_fields[1],
-                )
+                ):
+                    raise ValueError(
+                        f"Report2 other-fields table not found for BranchId {branch_id}: {other_fields[0]}"
+                    )
 
             save_xml_to_file(tree, tree_path / "document.xml")
             header_replacements = {
@@ -851,7 +980,7 @@ def generate_second_report_documents(
             convert_docx_to_pdf(destination_docx, destination_pdf)
         remove_unneeded_files(user_directory, DONT_REMOVE)
     except Exception as exc:
-        raise RuntimeError("Failed to generate second report documents") from exc
+        raise RuntimeError(f"Failed to generate second report documents: {exc}") from exc
 
 
 def _persianize_user_visible_numbers(value: object) -> str:
@@ -869,39 +998,56 @@ def _insert_report2_table_values(
         values: Sequence[Sequence[str]],
         placeholder: str,
 ) -> bool:
-    """Fill the unique row template identified by its visible first-cell token."""
+    """Fill the unique row template identified by its visible Persian token."""
     word_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    matches = []
     for table in (node for node in xml_tree.iter() if node.tag == f"{{{word_ns}}}tbl"):
         rows = [node for node in table if node.tag == f"{{{word_ns}}}tr"]
         if len(rows) < 2:
             continue
-        first_cell = next(
-            (node for node in rows[1] if node.tag == f"{{{word_ns}}}tc"),
-            None,
-        )
         row_text = "".join(
             node.text or ""
-            for node in (first_cell.iter() if first_cell is not None else ())
+            for node in rows[1].iter()
             if node.tag == f"{{{word_ns}}}t"
         )
         if placeholder not in row_text:
             continue
+        matches.append((table, rows))
 
-        template_row = copy.deepcopy(rows[1])
-        for row in rows[1:]:
-            table.remove(row)
-        position = list(table).index(rows[0]) + 1
-        for record in values:
-            row = copy.deepcopy(template_row)
-            replaced = replace_texts_across_runs(
-                etree.ElementTree(row),
-                {str(old): _persianize_user_visible_numbers(new) for old, new in zip(fields, record)},
-            ).getroot()
-            _refresh_ids(replaced)
-            table.insert(position, replaced)
-            position += 1
-        return True
-    return False
+    if len(matches) > 1:
+        raise ValueError(f"Report2 placeholder is ambiguous in the template: {placeholder}")
+    if not matches:
+        return False
+
+    table, rows = matches[0]
+    _set_report2_row_property(rows[0], "tblHeader")
+    template_row = copy.deepcopy(rows[1])
+    for row in rows[1:]:
+        _set_report2_row_property(row, "cantSplit")
+    for row in rows[1:]:
+        table.remove(row)
+    position = list(table).index(rows[0]) + 1
+    for record in values:
+        row = copy.deepcopy(template_row)
+        _set_report2_row_property(row, "cantSplit")
+        replaced = replace_texts_across_runs(
+            etree.ElementTree(row),
+            {str(old): _persianize_user_visible_numbers(new) for old, new in zip(fields, record)},
+        ).getroot()
+        _refresh_ids(replaced)
+        table.insert(position, replaced)
+        position += 1
+    return True
+
+
+def _set_report2_row_property(row: etree._Element, property_name: str) -> None:
+    word_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    tr_pr = row.find(f"{{{word_ns}}}trPr")
+    if tr_pr is None:
+        tr_pr = etree.Element(f"{{{word_ns}}}trPr")
+        row.insert(0, tr_pr)
+    if tr_pr.find(f"{{{word_ns}}}{property_name}") is None:
+        etree.SubElement(tr_pr, f"{{{word_ns}}}{property_name}")
 
 
 def _insert_report2_other_values(
@@ -935,6 +1081,260 @@ def _insert_report2_other_values(
     return False
 
 
+_SCL_REPORT3_MARKER_RE = re.compile(
+    r"#[A-Za-z_][A-Za-z0-9_]*|(?<![A-Za-z0-9_])(?:"
+    r"[A-Za-z][A-Za-z0-9_]*(?:statefast|interfast|scorefast|fast|advice[1-4]|_sh|_so)"
+    r"|vav|vaav|vaaav|vaaaav|vaaaaav|vaaaaaav|waw|waaw|waaaw|waaaaw|waaaaaw"
+    r"|zaz|zaaz|zaaaz|zaaaaz|zaaaaaz|studentname|Studentname|instname|conname)"
+    r"(?![A-Za-z0-9_])"
+)
+
+
+def _report3_template_markers(xml_tree: etree.ElementTree) -> set[str]:
+    markers = set()
+    for paragraph in (node for node in xml_tree.iter() if get_xml_tag_without_ns(node.tag) == "p"):
+        text = "".join(
+            node.text or "" for node in paragraph.iter() if get_xml_tag_without_ns(node.tag) == "t"
+        )
+        markers.update(_SCL_REPORT3_MARKER_RE.findall(text))
+    return markers
+
+
+def _replace_scl_report3_text_tokens(
+        xml_tree: etree.ElementTree,
+        replacements: Mapping[str, str],
+) -> etree.ElementTree:
+    """Replace Report3 tokens across runs, allowing Persian text adjacency."""
+    if xml_tree is None:
+        return xml_tree
+    ordered = sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
+    for paragraph in (node for node in xml_tree.iter() if get_xml_tag_without_ns(node.tag) == "p"):
+        text_nodes = [node for node in paragraph.iter() if get_xml_tag_without_ns(node.tag) == "t"]
+        original = "".join(node.text or "" for node in text_nodes)
+        matches = []
+        index = 0
+        while index < len(original):
+            found = None
+            for token, replacement in ordered:
+                if not token or not original.startswith(token, index):
+                    continue
+                end = index + len(token)
+                if token.startswith("#"):
+                    if end < len(original) and original[end].isascii() and (
+                        original[end].isalnum() or original[end] == "_"
+                    ):
+                        continue
+                elif token.isascii():
+                    if index and original[index - 1].isascii() and _is_report1_word_char(original[index - 1]):
+                        continue
+                    if end < len(original) and original[end].isascii() and _is_report1_word_char(original[end]):
+                        continue
+                elif _is_report1_word_char(token[0]) and index and _is_report1_word_char(original[index - 1]):
+                    continue
+                elif end < len(original) and _is_report1_word_char(token[-1]) and _is_report1_word_char(original[end]):
+                    continue
+                value = str(replacement).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+                found = (index, end, token, value)
+                break
+            if found is None:
+                index += 1
+            else:
+                matches.append(found)
+                index = found[1]
+        for start, end, _, replacement in reversed(matches):
+            _replace_text_range(text_nodes, start, end, replacement)
+    return xml_tree
+
+
+def _insert_scl_report3_roadmap_images(
+        xml_tree: etree.ElementTree,
+        word_folder: Path,
+        roadmap_images: Mapping[str, Path | str],
+) -> None:
+    """Replace each floating native roadmap group with one flowing inline image."""
+    expected_markers = {
+        "surface": ("addictstatefast", "bodystatefast", "sleepstatefast", "gamestatefast", "futurestatefast", "studystatefast"),
+        "psych": ("anxstatefast", "depstatefast", "ocdstatefast", "motivestatefast", "confstatefast"),
+        "root": ("adhdstatefast", "familystatefast", "interpstatefast", "idealstatefast", "ptsdstatefast"),
+    }
+    if set(roadmap_images) != set(expected_markers):
+        raise ValueError("Report3 requires surface, psych, and root roadmap images")
+
+    word_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    wp_ns = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+    a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    pic_ns = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+    rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package_rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+    root = xml_tree.getroot()
+    paragraphs = [node for node in root.iter() if get_xml_tag_without_ns(node.tag) == "p"]
+    selected = {}
+    for layer, markers in expected_markers.items():
+        found = []
+        for paragraph in paragraphs:
+            text = "".join(node.text or "" for node in paragraph.iter() if get_xml_tag_without_ns(node.tag) == "t")
+            if all(marker in text for marker in markers) and paragraph.xpath(".//*[local-name()='anchor']"):
+                found.append((paragraph, text))
+        if len(found) != 1:
+            raise ValueError(f"Expected one Report3 {layer} roadmap paragraph; found {len(found)}")
+        paragraph, text = found[0]
+        missing = [marker for marker in markers if marker not in text]
+        if missing or not paragraph.xpath(".//*[local-name()='anchor']"):
+            raise ValueError(f"Report3 {layer} roadmap structure is incomplete: {missing}")
+        if paragraph.xpath(".//*[local-name()='bookmarkStart' or local-name()='bookmarkEnd' or local-name()='hyperlink']"):
+            raise ValueError(f"Report3 {layer} roadmap contains non-chart bookmarks or links")
+        selected[layer] = paragraph
+
+    # In the supplied template the psychological page's large light-purple
+    # backing is a separate floating shape in the paragraph immediately before
+    # the roadmap group. Its relativeHeight is greater than the roadmap anchors,
+    # so LibreOffice paints it over the inserted inline image. Keep its original
+    # geometry and position, but place this verified backing behind document
+    # content in the isolated DOCX copy.
+    psych_paragraph = selected["psych"]
+    background_paragraph = psych_paragraph.getprevious()
+    backgrounds = []
+    if background_paragraph is not None:
+        for anchor in background_paragraph.xpath(".//*[local-name()='anchor']"):
+            fills = {
+                value.upper()
+                for value in anchor.xpath(".//*[local-name()='srgbClr']/@val")
+            }
+            extents = anchor.xpath("./*[local-name()='extent']")
+            if not extents:
+                continue
+            width = int(extents[0].get("cx", "0"))
+            height = int(extents[0].get("cy", "0"))
+            if "F3EEFC" in fills and width >= 5_000_000 and height >= 5_000_000:
+                backgrounds.append(anchor)
+    if len(backgrounds) != 1:
+        raise ValueError(
+            "Expected the single light-purple SCL Report3 psychological roadmap "
+            f"backing immediately before its anchor paragraph; found {len(backgrounds)}"
+        )
+    backgrounds[0].set("behindDoc", "1")
+
+    rels_path = word_folder / "word" / "_rels" / "document.xml.rels"
+    content_types_path = word_folder / "[Content_Types].xml"
+    rels_tree = load_xml_file(rels_path)
+    rels_root = rels_tree.getroot()
+    existing_ids = {item.get("Id") for item in rels_root}
+    existing_targets = {item.get("Target") for item in rels_root}
+    content_tree = load_xml_file(content_types_path)
+    content_root = content_tree.getroot()
+    if not any(item.get("Extension", "").lower() == "png" for item in content_root):
+        etree.SubElement(content_root, f"{{{ct_ns}}}Default", Extension="png", ContentType="image/png")
+
+    docpr_ids = [int(value) for value in root.xpath(".//*[local-name()='docPr']/@id") if str(value).isdigit()]
+    next_docpr = max(docpr_ids, default=0) + 1
+    media_dir = word_folder / "word" / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    max_width_mm, max_height_mm = 168.0, 183.0
+
+    inserted_layers = set()
+    inserted_relationships = {}
+    for offset, (layer, paragraph) in enumerate(selected.items()):
+        source = Path(roadmap_images[layer])
+        if not source.is_file():
+            raise FileNotFoundError(f"Report3 {layer} roadmap image is missing: {source}")
+        with Image.open(source) as image:
+            width_px, height_px = image.size
+        if width_px <= 0 or height_px <= 0:
+            raise ValueError(f"Report3 {layer} roadmap image has invalid dimensions")
+        scale = min(max_width_mm / width_px, max_height_mm / height_px)
+        width_emu = round(width_px * scale * 36000)
+        height_emu = round(height_px * scale * 36000)
+
+        filename = f"scl_r3_roadmap_{layer}.png"
+        target = f"media/{filename}"
+        shutil.copyfile(source, media_dir / filename)
+        embedded_media = media_dir / filename
+        if not embedded_media.is_file() or embedded_media.stat().st_size == 0:
+            raise RuntimeError(f"Report3 {layer} roadmap media was not copied into the DOCX")
+        relation_id = f"rIdSclR3Roadmap{layer.title()}"
+        while relation_id in existing_ids:
+            relation_id += "X"
+        if target in existing_targets:
+            raise ValueError(f"Duplicate Report3 roadmap media relationship: {target}")
+        existing_ids.add(relation_id)
+        existing_targets.add(target)
+        etree.SubElement(
+            rels_root,
+            f"{{{package_rel_ns}}}Relationship",
+            Id=relation_id,
+            Type=f"{rel_ns}/image",
+            Target=target,
+        )
+        inserted_relationships[layer] = (relation_id, target)
+
+        for child in list(paragraph):
+            if child.tag != f"{{{word_ns}}}pPr":
+                paragraph.remove(child)
+        ppr = paragraph.find(f"{{{word_ns}}}pPr")
+        if ppr is None:
+            ppr = etree.Element(f"{{{word_ns}}}pPr")
+            paragraph.insert(0, ppr)
+        justification = ppr.find(f"{{{word_ns}}}jc")
+        if justification is None:
+            justification = etree.SubElement(ppr, f"{{{word_ns}}}jc")
+        justification.set(f"{{{word_ns}}}val", "center")
+
+        run = etree.SubElement(paragraph, f"{{{word_ns}}}r")
+        drawing = etree.SubElement(run, f"{{{word_ns}}}drawing")
+        inline = etree.SubElement(drawing, f"{{{wp_ns}}}inline", distT="0", distB="0", distL="0", distR="0")
+        etree.SubElement(inline, f"{{{wp_ns}}}extent", cx=str(width_emu), cy=str(height_emu))
+        etree.SubElement(inline, f"{{{wp_ns}}}effectExtent", l="0", t="0", r="0", b="0")
+        etree.SubElement(
+            inline,
+            f"{{{wp_ns}}}docPr",
+            id=str(next_docpr + offset),
+            name=f"SCL R3 {layer} roadmap",
+            descr=f"R3 {layer} roadmap with student scores",
+        )
+        frame = etree.SubElement(inline, f"{{{wp_ns}}}cNvGraphicFramePr")
+        etree.SubElement(frame, f"{{{a_ns}}}graphicFrameLocks", noChangeAspect="1")
+        graphic = etree.SubElement(inline, f"{{{a_ns}}}graphic")
+        graphic_data = etree.SubElement(graphic, f"{{{a_ns}}}graphicData", uri=pic_ns)
+        picture = etree.SubElement(graphic_data, f"{{{pic_ns}}}pic")
+        nv = etree.SubElement(picture, f"{{{pic_ns}}}nvPicPr")
+        etree.SubElement(nv, f"{{{pic_ns}}}cNvPr", id=str(next_docpr + offset), name=filename)
+        locks = etree.SubElement(etree.SubElement(nv, f"{{{pic_ns}}}cNvPicPr"), f"{{{a_ns}}}picLocks")
+        locks.set("noChangeAspect", "1")
+        fill = etree.SubElement(picture, f"{{{pic_ns}}}blipFill")
+        blip = etree.SubElement(fill, f"{{{a_ns}}}blip", {f"{{{rel_ns}}}embed": relation_id})
+        etree.SubElement(etree.SubElement(fill, f"{{{a_ns}}}stretch"), f"{{{a_ns}}}fillRect")
+        shape = etree.SubElement(picture, f"{{{pic_ns}}}spPr")
+        transform = etree.SubElement(shape, f"{{{a_ns}}}xfrm")
+        etree.SubElement(transform, f"{{{a_ns}}}off", x="0", y="0")
+        etree.SubElement(transform, f"{{{a_ns}}}ext", cx=str(width_emu), cy=str(height_emu))
+        geometry = etree.SubElement(shape, f"{{{a_ns}}}prstGeom", prst="rect")
+        etree.SubElement(geometry, f"{{{a_ns}}}avLst")
+        if (
+            blip.get(f"{{{rel_ns}}}embed") != relation_id
+            or paragraph.find(f"{{{word_ns}}}r") is None
+            or not paragraph.xpath(
+                ".//*[local-name()='docPr' and @name=$name]",
+                name=f"SCL R3 {layer} roadmap",
+            )
+        ):
+            raise RuntimeError(f"Report3 {layer} roadmap image was not inserted into its DOCX paragraph")
+        inserted_layers.add(layer)
+
+    if inserted_layers != set(expected_markers) or "psych" not in inserted_layers:
+        raise RuntimeError("The mandatory Report3 psychological roadmap was not inserted")
+    for layer, (relation_id, target) in inserted_relationships.items():
+        relationship = next((item for item in rels_root if item.get("Id") == relation_id), None)
+        if relationship is None or relationship.get("Target") != target:
+            raise RuntimeError(f"Report3 {layer} roadmap relationship is missing or incorrect")
+    _, psych_target = inserted_relationships["psych"]
+    if not (media_dir / Path(psych_target).name).is_file():
+        raise RuntimeError("The mandatory Report3 psychological roadmap media target is missing")
+
+    save_xml_to_file(rels_tree, rels_path)
+    save_xml_to_file(content_tree, content_types_path)
+
+
 def generate_third_report_documents(
         user_directory: Path | str,
         user_report_info: dict,
@@ -945,33 +1345,38 @@ def generate_third_report_documents(
         needed: list[str],
         unneeded: list[str],
         image_replacements: list[Tuple[str, Path | str]] = (),
-) -> None:
+        roadmap_images: Mapping[str, Path | str] | None = None,
+) -> Path:
     """Generate third report docx/pdf with provided data and assets."""
     try:
+        if not REPORT3_TEMPLATE.is_file():
+            raise FileNotFoundError(f"SCL Report3 template is missing: {REPORT3_TEMPLATE}")
         folder_word = Path(user_directory) / "Tree3"
         unzip_word_file(REPORT3_TEMPLATE, folder_word)
 
         tree_path = folder_word / "word"
         tree = load_xml_file(tree_path / "document.xml")
 
-        # Handle header replacements (studentname, instname, conname)
-        header_tags = ["studentname", "instname", "conname"]
-        header_values = [
-            user_report_info.get("studentname", ""),
-            user_report_info.get("instname", ""),
-            user_report_info.get("conname", "")
-        ]
+        # Validate the media map before editing the isolated DOCX workspace.
+        for target_name, image_path in image_replacements:
+            _replace_scl_report3_image(folder_word, target_name, image_path)
 
-        # Replace in headers
-        replace_texts_in_headers(
-            folder_word, header_tags, header_values
-        )
+        headers = [*tree_path.glob("header*.xml"), *tree_path.glob("footer*.xml")]
+        all_replacements = {**user_report_info, **report_text_replacements}
+        conditional_tokens = set(needed) | set(unneeded)
+        for xml_part in [tree_path / "document.xml", *headers]:
+            check_tree = tree if xml_part.name == "document.xml" else load_xml_file(xml_part)
+            unknown = _report3_template_markers(check_tree) - set(all_replacements) - conditional_tokens
+            if unknown:
+                raise ValueError(f"Unregistered SCL Report3 placeholders in {xml_part.name}: {sorted(unknown)[:8]}")
 
-        # Replace images if provided
-        if image_replacements:
-            old_image_files = [old_img for old_img, _ in image_replacements]
-            new_image_files = [new_img for _, new_img in image_replacements]
-            replace_images_in_word_folder(folder_word, old_image_files, new_image_files)
+        header_replacements = {
+            key: value for key, value in all_replacements.items()
+            if key in {"studentname", "Studentname", "instname", "conname", "#name", "#con_name", "#inst_name"}
+        }
+        for xml_part in headers:
+            header_tree = _replace_scl_report3_text_tokens(load_xml_file(xml_part), header_replacements)
+            save_xml_to_file(header_tree, xml_part)
 
         # Apply color changes for COLOR_TAGS (if value < 2.0, set to gray)
         # COLOR_TAGS are bookmarks, so we pass tag as bookmark parameter (not field)
@@ -980,24 +1385,16 @@ def generate_third_report_documents(
 
         tree = remove_labeled_texts(tree, unneeded, needed)
 
-        # Prepare tag names and values for text replacement
-        # Merge user_report_info and report_text_replacements
-        all_replacements = {**user_report_info, **report_text_replacements}
+        if roadmap_images is None:
+            raise ValueError("SCL Report3 requires generated surface, psych, and root roadmaps")
+        _insert_scl_report3_roadmap_images(tree, folder_word, roadmap_images)
 
-        # Separate tags for document.xml and diagram XML files
-        # Diagram tags: skill_tag (data2.xml), psycho_tag (data4.xml), real_tag (data6.xml)
+        # The supplied revision stores layer ranking tokens in document.xml.
+        # Replace the full registry there, while retaining legacy embedded-diagram support.
         diagram_tags_skill = ["vav", "vaav", "vaaav", "vaaaav", "vaaaaav", "vaaaaaav"]
         diagram_tags_psycho = ["waw", "waaw", "waaaw", "waaaaw", "waaaaaw"]
         diagram_tags_real = ["zaz", "zaaz", "zaaaz", "zaaaaz", "zaaaaaz"]
-        all_diagram_tags = set(diagram_tags_skill + diagram_tags_psycho + diagram_tags_real)
-
-        # Filter replacements for document.xml (exclude diagram tags)
-        document_replacements = {k: v for k, v in all_replacements.items() if k not in all_diagram_tags}
-        tag_names = [f"{key}" for key in document_replacements.keys()]
-        tag_values = [str(value) for value in document_replacements.values()]
-
-        # Replace texts in document body
-        tree = replace_texts(tree, tag_names, tag_values)
+        tree = _replace_scl_report3_text_tokens(tree, {key: str(value) for key, value in all_replacements.items()})
         save_xml_to_file(tree, tree_path / "document.xml")
 
         # Replace texts in diagram XML files
@@ -1067,6 +1464,7 @@ def generate_third_report_documents(
         zip_word_folder(folder_word, destination_docx)
         convert_docx_to_pdf(destination_docx, destination_pdf)
         remove_unneeded_files(user_directory, DONT_REMOVE)
+        return destination_pdf
     except Exception as exc:
         raise RuntimeError(f"Failed to generate third report documents: {exc}") from exc
 
@@ -1074,65 +1472,87 @@ def generate_third_report_documents(
 def generate_forth_report_documents(
         user_directory: Path | str,
         user_report_info: dict,
-        report_name: str,
         phone: str,
-        image_replacements: list[Tuple[str, Path | str]] = (),
-) -> None:
-    """Generate fourth report docx/pdf (anxiety/ocd/depression) with provided data."""
+        *,
+        psshi_labels: Mapping[str, object],
+        psychological_order: Sequence[str],
+        psychological_scores: Mapping[str, object],
+        logo_path: str | None = None,
+        template_path: Path | str | None = None,
+) -> Path:
+    """Generate official SCL Report4: the PSSHI study-skills DOCX and PDF."""
     try:
-        # Select template based on report_name
-        if report_name == "anxiety":
-            template = ANX_TEMPLATE
-        elif report_name == "ocd":
-            template = OCD_TEMPLATE
-        elif report_name == "depression":
-            template = DEP_TEMPLATE
-        else:
-            raise ValueError(f"Unknown report_name: {report_name}. Expected 'anxiety', 'ocd', or 'depression'")
+        # Import locally because the focused PSSHI adapter reuses these Word helpers.
+        from helper.office.scl_psshi import generate_study_skills_report_documents
 
-        folder_word = Path(user_directory) / "Tree4"
-        unzip_word_file(template, folder_word)
+        import config
 
-        tree_path = folder_word / "word"
-        tree = load_xml_file(tree_path / "document.xml")
+        identity = {
+            "#name": user_report_info.get("#name", user_report_info.get("studentname", "")),
+            "#con_name": user_report_info.get("#con_name", user_report_info.get("conname", "")),
+            "#inst_name": user_report_info.get("#inst_name", user_report_info.get("instname", "")),
+        }
+        return generate_study_skills_report_documents(
+            template_path=template_path or config.SCL_PSSHI_TEMPLATE_PATH,
+            user_directory=user_directory,
+            student_name=str(identity["#name"]),
+            consultant_name=str(identity["#con_name"]),
+            institute_name=str(identity["#inst_name"]),
+            phone=str(phone),
+            logo_path=logo_path,
+            labels=psshi_labels,
+            psychological_order=psychological_order,
+            psychological_scores=psychological_scores,
+            output_docx_name=f"Report4{phone}.docx",
+            output_pdf_name="Report4.pdf",
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Failed to generate SCL Report4 study-skills documents: {exc}") from exc
 
-        # Replace images if provided
-        if image_replacements:
-            old_image_files = [old_img for old_img, _ in image_replacements]
-            new_image_files = [new_img for _, new_img in image_replacements]
-            replace_images_in_word_folder(folder_word, old_image_files, new_image_files)
 
-        # Prepare tag names and values for text replacement
-        # Convert user_report_info dict to tag_names (with # prefix) and values lists
-        # tag_names = [f"#{key}" for key in user_report_info.keys()]
-        tag_names = [f"{key}" for key in user_report_info.keys()]
-        tag_values = [str(value) for value in user_report_info.values()]
+def _generate_scl_level_report_documents(
+        template: Path,
+        report_name: str,
+        user_directory: Path | str,
+        user_report_info: dict,
+        phone: str,
+        needed: list[str],
+        unneeded: list[str],
+        image_replacements: Sequence[Tuple[str, Path | str]] = (),
+) -> None:
+    """Fill an SCL level-based template (Report5/Report6): names, level blocks, images."""
+    folder_word = Path(user_directory) / f"Tree{report_name}"
+    unzip_word_file(template, folder_word)
 
-        # Handle header replacements (studentname, instname, conname)
-        header_tags = ["studentname", "instname", "conname"]
-        header_values = [
-            user_report_info.get("studentname", ""),
-            user_report_info.get("instname", ""),
-            user_report_info.get("conname", "")
-        ]
+    tree_path = folder_word / "word"
+    tree = load_xml_file(tree_path / "document.xml")
 
-        # Replace in headers
-        replace_texts_in_headers(
-            folder_word, header_tags, header_values
+    if image_replacements:
+        replace_images_in_word_folder(
+            folder_word,
+            [old for old, _ in image_replacements],
+            [new for _, new in image_replacements],
         )
 
-        # Replace texts in document body
-        tree = replace_texts(tree, tag_names, tag_values)
+    replace_texts_in_headers(
+        folder_word,
+        ["studentname", "instname", "conname"],
+        [user_report_info.get(key, "") for key in ("studentname", "instname", "conname")],
+    )
+    # Keep only the block for the student's level in each factor (<prefix>fast1..4).
+    tree = remove_labeled_texts(tree, unneeded, needed)
+    # Cover tokens such as "#name" are split across runs in the templates, so
+    # use the run-spanning SCL replacer.
+    tree = _replace_scl_report3_text_tokens(
+        tree, {str(key): str(value) for key, value in user_report_info.items()}
+    )
+    save_xml_to_file(tree, tree_path / "document.xml")
 
-        save_xml_to_file(tree, tree_path / "document.xml")
-
-        destination_docx = Path(user_directory) / f"Report4{phone}.docx"
-        destination_pdf = Path(user_directory) / "Report4.pdf"
-        zip_word_folder(folder_word, destination_docx)
-        convert_docx_to_pdf(destination_docx, destination_pdf)
-        remove_unneeded_files(user_directory, DONT_REMOVE)
-    except Exception as exc:
-        raise RuntimeError(f"Failed to generate fourth report documents: {exc}") from exc
+    destination_docx = Path(user_directory) / f"{report_name}{phone}.docx"
+    destination_pdf = Path(user_directory) / f"{report_name}.pdf"
+    zip_word_folder(folder_word, destination_docx)
+    convert_docx_to_pdf(destination_docx, destination_pdf)
+    remove_unneeded_files(user_directory, DONT_REMOVE)
 
 
 def generate_fifth_report_documents(
@@ -1145,53 +1565,42 @@ def generate_fifth_report_documents(
         unneeded: list[str],
         image_replacements: Sequence[Tuple[str, Path | str]] = (),
 ) -> None:
-    """Generate fifth report docx/pdf with bar chart and provided data."""
+    """Generate the SCL counselor summary (Report5) with its score chart."""
     try:
-        folder_word = Path(user_directory) / "Tree5"
-        unzip_word_file(REPORT5_TEMPLATE, folder_word)
-
-        tree_path = folder_word / "word"
-        tree = load_xml_file(tree_path / "document.xml")
-
-        # Replace images in word folder
-        replace_images_in_word_folder(folder_word, image_names, user_report_pictures)
-
-        # Replace additional images if provided (e.g., logo)
-        if image_replacements:
-            old_image_files = [old_img for old_img, _ in image_replacements]
-            new_image_files = [new_img for _, new_img in image_replacements]
-            replace_images_in_word_folder(folder_word, old_image_files, new_image_files)
-
-        # Prepare tag names and values for text replacement
-        tag_names = [f"{key}" for key in user_report_info.keys()]
-        tag_values = [str(value) for value in user_report_info.values()]
-
-        # Handle header replacements (studentname, instname, conname)
-        header_tags = ["studentname", "instname", "conname"]
-        header_values = [
-            user_report_info.get("studentname", ""),
-            user_report_info.get("instname", ""),
-            user_report_info.get("conname", "")
-        ]
-
-        # Replace in headers
-        replace_texts_in_headers(
-            folder_word, header_tags, header_values
+        _generate_scl_level_report_documents(
+            REPORT5_TEMPLATE,
+            "Report5",
+            user_directory,
+            user_report_info,
+            phone,
+            needed,
+            unneeded,
+            [*zip(image_names, user_report_pictures), *image_replacements],
         )
-        tree = remove_labeled_texts(tree, unneeded, needed)
-
-        # Replace texts in document body
-        tree = replace_texts(tree, tag_names, tag_values)
-
-        save_xml_to_file(tree, tree_path / "document.xml")
-
-        destination_docx = Path(user_directory) / f"Report5{phone}.docx"
-        destination_pdf = Path(user_directory) / "Report5.pdf"
-        zip_word_folder(folder_word, destination_docx)
-        convert_docx_to_pdf(destination_docx, destination_pdf)
-        remove_unneeded_files(user_directory, DONT_REMOVE)
     except Exception as exc:
         raise RuntimeError(f"Failed to generate fifth report documents: {exc}") from exc
+
+
+def generate_sixth_report_documents(
+        user_directory: Path | str,
+        user_report_info: dict,
+        phone: str,
+        needed: list[str],
+        unneeded: list[str],
+) -> None:
+    """Generate the SCL four-week worksheets (Report6) for the student's levels."""
+    try:
+        _generate_scl_level_report_documents(
+            REPORT6_TEMPLATE,
+            "Report6",
+            user_directory,
+            user_report_info,
+            phone,
+            needed,
+            unneeded,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Failed to generate sixth report documents: {exc}") from exc
 
 
 # Backwards compatibility aliases

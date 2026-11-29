@@ -146,6 +146,7 @@ def test_advisor_catalog_includes_private_scl_report():
         "scl-first-report",
         "scl-second-report",
         "scl-third-report",
+        "scl-fourth-report",
     ]
     assert scl["reports"][2]["status"] == "ready"
     assert scl["reports"][2]["can_download"] is True

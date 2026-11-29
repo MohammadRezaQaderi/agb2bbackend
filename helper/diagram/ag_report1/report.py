@@ -116,6 +116,7 @@ MEDIA_TARGETS = (
     "image38.png",
     "image41.png",
     "image44.png",
+    "image51.png",
     "image53.png",
     "image55.png",
     "image57.png",
@@ -226,6 +227,9 @@ def _renderers(data: AGReport1ChartData) -> dict[str, Callable[[], str]]:
         ),
         "image18.png": lambda: render_gardner_bar_chart(
             data.gardner, width=2400, height=1350, font="IRAN"
+        ),
+        "image51.png": lambda: render_neo_overall_chart(
+            data.neo, width=2400, height=1230, font="IRAN"
         ),
         "image69.png": lambda: render_holland_chart(
             data.holland, width=1600, height=900, font="IRAN"

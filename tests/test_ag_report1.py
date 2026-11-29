@@ -88,6 +88,7 @@ def test_all_report_media_are_nonempty_correctly_sized_and_distinct(tmp_path):
         "image13.png": (1600, 1760),
         "image16.png": (1500, 960),
         "image18.png": (2400, 1350),
+        "image51.png": (2400, 1230),
         "image69.png": (1600, 900),
         "image71.png": (1600, 820),
         "image81.png": (1600, 640),

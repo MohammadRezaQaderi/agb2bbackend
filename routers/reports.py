@@ -146,3 +146,18 @@ async def get_scl_third_pdf(request: Request, phone: str, kind: str):
         "ag_api/get_report4",
         "get_report4",
     )
+
+
+@router.get("/ags_api/get_scl_fourth_pdf/{phone}/{kind}")
+@router.get("/ag_api/get_scl_fourth_pdf/{phone}/{kind}")
+async def get_scl_fourth_pdf(request: Request, phone: str, kind: str):
+    return await _get_report_pdf(
+        request,
+        phone,
+        kind,
+        "SCL",
+        4,
+        "Report6.pdf",
+        "ag_api/get_report4",
+        "get_report4",
+    )
