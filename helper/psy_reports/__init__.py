@@ -19,6 +19,7 @@ from helper.psy_reports import (
     needs,
     neo,
     ocd,
+    scl90,
     social,
     study,
 )
@@ -41,6 +42,7 @@ BUILDERS: dict[str, Callable[[PsyReportContext], list[DocumentPlan]]] = {
     neo.PACKAGE: neo.build_plans,
     mbti.PACKAGE: mbti.build_plans,
     gardner.PACKAGE: gardner.build_plans,
+    scl90.PACKAGE: scl90.build_plans,
 }
 
 # File names served to students and advisors, per package (see helper/report_catalog.py).
@@ -107,6 +109,10 @@ REPORT_FILES: dict[str, dict[str, str]] = {
     gardner.PACKAGE: {
         "report": "PSY_GARDNER_Report.pdf",
         "summary": "PSY_GARDNER_Summary.pdf",
+    },
+    scl90.PACKAGE: {
+        "report": "PSY_SCL90_Report.pdf",
+        "summary": "PSY_SCL90_Summary.pdf",
     },
 }
 

@@ -213,7 +213,7 @@ def colored_radar(axes: Sequence[tuple[str, str]], values: Sequence[float], titl
                  f'stroke="{SERIES}" stroke-width="3"/>')
     for index, ((label, color), value) in enumerate(zip(axes, values)):
         x, y = point(index, value)
-        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="16" fill="{color}"/>')
+        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{16 if count <= 6 else 11}" fill="{color}"/>')
         lx, ly = point(index, 128)
         anchor = "middle" if abs(lx - cx) < 5 else ("start" if lx > cx else "end")
         ly = ly - 18 if anchor == "middle" and ly < cy else ly
@@ -296,5 +296,27 @@ def column_chart(items: Sequence[tuple[str, float, str]], title: str,
         parts.append(_text(cx, top_y - 22, f"٪{fa_int(pct)}", 40, INK))
         parts.append(_text(cx, bottom + 72, label, 38, INK))
     parts.append(f'<line x1="{left}" x2="{right}" y1="{bottom}" y2="{bottom}" stroke="#3D51A1" stroke-width="5"/>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def zone_bar_chart(items: Sequence[tuple[str, float, str]], zones: Sequence[tuple[str, str]],
+                   maximum: float, title: str, width: int = 2000, height: int = 1300) -> str:
+    """Horizontal bars growing right-to-left over equal coloured zones (label, colour), labels on the right."""
+    parts = _card(width, height, title)
+    left, right, top, bottom = 150, 1570, 150, 1190
+    zone_w = (right - left) / len(zones)
+    for index, (label, color) in enumerate(zones):
+        x = right - zone_w * (index + 1)
+        parts.append(f'<rect x="{x:.1f}" y="{top}" width="{zone_w:.1f}" height="{bottom - top}" fill="{_pale(color, 0.9)}"/>')
+        parts.append(_text(x + zone_w / 2, bottom + 50, label, 30, color))
+    step = (bottom - top) / len(items)
+    bar_h = min(54, step * 0.55)
+    for index, (label, value, color) in enumerate(items):
+        cy = top + step * (index + 0.5)
+        length = max((right - left) * max(0.0, min(maximum, value)) / maximum, bar_h)
+        parts.append(f'<rect x="{right - length:.1f}" y="{cy - bar_h / 2:.1f}" width="{length:.1f}" height="{bar_h:.1f}" '
+                     f'rx="{bar_h / 2:.1f}" fill="{color}"/>')
+        parts.append(_text(1920, cy + 12, label, 36, INK, "end"))
     parts.append("</svg>")
     return "".join(parts)
