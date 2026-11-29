@@ -253,3 +253,48 @@ def donut_chart(right_label: str, left_label: str, right_pct: float, color: str,
     parts.append(_text(cx, cy + 62, centre_label, 34, MUTED, weight="normal"))
     parts.append("</svg>")
     return "".join(parts)
+
+
+def tube_chart(pct: float, color: str, width: int = 352, height: int = 1028) -> str:
+    """Vertical test tube filled to ``pct`` with ten tick marks and the percent label."""
+    left, right, top, bottom = 95, 257, 45, 985
+    inner_l, inner_r, inner_b = left + 12, right - 12, bottom - 12
+    radius = (right - left) / 2
+    usable = inner_b - (top + 12)
+    fill_top = inner_b - usable * max(0.0, min(100.0, pct)) / 100
+    fill_top = min(fill_top, inner_b - (inner_r - inner_l))  # keep at least a rounded cap visible
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+             f'viewBox="0 0 {width} {height}" direction="ltr">',
+             f'<rect width="{width}" height="{height}" fill="#FFFFFF"/>',
+             f'<rect x="{left}" y="{top}" width="{right - left}" height="{bottom - top}" rx="{radius}" '
+             f'fill="#F5F6FC" stroke="{_pale(color, 0.35)}" stroke-width="8"/>',
+             f'<rect x="{inner_l}" y="{fill_top:.1f}" width="{inner_r - inner_l}" height="{inner_b - fill_top:.1f}" '
+             f'rx="{(inner_r - inner_l) / 2}" fill="{color}"/>']
+    for tick in range(11):
+        y = top + 35 + (bottom - top - 40) * tick / 10
+        parts.append(f'<line x1="262" x2="300" y1="{y:.1f}" y2="{y:.1f}" stroke="{_pale(color, 0.35)}" stroke-width="4"/>')
+    if fill_top > top + 120:   # room above the fill
+        parts.append(_text((left + right) / 2, min(fill_top - 40, 430), f"٪{fa_int(pct)}", 54, INK))
+    else:                      # tall fill: write the percent inside it
+        parts.append(_text((left + right) / 2, fill_top + 90, f"٪{fa_int(pct)}", 54, "#FFFFFF"))
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def column_chart(items: Sequence[tuple[str, float, str]], title: str,
+                 width: int = 2000, height: int = 1200) -> str:
+    """Card of coloured columns (label, percent, colour), first item on the right, percent on top."""
+    parts = _card(width, height, title)
+    left, right, top, bottom = 100, width - 100, 200, 950
+    slot = (right - left) / len(items)
+    bar_w = slot * 0.65
+    for index, (label, pct, color) in enumerate(items):
+        cx = right - slot * (index + 0.5)
+        top_y = bottom - (bottom - top) * max(0.0, min(100.0, pct)) / 100
+        parts.append(f'<rect x="{cx - bar_w / 2:.1f}" y="{top_y:.1f}" width="{bar_w:.1f}" '
+                     f'height="{max(bottom - top_y, 30):.1f}" rx="26" fill="{color}"/>')
+        parts.append(_text(cx, top_y - 22, f"٪{fa_int(pct)}", 40, INK))
+        parts.append(_text(cx, bottom + 72, label, 38, INK))
+    parts.append(f'<line x1="{left}" x2="{right}" y1="{bottom}" y2="{bottom}" stroke="#3D51A1" stroke-width="5"/>')
+    parts.append("</svg>")
+    return "".join(parts)

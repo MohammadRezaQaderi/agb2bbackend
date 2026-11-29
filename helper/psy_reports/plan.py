@@ -19,6 +19,7 @@ class DocumentPlan:
     fields: dict[str, str] = field(default_factory=dict)
     dotted_fields: dict[str, str] = field(default_factory=dict)
     media: dict[str, bytes] = field(default_factory=dict)
+    drawings: dict[str, bytes] = field(default_factory=dict)  # drawing name -> its own new PNG
 
     def fill(self, template_dir: Path, destination_dir: Path, suffix: str = "") -> Path:
         document = DocxTemplate(template_dir / self.template)
@@ -30,4 +31,6 @@ class DocumentPlan:
         document.replace_variables(self.variables)
         for name, data in self.media.items():
             document.replace_media(name, data)
+        for name, data in self.drawings.items():
+            document.set_drawing_image(name, data)
         return document.save(destination_dir / f"{self.output}{suffix}.docx")

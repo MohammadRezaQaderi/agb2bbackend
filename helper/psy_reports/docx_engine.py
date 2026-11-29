@@ -110,6 +110,8 @@ class DocxTemplate:
             if _TEXT_PARTS.fullmatch(info.filename)
         }
         self._replaced_media: dict[str, bytes] = {}
+        self._overrides: dict[str, bytes] = {}   # rewritten package parts (rels, content types)
+        self._added: dict[str, bytes] = {}       # new package parts (media)
 
     @property
     def document(self):
@@ -220,6 +222,46 @@ class DocxTemplate:
             raise TemplateError(f"{self.path.name}: media not found: {media_name}")
         self._replaced_media[target] = data
 
+    def set_drawing_image(self, drawing_name: str, data: bytes) -> None:
+        """Point one named drawing (wp:docPr name) at a new PNG, even if it shared media with others."""
+        rels_name = "word/_rels/document.xml.rels"
+        rels = etree.fromstring(self._entry(rels_name))
+        rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+        image_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+        found = 0
+        for drawing in self.document.iter(f"{W}drawing"):
+            doc_pr = next((n for n in drawing.iter() if _local(n) == "docPr"), None)
+            if doc_pr is None or doc_pr.get("name") != drawing_name:
+                continue
+            blip = next(n for n in drawing.iter() if _local(n) == "blip")
+            used = {r.get("Id") for r in rels}
+            number = len(used) + 1
+            while f"rIdPsy{number}" in used:
+                number += 1
+            rel_id = f"rIdPsy{number}"
+            target = f"media/psy_{drawing_name}.png"
+            etree.SubElement(rels, f"{{{rel_ns}}}Relationship", Id=rel_id, Type=image_type, Target=target)
+            blip.set("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed", rel_id)
+            self._added[f"word/{target}"] = data
+            found += 1
+        if not found:
+            raise TemplateError(f"{self.path.name}: drawing not found: {drawing_name}")
+        self._overrides[rels_name] = etree.tostring(rels, xml_declaration=True, encoding="UTF-8", standalone=True)
+        self._ensure_png_content_type()
+
+    def _entry(self, name: str) -> bytes:
+        if name in self._overrides:
+            return self._overrides[name]
+        return next(data for info, data in self._entries if info.filename == name)
+
+    def _ensure_png_content_type(self) -> None:
+        name = "[Content_Types].xml"
+        types = etree.fromstring(self._entry(name))
+        if not any(n.get("Extension", "").lower() == "png" for n in types):
+            ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+            etree.SubElement(types, f"{{{ns}}}Default", Extension="png", ContentType="image/png")
+            self._overrides[name] = etree.tostring(types, xml_declaration=True, encoding="UTF-8", standalone=True)
+
     def save(self, destination: Path | str) -> Path:
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -229,5 +271,8 @@ class DocxTemplate:
                     data = etree.tostring(self._trees[info.filename], xml_declaration=True,
                                           encoding="UTF-8", standalone=True)
                 data = self._replaced_media.get(info.filename, data)
+                data = self._overrides.get(info.filename, data)
                 archive.writestr(info, data)
+            for name, data in self._added.items():
+                archive.writestr(name, data)
         return destination
