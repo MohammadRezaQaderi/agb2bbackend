@@ -147,7 +147,7 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
         user_id="10",
         quiz_kind="PSY_ANX",
         labels={"pen.worry": 10},
-        metadata={"missing_questions": [3, 4], "attempt_marker": None, "history": []},
+        metadata={"missing_questions": [3, 4], "attempt_marker": None, "history": [], "answers": {"1": 2}},
         definition_version="v1",
         scoring_version="v1",
     )

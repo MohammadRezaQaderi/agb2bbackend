@@ -27,20 +27,28 @@ def build_history_metadata(
     labels: Mapping[str, Any],
     attempt_marker: datetime | None,
     extra: Mapping[str, Any] | None = None,
+    answers: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     old_metadata = dict((previous or {}).get("metadata") or {})
     history = list(old_metadata.get("history") or [])
     marker = _iso(attempt_marker)
     if previous and previous.get("labels") and old_metadata.get("attempt_marker") != marker:
-        history.append({
+        entry = {
             "date": old_metadata.get("attempt_marker") or _iso(previous.get("edited_time")),
             "labels": dict(previous["labels"]),
-        })
-    return {
+        }
+        if old_metadata.get("answers"):
+            entry["answers"] = old_metadata["answers"]
+        history.append(entry)
+    metadata = {
         **(extra or {}),
         "attempt_marker": marker,
         "history": history[-MAX_HISTORY:],
     }
+    if answers:
+        # Kept so item-level rules (e.g. single risk questions) work for past attempts too.
+        metadata["answers"] = dict(answers)
+    return metadata
 
 
 def history_attempts(metadata: Mapping[str, Any] | None) -> list[PsyAttempt]:
@@ -50,5 +58,6 @@ def history_attempts(metadata: Mapping[str, Any] | None) -> list[PsyAttempt]:
         attempts.append(PsyAttempt(
             raw=dict(entry.get("labels") or {}),
             date=datetime.fromisoformat(date) if date else None,
+            answers=entry.get("answers"),
         ))
     return attempts

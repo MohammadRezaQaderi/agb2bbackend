@@ -59,7 +59,8 @@ def score_variables(
         value = raw[key]
         variables[f"[{key}_RAW]"] = value if isinstance(value, str) else fa_int(value)
         variables[f"[{key}_STD]"] = fa_int(std[key])
-        variables[f"[{key}_DELTA]"] = fa_delta(std[key] - previous_std[key] if previous_std else None)
+        before = previous_std.get(key) if previous_std else None
+        variables[f"[{key}_DELTA]"] = fa_delta(None if before is None else std[key] - before)
     return variables
 
 
@@ -74,7 +75,8 @@ def history_variables(
         attempt = recent[slot - 1] if slot <= len(recent) else None
         variables[f"[T{slot}_DATE]"] = jalali_date(attempt.date) if attempt else "—"
         for column, value_of in columns.items():
-            variables[f"[T{slot}_{column}]"] = fa_int(value_of(attempt)) if attempt else "—"
+            value = value_of(attempt) if attempt else None
+            variables[f"[T{slot}_{column}]"] = "—" if value is None else fa_int(value)
     return variables
 
 

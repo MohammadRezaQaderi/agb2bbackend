@@ -80,6 +80,7 @@ PSY_REPORT_KINDS = {
     "protocols": {"title": "پروتکل {title} (ویژه مشاور)", "download": "پروتکل {title}", "icon": "advisor", "advisor": True},
     "family": {"title": "راهنمای خانواده {title} (ویژه مشاور)", "download": "راهنمای خانواده {title}", "icon": "advisor", "advisor": True},
     "teacher": {"title": "برگهٔ معلم {title} (ویژه مشاور)", "download": "برگه معلم {title}", "icon": "advisor", "advisor": True},
+    "parent": {"title": "کارنامهٔ والدین {title} (ویژه مشاور)", "download": "کارنامه والدین {title}", "icon": "advisor", "advisor": True},
 }
 
 ADVISOR_REPORTS = {

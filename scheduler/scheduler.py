@@ -1193,6 +1193,7 @@ class AGReportScheduler:
                 )
 
             labels, missing_questions = runtime_provider.score_user(int(user_id))
+            answers = answer_store.get_answers_for_user_kind(int(user_id), report_kind)
             with session_scope() as session:
                 previous = get_quiz_labels(session=session, user_id=user_id, quiz_kind=report_kind)
                 finished = [
@@ -1206,6 +1207,7 @@ class AGReportScheduler:
                     labels,
                     attempt_marker,
                     extra={"missing_questions": missing_questions},
+                    answers=answers,
                 )
                 upsert_quiz_labels(
                     session=session,
@@ -1237,7 +1239,7 @@ class AGReportScheduler:
                 current=PsyAttempt(
                     raw=dict(labels),
                     date=attempt_marker,
-                    answers=answer_store.get_answers_for_user_kind(int(user_id), report_kind),
+                    answers=answers,
                 ),
                 history=tuple(history_attempts(metadata)),
             )
