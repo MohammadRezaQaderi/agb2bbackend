@@ -65,8 +65,8 @@ def profile_radar_chart(
 ) -> str:
     """Radar of 0–100 scores; first axis at the top, then clockwise."""
     cx = cy = size / 2
-    radius = size * 0.29
     count = len(axes)
+    radius = size * (0.29 if count <= 4 else 0.26)  # side labels need more room with 5+ axes
 
     def point(index, value):
         angle = -math.pi / 2 + 2 * math.pi * index / count
