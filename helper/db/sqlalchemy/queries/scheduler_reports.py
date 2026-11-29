@@ -39,6 +39,8 @@ def get_scheduler_student_context(session: Session, user_id: int | str) -> dict 
             Student.user_id.label("user_id"),
             Student.first_name.label("first_name"),
             Student.last_name.label("last_name"),
+            Student.education_level.label("education_level"),
+            Student.education_field.label("education_field"),
             User.phone.label("phone"),
             Student.owner_user_id.label("owner_user_id"),
             Student.consultant_user_id.label("consultant_user_id"),

@@ -849,7 +849,9 @@ def remove_unneeded_files(user_directory: Path | str, files_to_keep: Iterable[st
     """Remove every file in the directory except the ones we need to keep."""
     base_dir = Path(user_directory)
     for file_path in base_dir.iterdir():
-        if file_path.is_file() and file_path.name not in files_to_keep:
+        # PSY package reports are published by helper.psy_reports and must survive
+        # AG/SCL report regeneration in the same student directory.
+        if file_path.is_file() and file_path.name not in files_to_keep and not file_path.name.startswith("PSY_"):
             file_path.unlink()
         else:
             continue

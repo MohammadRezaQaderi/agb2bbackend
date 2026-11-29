@@ -1,0 +1,71 @@
+"""PSY package reports: scoring rules, template filling and PDF rendering."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+
+from helper.psy_reports import anx
+from helper.psy_reports.context import PsyAttempt, PsyReportContext, PsyStudent
+from helper.psy_reports.history import build_history_metadata, history_attempts
+from helper.psy_reports.plan import DocumentPlan
+
+TEMPLATE_DIR = Path(__file__).resolve().parents[2] / "report_templates" / "psy"
+
+BUILDERS: dict[str, Callable[[PsyReportContext], list[DocumentPlan]]] = {
+    anx.PACKAGE: anx.build_plans,
+}
+
+# File names served to students and advisors, per package (see helper/report_catalog.py).
+REPORT_FILES: dict[str, dict[str, str]] = {
+    anx.PACKAGE: {
+        "report": "PSY_ANX_Report.pdf",
+        "summary": "PSY_ANX_Summary.pdf",
+        "protocols": "PSY_ANX_Protocols.pdf",
+    },
+}
+
+
+def has_reports(package_name: str) -> bool:
+    return package_name in BUILDERS
+
+
+def render_psy_reports(context: PsyReportContext, output_dir: Path | str) -> list[Path]:
+    """Fill every template of the package, convert to PDF, then publish all at once."""
+    from helper.office.word_helper import convert_docx_to_pdf
+
+    builder = BUILDERS[context.package_name]
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    published = []
+    with tempfile.TemporaryDirectory(prefix="psy-report-", dir=output_dir) as staging:
+        staging_dir = Path(staging)
+        staged = []
+        for plan in builder(context):
+            docx = plan.fill(TEMPLATE_DIR, staging_dir)
+            pdf = docx.with_suffix(".pdf")
+            convert_docx_to_pdf(docx, pdf)
+            if not pdf.is_file() or pdf.stat().st_size == 0:
+                raise RuntimeError(f"PSY report was not rendered: {pdf.name}")
+            staged.append(pdf)
+        for pdf in staged:
+            target = output_dir / pdf.name
+            os.replace(pdf, target)
+            published.append(target)
+    return published
+
+
+__all__ = [
+    "BUILDERS",
+    "REPORT_FILES",
+    "PsyAttempt",
+    "PsyReportContext",
+    "PsyStudent",
+    "build_history_metadata",
+    "has_reports",
+    "history_attempts",
+    "render_psy_reports",
+]

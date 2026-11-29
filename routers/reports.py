@@ -161,3 +161,25 @@ async def get_scl_fourth_pdf(request: Request, phone: str, kind: str):
         "ag_api/get_report4",
         "get_report4",
     )
+
+
+@router.get("/ags_api/get_psy_pdf/{phone}/{kind}/{report}")
+@router.get("/ag_api/get_psy_pdf/{phone}/{kind}/{report}")
+async def get_psy_pdf(request: Request, phone: str, kind: str, report: str):
+    from helper.psy_reports import REPORT_FILES
+    from quiz_packages.psy.provider import load_packages
+
+    kind = kind.upper()
+    report_filename = REPORT_FILES.get(kind, {}).get(report.lower())
+    if report_filename is None:
+        return _report_error(321, "درخواست برای دریافت کارنامه نامعتبر است.")
+    return await _get_report_pdf(
+        request,
+        phone,
+        kind,
+        kind,
+        len(load_packages().PACKAGES[kind]["quizzes"]),
+        report_filename,
+        "ag_api/get_psy_pdf",
+        "get_psy_pdf",
+    )

@@ -1,0 +1,211 @@
+"""Structure-aware DOCX filling for PSY report templates.
+
+PSY templates mark optional content with paired marker paragraphs, e.g. a
+paragraph containing only ``Anxsum2`` before and after the level-2 block. The
+block may hold text, images and tables, and may sit inside table cells or text
+boxes. Kept blocks lose only their two marker paragraphs; dropped blocks are
+removed together with everything between the markers.
+"""
+
+from __future__ import annotations
+
+import re
+import zipfile
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+
+from lxml import etree
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+W = f"{{{W_NS}}}"
+_TEXT_PARTS = re.compile(r"word/(document|header\d*|footer\d*)\.xml")
+_VARIABLE = re.compile(r"\[[A-Z][A-Z0-9_]*\]")
+
+
+class TemplateError(ValueError):
+    """The template does not match what the report spec expects."""
+
+
+def _local(element) -> str:
+    return etree.QName(element).localname if isinstance(element.tag, str) else ""
+
+
+def _owner_paragraph(element):
+    node = element.getparent()
+    while node is not None and node.tag != f"{W}p":
+        node = node.getparent()
+    return node
+
+
+def own_text(paragraph) -> str:
+    """Paragraph text excluding text boxes nested inside it."""
+    return "".join(
+        node.text or ""
+        for node in paragraph.iter(f"{W}t")
+        if _owner_paragraph(node) is paragraph
+    )
+
+
+def _is_attached(element, root) -> bool:
+    node = element
+    while node is not None:
+        if node is root:
+            return True
+        node = node.getparent()
+    return False
+
+
+def _ensure_container_paragraph(container) -> None:
+    if _local(container) in {"tc", "txbxContent", "body"} and container.find(f"{W}p") is None:
+        paragraph = etree.SubElement(container, f"{W}p")
+        if _local(container) == "body":
+            section = container.find(f"{W}sectPr")
+            if section is not None:
+                section.addprevious(paragraph)
+
+
+def _path(element) -> list:
+    path = []
+    node = element
+    while node is not None:
+        path.append(node)
+        node = node.getparent()
+    return list(reversed(path))
+
+
+def _remove_range(start, end) -> None:
+    start_path, end_path = _path(start), _path(end)
+    depth = 0
+    while (
+        depth < min(len(start_path), len(end_path))
+        and start_path[depth] is end_path[depth]
+    ):
+        depth += 1
+    common = start_path[depth - 1]
+    if _local(common) == "tr":
+        raise TemplateError("marker pair spans table cells of one row")
+    first = start_path[depth] if depth < len(start_path) else start
+    last = end_path[depth] if depth < len(end_path) else end
+    children = list(common)
+    for child in children[children.index(first): children.index(last) + 1]:
+        common.remove(child)
+    _ensure_container_paragraph(common)
+
+
+def _remove_paragraph(paragraph) -> None:
+    parent = paragraph.getparent()
+    parent.remove(paragraph)
+    _ensure_container_paragraph(parent)
+
+
+class DocxTemplate:
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+        with zipfile.ZipFile(self.path) as archive:
+            self._entries = [(info, archive.read(info.filename)) for info in archive.infolist()]
+        self._trees = {
+            info.filename: etree.fromstring(data)
+            for info, data in self._entries
+            if _TEXT_PARTS.fullmatch(info.filename)
+        }
+        self._replaced_media: dict[str, bytes] = {}
+
+    @property
+    def document(self):
+        return self._trees["word/document.xml"]
+
+    def _paragraphs(self) -> Iterable:
+        for tree in self._trees.values():
+            yield from tree.iter(f"{W}p")
+
+    def marker_pairs(self, families: Iterable[str]) -> dict[str, list[tuple]]:
+        pattern = re.compile(rf"(?:{'|'.join(map(re.escape, families))})\d+")
+        found: dict[str, list] = defaultdict(list)
+        for paragraph in self._paragraphs():
+            text = own_text(paragraph).strip()
+            if pattern.fullmatch(text):
+                found[text].append(paragraph)
+        pairs = {}
+        for label, paragraphs in found.items():
+            if len(paragraphs) % 2:
+                raise TemplateError(f"{self.path.name}: unpaired marker {label}")
+            pairs[label] = list(zip(paragraphs[::2], paragraphs[1::2]))
+        return pairs
+
+    def apply_blocks(self, families: Iterable[str], keep: set[str]) -> None:
+        """Keep blocks whose label is in ``keep``; drop every other family block."""
+        families = tuple(families)
+        pairs = self.marker_pairs(families)
+        unknown = keep - set(pairs)
+        if unknown:
+            raise TemplateError(f"{self.path.name}: kept labels not in template: {sorted(unknown)}")
+        roots = {id(p): tree for tree in self._trees.values() for p in tree.iter(f"{W}p")}
+        for label, label_pairs in pairs.items():
+            if label in keep:
+                continue
+            for start, end in label_pairs:
+                root = roots[id(start)]
+                if _is_attached(start, root) and _is_attached(end, root):
+                    _remove_range(start, end)
+        for label in keep:
+            for start, end in pairs[label]:
+                root = roots[id(start)]
+                for marker in (start, end):
+                    if _is_attached(marker, root):
+                        _remove_paragraph(marker)
+        left = self.marker_pairs(families)
+        if left:
+            raise TemplateError(f"{self.path.name}: markers left after filling: {sorted(left)}")
+
+    def append_to_labels(self, values: Mapping[str, str]) -> None:
+        """Append a value to the first paragraph whose whole text is each field label."""
+        seen = set()
+        for paragraph in self._paragraphs():
+            label = own_text(paragraph).strip()
+            if label not in values or label in seen:
+                continue
+            runs = [run for run in paragraph.iter(f"{W}r") if _owner_paragraph(run) is paragraph]
+            run = etree.SubElement(paragraph, f"{W}r")
+            if runs and runs[-1].find(f"{W}rPr") is not None:
+                run.append(etree.fromstring(etree.tostring(runs[-1].find(f"{W}rPr"))))
+            text = etree.SubElement(run, f"{W}t")
+            text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            text.text = f" {values[label]}"
+            seen.add(label)
+        missing = set(values) - seen
+        if missing:
+            raise TemplateError(f"{self.path.name}: field labels not found: {sorted(missing)}")
+
+    def replace_variables(self, values: Mapping[str, str]) -> None:
+        from helper.office.word_helper import _replace_scl_report3_text_tokens
+
+        for name, tree in self._trees.items():
+            self._trees[name] = _replace_scl_report3_text_tokens(
+                etree.ElementTree(tree), {k: str(v) for k, v in values.items()}
+            ).getroot()
+        left = sorted({
+            match
+            for paragraph in self._paragraphs()
+            for match in _VARIABLE.findall(own_text(paragraph))
+        })
+        if left:
+            raise TemplateError(f"{self.path.name}: variables left unfilled: {left}")
+
+    def replace_media(self, media_name: str, data: bytes) -> None:
+        target = f"word/media/{media_name}"
+        if not any(info.filename == target for info, _ in self._entries):
+            raise TemplateError(f"{self.path.name}: media not found: {media_name}")
+        self._replaced_media[target] = data
+
+    def save(self, destination: Path | str) -> Path:
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+            for info, data in self._entries:
+                if info.filename in self._trees:
+                    data = etree.tostring(self._trees[info.filename], xml_declaration=True,
+                                          encoding="UTF-8", standalone=True)
+                data = self._replaced_media.get(info.filename, data)
+                archive.writestr(info, data)
+        return destination

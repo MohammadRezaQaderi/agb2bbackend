@@ -58,20 +58,45 @@ def test_report_catalog_returns_granted_psy_packages_without_fake_downloads():
         access={
             "AG": {"permission": 0, "limit": 0},
             "SCL": {"permission": 0, "limit": 0},
-            "PSY_ANX": {"permission": 1, "limit": 1},
+            "PSY_DEP": {"permission": 1, "limit": 1},
         },
-        quiz_counts={"AG": 7, "SCL": 4, "PSY_ANX": 5},
-        attempts_by_package={"AG": [], "SCL": [], "PSY_ANX": _attempts(5)},
-        queue_statuses={"AG": None, "SCL": None, "PSY_ANX": None},
+        quiz_counts={"AG": 7, "SCL": 4, "PSY_DEP": 5},
+        attempts_by_package={"AG": [], "SCL": [], "PSY_DEP": _attempts(5)},
+        queue_statuses={"AG": None, "SCL": None, "PSY_DEP": None},
         file_available=lambda _package, _filename: False,
     )
 
     psy = catalog["products"][2]
     assert psy["code"] == "PSY"
-    assert psy["reports"][0]["title"] == "کارنامه اضطراب"
+    assert psy["reports"][0]["title"] == "کارنامه افسردگی"
     assert psy["reports"][0]["status"] == "not_available"
     assert psy["reports"][0]["download_action"] is None
     assert psy["reports"][0]["can_download"] is False
+
+
+def test_psy_anx_reports_are_downloadable_and_advisor_reports_are_private():
+    kwargs = dict(
+        access={"PSY_ANX": {"permission": 1, "limit": 1}},
+        quiz_counts={"PSY_ANX": 5},
+        attempts_by_package={"PSY_ANX": _attempts(5)},
+        queue_statuses={"PSY_ANX": 2},
+        file_available=lambda _package, filename: filename == "PSY_ANX_Report.pdf",
+        product_filter="PSY",
+    )
+
+    student = build_student_report_catalog(**kwargs)["products"][0]["reports"]
+    assert [report["id"] for report in student] == ["psy_anx-report"]
+    assert student[0]["download_action"] == "get_psy_pdf"
+    assert student[0]["report_key"] == "report"
+    assert student[0]["can_download"] is True
+
+    advisor = build_student_report_catalog(**kwargs, include_advisor_reports=True)["products"][0]["reports"]
+    assert [report["id"] for report in advisor] == [
+        "psy_anx-report",
+        "psy_anx-summary",
+        "psy_anx-protocols",
+    ]
+    assert [report["status"] for report in advisor] == ["ready", "preparing", "preparing"]
 
 
 def test_report_catalog_requires_separate_report_permission():
