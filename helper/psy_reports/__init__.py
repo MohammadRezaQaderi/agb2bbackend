@@ -12,6 +12,7 @@ from helper.psy_reports import (
     anx,
     coping,
     dep,
+    eqiq,
     gardner,
     internet,
     mbti,
@@ -43,6 +44,7 @@ BUILDERS: dict[str, Callable[[PsyReportContext], list[DocumentPlan]]] = {
     mbti.PACKAGE: mbti.build_plans,
     gardner.PACKAGE: gardner.build_plans,
     scl90.PACKAGE: scl90.build_plans,
+    eqiq.PACKAGE: eqiq.build_plans,
 }
 
 # File names served to students and advisors, per package (see helper/report_catalog.py).
@@ -113,6 +115,10 @@ REPORT_FILES: dict[str, dict[str, str]] = {
     scl90.PACKAGE: {
         "report": "PSY_SCL90_Report.pdf",
         "summary": "PSY_SCL90_Summary.pdf",
+    },
+    eqiq.PACKAGE: {
+        "report": "PSY_EQ_IQ_Report.pdf",
+        "summary": "PSY_EQ_IQ_Summary.pdf",
     },
 }
 

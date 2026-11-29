@@ -71,8 +71,8 @@ def percent_of_range(raw: float, low: float, high: float) -> float:
 
 
 def level_by_cuts(score: float, cuts: Sequence[float]) -> int:
-    """1 + number of cut points the score reaches (cuts ascending)."""
-    return 1 + sum(score >= cut for cut in cuts)
+    """1 + number of cut points the score reaches (cuts ascending); tolerant of float noise at a cut."""
+    return 1 + sum(score >= cut - 1e-9 for cut in cuts)
 
 
 def item_score(package_name: str, answers: Mapping[str, Any] | None, question_id: int, scale: str) -> float:

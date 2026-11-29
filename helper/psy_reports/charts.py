@@ -190,9 +190,11 @@ def gradient_marker_bar(pct: float, color: str, width: int = 2000, height: int =
 
 
 def colored_radar(axes: Sequence[tuple[str, str]], values: Sequence[float], title: str,
-                  size: int = 1000) -> str:
-    """Radar card with one colour per axis label and point; axes = (label, colour)."""
-    cx, cy, radius = size / 2, size * 0.55, size * 0.24
+                  size: int = 1000, width: int | None = None) -> str:
+    """Radar card with one colour per axis label and point; axes = (label, colour).
+    ``width`` makes a wide card (height = ``size``) with the radar centred."""
+    width = width or size
+    cx, cy, radius = width / 2, size * 0.55, size * 0.24
     count = len(axes)
 
     def point(index, value):
@@ -203,7 +205,7 @@ def colored_radar(axes: Sequence[tuple[str, str]], values: Sequence[float], titl
     def polygon(vals):
         return " ".join(f"{x:.1f},{y:.1f}" for x, y in (point(i, v) for i, v in enumerate(vals)))
 
-    parts = _card(size, size, title)
+    parts = _card(width, size, title)
     for ring in (25, 50, 75, 100):
         parts.append(f'<polygon points="{polygon([ring] * count)}" fill="none" stroke="#C9CDE3" stroke-width="2"/>')
     for index in range(count):
@@ -217,7 +219,7 @@ def colored_radar(axes: Sequence[tuple[str, str]], values: Sequence[float], titl
         lx, ly = point(index, 128)
         anchor = "middle" if abs(lx - cx) < 5 else ("start" if lx > cx else "end")
         ly = ly - 18 if anchor == "middle" and ly < cy else ly
-        parts.append(_text(_label_x(lx, anchor, label, size, 34), ly + 12, label, 34, color, anchor))
+        parts.append(_text(_label_x(lx, anchor, label, width, 34), ly + 12, label, 34, color, anchor))
     parts.append("</svg>")
     return "".join(parts)
 
@@ -282,10 +284,11 @@ def tube_chart(pct: float, color: str, width: int = 352, height: int = 1028) -> 
 
 
 def column_chart(items: Sequence[tuple[str, float, str]], title: str,
-                 width: int = 2000, height: int = 1200) -> str:
-    """Card of coloured columns (label, percent, colour), first item on the right, percent on top."""
+                 width: int = 2000, height: int = 1200, value_labels: Sequence[str] | None = None) -> str:
+    """Card of coloured columns (label, percent, colour), first item on the right, percent on top.
+    ``value_labels`` replaces the «٪n» text above each column."""
     parts = _card(width, height, title)
-    left, right, top, bottom = 100, width - 100, 200, 950
+    left, right, top, bottom = 100, width - 100, 200, height - 250
     slot = (right - left) / len(items)
     bar_w = slot * 0.65
     for index, (label, pct, color) in enumerate(items):
@@ -293,7 +296,8 @@ def column_chart(items: Sequence[tuple[str, float, str]], title: str,
         top_y = bottom - (bottom - top) * max(0.0, min(100.0, pct)) / 100
         parts.append(f'<rect x="{cx - bar_w / 2:.1f}" y="{top_y:.1f}" width="{bar_w:.1f}" '
                      f'height="{max(bottom - top_y, 30):.1f}" rx="26" fill="{color}"/>')
-        parts.append(_text(cx, top_y - 22, f"٪{fa_int(pct)}", 40, INK))
+        shown = value_labels[index] if value_labels else f"٪{fa_int(pct)}"
+        parts.append(_text(cx, top_y - 22, shown, 40, INK))
         parts.append(_text(cx, bottom + 72, label, 38, INK))
     parts.append(f'<line x1="{left}" x2="{right}" y1="{bottom}" y2="{bottom}" stroke="#3D51A1" stroke-width="5"/>')
     parts.append("</svg>")
@@ -318,5 +322,24 @@ def zone_bar_chart(items: Sequence[tuple[str, float, str]], zones: Sequence[tupl
         parts.append(f'<rect x="{right - length:.1f}" y="{cy - bar_h / 2:.1f}" width="{length:.1f}" height="{bar_h:.1f}" '
                      f'rx="{bar_h / 2:.1f}" fill="{color}"/>')
         parts.append(_text(1920, cy + 12, label, 36, INK, "end"))
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def track_bar_chart(items: Sequence[tuple[str, float, str]], title: str,
+                    width: int = 1200, height: int = 1300) -> str:
+    """Horizontal bars (label, percent, colour) on pale tracks, growing right-to-left, labels on the right."""
+    parts = _card(width, height, title)
+    left, right, top, bottom = 90, width - 360, 130, height - 60
+    step = (bottom - top) / len(items)
+    bar_h = min(40, step * 0.55)
+    for index, (label, pct, color) in enumerate(items):
+        cy = top + step * (index + 0.5)
+        parts.append(f'<rect x="{left}" y="{cy - bar_h / 2:.1f}" width="{right - left}" height="{bar_h:.1f}" '
+                     f'rx="{bar_h / 2:.1f}" fill="{_pale(color, 0.85)}"/>')
+        length = max((right - left) * max(0.0, min(100.0, pct)) / 100, bar_h)
+        parts.append(f'<rect x="{right - length:.1f}" y="{cy - bar_h / 2:.1f}" width="{length:.1f}" '
+                     f'height="{bar_h:.1f}" rx="{bar_h / 2:.1f}" fill="{color}"/>')
+        parts.append(_text(width - 60, cy + 11, label, 30, INK, "end"))
     parts.append("</svg>")
     return "".join(parts)
