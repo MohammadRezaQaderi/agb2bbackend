@@ -18,6 +18,16 @@ def _text(x, y, value, size, fill=INK, anchor="middle", weight="bold"):
             f'font-weight="{weight}" fill="{fill}" text-anchor="{anchor}">{escape(str(value))}</text>')
 
 
+def _label_x(x: float, anchor: str, label: str, size: float, font: float, margin: float = 24) -> float:
+    """Keep a side label inside the image, using a rough width estimate for Persian text."""
+    width = len(label) * font * 0.52
+    if anchor == "end":
+        return max(x, width + margin)
+    if anchor == "start":
+        return min(x, size - width - margin)
+    return x
+
+
 def severity_bar_chart(
     items: Sequence[tuple[str, float, int]],
     thresholds: Sequence[float] = (40, 70),
@@ -95,9 +105,7 @@ def profile_radar_chart(
     for index, label in enumerate(axes):
         x, y = point(index, 128)
         anchor = "middle" if abs(x - cx) < 5 else ("start" if x > cx else "end")
-        if anchor == "start":
-            x = min(x, size - 20) - 0
-        parts.append(_text(x, y + 14, label, 40, INK, anchor))
+        parts.append(_text(_label_x(x, anchor, label, size, 40), y + 14, label, 40, INK, anchor))
     parts.append(f'<line x1="{size - 60}" x2="{size - 150}" y1="62" y2="62" stroke="{SERIES}" stroke-width="8"/>')
     parts.append(_text(size - 175, 75, "آزمون فعلی", 36, SERIES, "end"))
     if previous is not None:
@@ -115,3 +123,100 @@ def render_png(svg: str) -> bytes:
 
     _register_bundled_iran_font()
     return cairosvg.svg2png(bytestring=_shape_svg_text(svg))
+
+
+def _card(width, height, title=None):
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+             f'viewBox="0 0 {width} {height}" direction="ltr">',
+             f'<rect width="{width}" height="{height}" fill="#FFFFFF"/>',
+             f'<rect x="6" y="6" width="{width - 12}" height="{height - 12}" rx="40" fill="#F9FAFE" '
+             f'stroke="#B7BEDD" stroke-width="4"/>']
+    if title:
+        parts.append(_text(width / 2, 88, title, 48, "#3D51A1"))
+    return parts
+
+
+def _pale(color: str, amount: float = 0.86) -> str:
+    """Mix a #RRGGBB colour with white."""
+    r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+    mix = lambda c: round(c + (255 - c) * amount)
+    return f"#{mix(r):02X}{mix(g):02X}{mix(b):02X}"
+
+
+def bipolar_chart(rows: Sequence[tuple[str, str, float, str]], title: str,
+                  width: int = 2000, height: int = 1000) -> str:
+    """Rows of (high-pole label, low-pole label, percent 0–100, colour); bars grow from the centre line
+    toward the high pole (right) above 50 and toward the low pole (left) below 50."""
+    parts = _card(width, height, title)
+    left, right = 520, width - 520
+    centre = (left + right) / 2
+    half = (right - left) / 2
+    top, step, bar_h = 190, 160, 68
+    for index, (high, low, pct, color) in enumerate(rows):
+        cy = top + index * step
+        parts.append(f'<rect x="{left}" y="{cy - bar_h / 2}" width="{right - left}" height="{bar_h}" '
+                     f'rx="{bar_h / 2}" fill="{_pale(color)}"/>')
+        length = half * abs(pct - 50) / 50
+        if length > 1:
+            x = centre if pct >= 50 else centre - length
+            parts.append(f'<rect x="{x:.1f}" y="{cy - bar_h / 2}" width="{max(length, bar_h):.1f}" '
+                         f'height="{bar_h}" rx="{bar_h / 2}" fill="{color}"/>')
+        bold_high = pct >= 50
+        parts.append(_text(right + 20, cy + 14, high, 40, INK if bold_high else MUTED, "start",
+                           "bold" if bold_high else "normal"))
+        parts.append(_text(left - 20, cy + 14, low, 40, MUTED if bold_high else INK, "end",
+                           "normal" if bold_high else "bold"))
+    parts.append(f'<line x1="{centre}" x2="{centre}" y1="150" y2="{top + step * (len(rows) - 1) + 110}" '
+                 f'stroke="#3D51A1" stroke-width="4"/>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def gradient_marker_bar(pct: float, color: str, width: int = 2000, height: int = 100) -> str:
+    """Thin gradient bar (pale → colour, left → right) with a marker showing the percent."""
+    left, right = 40, width - 40
+    x = left + (right - left) * max(0.0, min(100.0, pct)) / 100
+    x = min(max(x, left + 40), right - 40)
+    return "".join([
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" direction="ltr">',
+        f'<defs><linearGradient id="g" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="{_pale(color)}"/>'
+        f'<stop offset="1" stop-color="{color}"/></linearGradient></defs>',
+        f'<rect x="{left}" y="30" width="{right - left}" height="40" fill="url(#g)"/>',
+        f'<circle cx="{x:.1f}" cy="50" r="38" fill="#FFFFFF" stroke="{color}" stroke-width="7"/>',
+        _text(x, 62, fa_int(pct), 34, color),
+        "</svg>",
+    ])
+
+
+def colored_radar(axes: Sequence[tuple[str, str]], values: Sequence[float], title: str,
+                  size: int = 1000) -> str:
+    """Radar card with one colour per axis label and point; axes = (label, colour)."""
+    cx, cy, radius = size / 2, size * 0.55, size * 0.24
+    count = len(axes)
+
+    def point(index, value):
+        angle = -math.pi / 2 + 2 * math.pi * index / count
+        r = radius * max(0.0, min(100.0, value)) / 100
+        return cx + r * math.cos(angle), cy + r * math.sin(angle)
+
+    def polygon(vals):
+        return " ".join(f"{x:.1f},{y:.1f}" for x, y in (point(i, v) for i, v in enumerate(vals)))
+
+    parts = _card(size, size, title)
+    for ring in (25, 50, 75, 100):
+        parts.append(f'<polygon points="{polygon([ring] * count)}" fill="none" stroke="#C9CDE3" stroke-width="2"/>')
+    for index in range(count):
+        x, y = point(index, 100)
+        parts.append(f'<line x1="{cx}" y1="{cy}" x2="{x:.1f}" y2="{y:.1f}" stroke="#C9CDE3" stroke-width="2"/>')
+    parts.append(f'<polygon points="{polygon(values)}" fill="{SERIES}" fill-opacity="0.35" '
+                 f'stroke="{SERIES}" stroke-width="3"/>')
+    for index, ((label, color), value) in enumerate(zip(axes, values)):
+        x, y = point(index, value)
+        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="16" fill="{color}"/>')
+        lx, ly = point(index, 128)
+        anchor = "middle" if abs(lx - cx) < 5 else ("start" if lx > cx else "end")
+        ly = ly - 18 if anchor == "middle" and ly < cy else ly
+        parts.append(_text(_label_x(lx, anchor, label, size, 34), ly + 12, label, 34, color, anchor))
+    parts.append("</svg>")
+    return "".join(parts)

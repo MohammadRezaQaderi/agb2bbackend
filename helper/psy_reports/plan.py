@@ -14,6 +14,7 @@ class DocumentPlan:
     output: str                   # file stem, e.g. PSY_ANX_Report
     families: tuple[str, ...]     # marker families this template uses
     keep: set[str]                # marker labels whose blocks stay
+    exact_labels: tuple[str, ...] = ()  # un-numbered marker labels (e.g. NEO's E-H, COMBO-NONE)
     variables: dict[str, str] = field(default_factory=dict)
     fields: dict[str, str] = field(default_factory=dict)
     dotted_fields: dict[str, str] = field(default_factory=dict)
@@ -21,7 +22,7 @@ class DocumentPlan:
 
     def fill(self, template_dir: Path, destination_dir: Path, suffix: str = "") -> Path:
         document = DocxTemplate(template_dir / self.template)
-        document.apply_blocks(self.families, self.keep)
+        document.apply_blocks(self.families, self.keep, self.exact_labels)
         if self.fields:
             document.append_to_labels(self.fields)
         if self.dotted_fields:

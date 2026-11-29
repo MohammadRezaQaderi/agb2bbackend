@@ -119,8 +119,11 @@ class DocxTemplate:
         for tree in self._trees.values():
             yield from tree.iter(f"{W}p")
 
-    def marker_pairs(self, families: Iterable[str]) -> dict[str, list[tuple]]:
-        pattern = re.compile(rf"(?:{'|'.join(map(re.escape, families))})\d+")
+    def marker_pairs(self, families: Iterable[str], exact: Iterable[str] = ()) -> dict[str, list[tuple]]:
+        """Pairs for numbered families (``Anxsum`` → Anxsum1…) and exact labels (``E-H``, ``COMBO-NONE``)."""
+        alternatives = [rf"(?:{'|'.join(map(re.escape, families))})\d+"] if families else []
+        alternatives += [re.escape(label) for label in exact]
+        pattern = re.compile("|".join(alternatives) or r"(?!)")
         found: dict[str, list] = defaultdict(list)
         for paragraph in self._paragraphs():
             text = own_text(paragraph).strip()
@@ -133,10 +136,10 @@ class DocxTemplate:
             pairs[label] = list(zip(paragraphs[::2], paragraphs[1::2]))
         return pairs
 
-    def apply_blocks(self, families: Iterable[str], keep: set[str]) -> None:
+    def apply_blocks(self, families: Iterable[str], keep: set[str], exact: Iterable[str] = ()) -> None:
         """Keep blocks whose label is in ``keep``; drop every other family block."""
-        families = tuple(families)
-        pairs = self.marker_pairs(families)
+        families, exact = tuple(families), tuple(exact)
+        pairs = self.marker_pairs(families, exact)
         unknown = keep - set(pairs)
         if unknown:
             raise TemplateError(f"{self.path.name}: kept labels not in template: {sorted(unknown)}")
@@ -154,7 +157,7 @@ class DocxTemplate:
                 for marker in (start, end):
                     if _is_attached(marker, root):
                         _remove_paragraph(marker)
-        left = self.marker_pairs(families)
+        left = self.marker_pairs(families, exact)
         if left:
             raise TemplateError(f"{self.path.name}: markers left after filling: {sorted(left)}")
 
