@@ -169,6 +169,8 @@ def test_psy_package_without_reports_only_stores_labels(monkeypatch):
     monkeypatch.setattr(scheduler_module, "list_attempts_for_user_kind", Mock(return_value=[]))
     render = Mock()
     monkeypatch.setattr("helper.psy_reports.render_psy_reports", render)
+    monkeypatch.setattr("helper.psy_reports.has_reports", lambda package_name: False)
+    monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={}))
     monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={"1": 2}))
 
     runtime = Mock(package_name="PSY_MBTI", definition_versions=("v1",), scoring_version="v1")

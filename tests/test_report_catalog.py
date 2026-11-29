@@ -53,7 +53,8 @@ def test_report_catalog_explains_incomplete_and_missing_queue():
     assert scl["status"] == "not_requested"
 
 
-def test_report_catalog_returns_granted_psy_packages_without_fake_downloads():
+def test_report_catalog_returns_granted_psy_packages_without_fake_downloads(monkeypatch):
+    monkeypatch.setattr("helper.report_catalog.PSY_REPORT_FILES", {})
     catalog = build_student_report_catalog(
         access={
             "AG": {"permission": 0, "limit": 0},

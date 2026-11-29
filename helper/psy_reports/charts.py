@@ -220,3 +220,36 @@ def colored_radar(axes: Sequence[tuple[str, str]], values: Sequence[float], titl
         parts.append(_text(_label_x(lx, anchor, label, size, 34), ly + 12, label, 34, color, anchor))
     parts.append("</svg>")
     return "".join(parts)
+
+
+def donut_chart(right_label: str, left_label: str, right_pct: float, color: str,
+                centre_label: str, centre_pct: float, width: int = 966, height: int = 891) -> str:
+    """Two-pole donut: the right pole's share in ``color`` clockwise from the top, the rest pale."""
+    cx, cy, outer, inner = width / 2, height * 0.55, 250, 120
+    share = max(0.0, min(100.0, right_pct)) / 100
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+             f'viewBox="0 0 {width} {height}" direction="ltr">',
+             f'<rect width="{width}" height="{height}" fill="#FFFFFF"/>',
+             f'<rect x="6" y="6" width="{width - 12}" height="{height - 12}" rx="40" fill="{_pale(color, 0.95)}" '
+             f'stroke="{_pale(color, 0.5)}" stroke-width="5"/>',
+             f'<circle cx="{cx}" cy="{cy}" r="{(outer + inner) / 2}" fill="none" stroke="{_pale(color, 0.6)}" '
+             f'stroke-width="{outer - inner}"/>']
+    if share >= 0.999:
+        parts.append(f'<circle cx="{cx}" cy="{cy}" r="{(outer + inner) / 2}" fill="none" stroke="{color}" '
+                     f'stroke-width="{outer - inner}"/>')
+    elif share > 0.001:
+        angle = 2 * math.pi * share
+        end = (cx + outer * math.sin(angle), cy - outer * math.cos(angle))
+        end_in = (cx + inner * math.sin(angle), cy - inner * math.cos(angle))
+        large = 1 if share > 0.5 else 0
+        parts.append(
+            f'<path d="M {cx} {cy - outer} A {outer} {outer} 0 {large} 1 {end[0]:.1f} {end[1]:.1f} '
+            f'L {end_in[0]:.1f} {end_in[1]:.1f} A {inner} {inner} 0 {large} 0 {cx} {cy - inner} Z" fill="{color}"/>')
+    parts.append(f'<circle cx="{cx}" cy="{cy}" r="{inner}" fill="#FFFFFF"/>')
+    right_wins = right_pct > 50  # exact ties go to the left pole (I, N, F, P)
+    parts.append(_text(width - 90, 115, right_label, 46, color if right_wins else _pale(color, 0.35), "end"))
+    parts.append(_text(90, 115, left_label, 46, _pale(color, 0.35) if right_wins else color, "start"))
+    parts.append(_text(cx, cy + 10, f"٪{fa_int(centre_pct)}", 64, INK))
+    parts.append(_text(cx, cy + 62, centre_label, 34, MUTED, weight="normal"))
+    parts.append("</svg>")
+    return "".join(parts)
