@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from helper.psy_reports import anx
+from helper.psy_reports import anx, dep
 from helper.psy_reports.context import PsyAttempt, PsyReportContext, PsyStudent
 from helper.psy_reports.history import build_history_metadata, history_attempts
 from helper.psy_reports.plan import DocumentPlan
@@ -17,6 +17,7 @@ TEMPLATE_DIR = Path(__file__).resolve().parents[2] / "report_templates" / "psy"
 
 BUILDERS: dict[str, Callable[[PsyReportContext], list[DocumentPlan]]] = {
     anx.PACKAGE: anx.build_plans,
+    dep.PACKAGE: dep.build_plans,
 }
 
 # File names served to students and advisors, per package (see helper/report_catalog.py).
@@ -25,6 +26,11 @@ REPORT_FILES: dict[str, dict[str, str]] = {
         "report": "PSY_ANX_Report.pdf",
         "summary": "PSY_ANX_Summary.pdf",
         "protocols": "PSY_ANX_Protocols.pdf",
+    },
+    dep.PACKAGE: {
+        "report": "PSY_DEP_Report.pdf",
+        "summary": "PSY_DEP_Summary.pdf",
+        "protocols": "PSY_DEP_Protocols.pdf",
     },
 }
 

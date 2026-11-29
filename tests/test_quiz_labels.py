@@ -123,6 +123,7 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
     monkeypatch.setattr(scheduler_module, "list_attempts_for_user_kind", Mock(return_value=[]))
     render = Mock()
     monkeypatch.setattr("helper.psy_reports.render_psy_reports", render)
+    monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={"1": 2}))
 
     runtime = Mock(
         package_name="PSY_ANX",
@@ -154,6 +155,7 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
     assert directory == "/tmp/reports/0912"
     assert context.student.grade == "دهم - ریاضی"
     assert context.current.raw == {"pen.worry": 10}
+    assert context.current.answers == {"1": 2}
     assert [call.kwargs["status"] for call in update_status.call_args_list] == [1, 1, 2]
 
 
@@ -167,9 +169,10 @@ def test_psy_package_without_reports_only_stores_labels(monkeypatch):
     monkeypatch.setattr(scheduler_module, "list_attempts_for_user_kind", Mock(return_value=[]))
     render = Mock()
     monkeypatch.setattr("helper.psy_reports.render_psy_reports", render)
+    monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={"1": 2}))
 
-    runtime = Mock(package_name="PSY_DEP", definition_versions=("v1",), scoring_version="v1")
-    runtime.score_user.return_value = ({"phq.dep": 3}, [])
+    runtime = Mock(package_name="PSY_MBTI", definition_versions=("v1",), scoring_version="v1")
+    runtime.score_user.return_value = ({"I": 3}, [])
     report_scheduler = scheduler_module.AGReportScheduler.__new__(scheduler_module.AGReportScheduler)
     report_scheduler._log_error = Mock()
 

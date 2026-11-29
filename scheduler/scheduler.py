@@ -1168,6 +1168,7 @@ class AGReportScheduler:
 
     def _handle_psy_labels(self, user_id: str, runtime_provider=None) -> None:
         """Compute and persist PSY labels, then render the package reports if it has any."""
+        from helper.quiz import answer_store
         from helper.psy_reports import (
             PsyAttempt,
             PsyReportContext,
@@ -1233,7 +1234,11 @@ class AGReportScheduler:
             context = PsyReportContext(
                 package_name=report_kind,
                 student=PsyStudent(student_name, grade, institute_name, consultant_name),
-                current=PsyAttempt(raw=dict(labels), date=attempt_marker),
+                current=PsyAttempt(
+                    raw=dict(labels),
+                    date=attempt_marker,
+                    answers=answer_store.get_answers_for_user_kind(int(user_id), report_kind),
+                ),
                 history=tuple(history_attempts(metadata)),
             )
             render_psy_reports(context, self._create_report_directory(phone))

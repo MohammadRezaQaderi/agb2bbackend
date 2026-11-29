@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class PsyAttempt:
 
     raw: Mapping[str, float]
     date: datetime | None = None
+    answers: Mapping[str, Any] | None = None  # question_id -> answer id(s); current attempt only
 
 
 @dataclass(frozen=True)
@@ -71,3 +73,23 @@ def percent_of_range(raw: float, low: float, high: float) -> float:
 def level_by_cuts(score: float, cuts: Sequence[float]) -> int:
     """1 + number of cut points the score reaches (cuts ascending)."""
     return 1 + sum(score >= cut for cut in cuts)
+
+
+def item_score(package_name: str, answers: Mapping[str, Any] | None, question_id: int, scale: str) -> float:
+    """Score one answered question on ``scale`` (0 when unanswered)."""
+    from quiz_packages.psy.provider import load_packages
+
+    selected = (answers or {}).get(str(question_id))
+    if selected is None:
+        return 0.0
+    selected = selected if isinstance(selected, list) else [selected]
+    question = next(
+        q for q in load_packages().PACKAGES[package_name]["scoring_questions"]
+        if q["question_id"] == question_id
+    )
+    return float(sum(
+        value
+        for answer_id in selected
+        for name, value in question["answers"].get(int(answer_id), ())
+        if name == scale
+    ))

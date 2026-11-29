@@ -7,17 +7,23 @@ Rules follow tag_subscale_mapping_final.xlsx (sheets «نگاشت تگ‌ها»,
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
-
 from helper.psy_reports.charts import profile_radar_chart, render_png, severity_bar_chart
+from helper.psy_reports.common import (
+    header_variables,
+    history_variables,
+    priority_variables,
+    schedule_variables,
+    score_variables,
+    student_fields,
+    trend,
+)
 from helper.psy_reports.context import (
-    PsyAttempt,
     PsyReportContext,
     level_by_cuts,
     percent_of_range,
     subscale_ranges,
 )
-from helper.psy_reports.formatting import fa, fa_delta, fa_int, jalali_date
+from helper.psy_reports.formatting import fa_delta, fa_int
 from helper.psy_reports.plan import DocumentPlan
 
 PACKAGE = "PSY_ANX"
@@ -35,7 +41,6 @@ INDEX_CUTS = (25, 50, 75)     # four levels: <25 · 25–49 · 50–74 · ≥75
 PROFILE_PARTS = ("WOR", "EXAM", "AVOID")  # Anxprofile1–3, ties resolved in this order
 PROFILE_NAMES = {1: "نگرانی مزمن", 2: "اضطراب امتحان", 3: "اجتناب تحصیلی"}
 INDEX_LEVEL_NAMES = {1: "طبیعی", 2: "خفیف", 3: "متوسط", 4: "شدید"}
-TREND_THRESHOLD = 5
 SECONDARY_MIN = 40
 
 
@@ -80,15 +85,6 @@ def score(raw_scores: dict[str, float]) -> AnxScores:
     return AnxScores(raw, std, level, index, index_level, profile, secondary)
 
 
-def _trend(current: AnxScores, previous: AnxScores | None) -> int:
-    if previous is None:
-        return 4
-    delta = current.index - previous.index
-    if abs(delta) < TREND_THRESHOLD:
-        return 2
-    return 1 if delta < 0 else 3
-
-
 PRIORITY_TEXT = {
     "WOR": "مدیریت نگرانی مزمن با «زمان نگرانی» و «درخت تصمیم نگرانی»",
     "EXAM": "کاهش اضطراب امتحان با امتحان‌های تمرینی تدریجی و برنامهٔ روز امتحان",
@@ -109,8 +105,7 @@ def _priorities(scores: AnxScores) -> list[str]:
     )
     items.extend(PRIORITY_TEXT[key] for key in flagged)
     items.append("پایش دوره‌ای و تقویت مهارت‌های آرام‌سازی")
-    items = list(dict.fromkeys(items))[:3]
-    return items + ["—"] * (3 - len(items))
+    return items
 
 
 def _portrait(scores: AnxScores) -> str:
@@ -150,11 +145,7 @@ def _student_report(context: PsyReportContext, scores: AnxScores) -> DocumentPla
                   "Avoidsum", "Avoidadvice", "Studysum", "Studyadvice", "Riskadvice",
                   "Anxprofile", "Secprofile"),
         keep=keep,
-        fields={
-            "نام و نام خانوادگی:": context.student.name or "—",
-            "پایه و رشته:": context.student.grade or "—",
-            "تاریخ:": jalali_date(context.current.date),
-        },
+        fields=student_fields(context),
     )
 
 
@@ -164,7 +155,7 @@ def _summary_report(context: PsyReportContext, scores: AnxScores) -> DocumentPla
         f"Kanx{scores.index_level}", f"Canxsum{scores.index_level}",
         f"Kprofile{scores.profile}",
         f"Kacad{scores.level['ACAD']}", f"Cacadsum{scores.level['ACAD']}",
-        f"Ktrend{_trend(scores, previous)}",
+        f"Ktrend{trend(scores.index, previous.index if previous else None)}",
         f"Cworsum{scores.level['WOR']}", f"Cexamsum{scores.level['EXAM']}",
         f"Cavoidsum{scores.level['AVOID']}", f"Crisksum{scores.risk}",
         f"Kproto{scores.protocol}", f"Ksteps{scores.protocol}", f"Krefer{scores.risk}",
@@ -174,35 +165,18 @@ def _summary_report(context: PsyReportContext, scores: AnxScores) -> DocumentPla
             keep.add(f"{family}1")
 
     variables = {
-        "[STUDENT_NAME]": context.student.name or "—",
-        "[GRADE]": context.student.grade or "—",
-        "[TEST_DATE]": jalali_date(context.current.date),
-        "[ATTEMPT_NO]": fa(context.attempt_number),
-        "[ATTEMPT_TOTAL]": fa(context.attempt_number),
+        **header_variables(context),
         "[ANX_IDX]": fa_int(scores.index),
         "[ANX_DELTA]": fa_delta(scores.index - previous.index if previous else None),
         "[PORTRAIT]": _portrait(scores),
+        **score_variables(PARTS, scores.raw, scores.std, previous.std if previous else None),
+        **priority_variables(_priorities(scores)),
+        **history_variables(context, {
+            "ANX_IDX": lambda attempt: score(dict(attempt.raw)).index,
+            **{key: (lambda attempt, key=key: score(dict(attempt.raw)).std[key]) for key in PARTS},
+        }),
+        **schedule_variables(context, scores.protocol),
     }
-    for key in PARTS:
-        variables[f"[{key}_RAW]"] = fa_int(scores.raw[key])
-        variables[f"[{key}_STD]"] = fa_int(scores.std[key])
-        variables[f"[{key}_DELTA]"] = fa_delta(scores.std[key] - previous.std[key] if previous else None)
-    for number, text in enumerate(_priorities(scores), start=1):
-        variables[f"[PRIORITY_{number}]"] = text
-
-    recent: list[PsyAttempt] = [*context.history, context.current][-3:]
-    for slot in range(1, 4):
-        attempt = recent[slot - 1] if slot <= len(recent) else None
-        attempt_scores = score(dict(attempt.raw)) if attempt else None
-        variables[f"[T{slot}_DATE]"] = jalali_date(attempt.date) if attempt else "—"
-        variables[f"[T{slot}_ANX_IDX]"] = fa_int(attempt_scores.index) if attempt_scores else "—"
-        for key in PARTS:
-            variables[f"[T{slot}_{key}]"] = fa_int(attempt_scores.std[key]) if attempt_scores else "—"
-
-    test_date = context.current.date
-    variables["[NEXT_SESSION]"] = jalali_date(test_date + timedelta(days=7)) if test_date else "—"
-    retest_weeks = 6 if scores.protocol == 1 else 4
-    variables["[RETEST_DATE]"] = jalali_date(test_date + timedelta(weeks=retest_weeks)) if test_date else "—"
 
     bar = severity_bar_chart([
         (PARTS[key][1], scores.std[key], scores.level[key])
