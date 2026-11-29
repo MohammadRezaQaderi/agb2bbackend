@@ -19,6 +19,7 @@ from helper.diagram.scl_report3.report import _register_bundled_iran_font, _shap
 from helper.office.word_helper import (
     _replace_scl_report3_text_tokens,
     convert_docx_to_pdf,
+    stabilize_tables_after_page_breaks,
     unzip_word_file,
     zip_word_folder,
 )
@@ -444,6 +445,7 @@ def generate_study_skills_report_documents(
     document_tree = etree.parse(str(document_path), etree.XMLParser(remove_blank_text=False))
     _filter_psshi_blocks(document_tree, levels, selected_challenge)
     _relax_orphan_skill_page_breaks(document_tree)
+    stabilize_tables_after_page_breaks(document_tree)
     replacements = {
         "#name": student_name,
         "#con_name": consultant_name,

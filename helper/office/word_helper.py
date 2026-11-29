@@ -1512,6 +1512,72 @@ def generate_forth_report_documents(
         raise RuntimeError(f"Failed to generate SCL Report4 study-skills documents: {exc}") from exc
 
 
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def stabilize_tables_after_page_breaks(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Work around LibreOffice losing table formatting at the top of a page.
+
+    In the SCL templates each section starts with a table whose first cell holds an
+    icon wrapped in ``mc:AlternateContent`` (a "wps" choice around a plain inline
+    picture, plus a VML fallback), right after an empty paragraph containing only
+    a page break. LibreOffice moves such a break onto the following table, and on
+    the server's build those tables then lose their cell shading or layout.
+    Neither change below alters how the page looks:
+
+    * an ``mc:AlternateContent`` whose choice is just an inline picture is replaced
+      by that picture;
+    * an empty paragraph that only carries a page-break run and is followed by a
+      table gets ``w:pageBreakBefore`` instead, so it stays a real paragraph and the
+      table is no longer the element receiving the break.
+    """
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    w, mc = f"{{{_W_NS}}}", f"{{{_MC_NS}}}"
+
+    for alternate in list(root.iter(f"{mc}AlternateContent")):
+        choice = alternate.find(f"{mc}Choice")
+        if choice is None:
+            continue
+        drawings = [child for child in choice if child.tag == f"{w}drawing"]
+        is_inline_picture = (
+            len(drawings) == len(choice) == 1
+            and drawings[0].find("{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}inline")
+            is not None
+        )
+        if is_inline_picture:
+            alternate.getparent().replace(alternate, drawings[0])
+
+    body = root.find(f"{w}body")
+    if body is None:
+        return xml_tree
+    children = list(body)
+    for index, paragraph in enumerate(children[:-1]):
+        if paragraph.tag != f"{w}p" or children[index + 1].tag != f"{w}tbl":
+            continue
+        if "".join(node.text or "" for node in paragraph.iter(f"{w}t")).strip():
+            continue
+        breaks = [br for br in paragraph.iter(f"{w}br") if br.get(f"{w}type") == "page"]
+        if not breaks or paragraph.find(f".//{w}drawing") is not None:
+            continue
+        for br in breaks:
+            br.getparent().remove(br)
+        properties = paragraph.find(f"{w}pPr")
+        if properties is None:
+            properties = etree.Element(f"{w}pPr")
+            paragraph.insert(0, properties)
+        if properties.find(f"{w}pageBreakBefore") is None:
+            # Schema order: pStyle, keepNext, keepLines, pageBreakBefore, ...
+            leading = 0
+            for child in properties:
+                if child.tag in (f"{w}pStyle", f"{w}keepNext", f"{w}keepLines"):
+                    leading += 1
+                else:
+                    break
+            properties.insert(leading, etree.Element(f"{w}pageBreakBefore"))
+    return xml_tree
+
+
 def _generate_scl_level_report_documents(
         template: Path,
         report_name: str,
@@ -1543,6 +1609,7 @@ def _generate_scl_level_report_documents(
     )
     # Keep only the block for the student's level in each factor (<prefix>fast1..4).
     tree = remove_labeled_texts(tree, unneeded, needed)
+    tree = stabilize_tables_after_page_breaks(tree)
     # Cover tokens such as "#name" are split across runs in the templates, so
     # use the run-spanning SCL replacer.
     tree = _replace_scl_report3_text_tokens(
