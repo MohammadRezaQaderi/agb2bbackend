@@ -16,6 +16,7 @@ class DocumentPlan:
     keep: set[str]                # marker labels whose blocks stay
     variables: dict[str, str] = field(default_factory=dict)
     fields: dict[str, str] = field(default_factory=dict)
+    dotted_fields: dict[str, str] = field(default_factory=dict)
     media: dict[str, bytes] = field(default_factory=dict)
 
     def fill(self, template_dir: Path, destination_dir: Path, suffix: str = "") -> Path:
@@ -23,6 +24,8 @@ class DocumentPlan:
         document.apply_blocks(self.families, self.keep)
         if self.fields:
             document.append_to_labels(self.fields)
+        if self.dotted_fields:
+            document.fill_dotted_fields(self.dotted_fields)
         document.replace_variables(self.variables)
         for name, data in self.media.items():
             document.replace_media(name, data)

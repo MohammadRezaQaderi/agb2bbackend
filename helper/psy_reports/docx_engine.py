@@ -177,6 +177,25 @@ class DocxTemplate:
         if missing:
             raise TemplateError(f"{self.path.name}: field labels not found: {sorted(missing)}")
 
+    def fill_dotted_fields(self, values: Mapping[str, str]) -> None:
+        """Replace «label: .........» placeholders (label and dots in one paragraph) with the value."""
+        seen = set()
+        for paragraph in self._paragraphs():
+            text = own_text(paragraph).strip()
+            for label, value in values.items():
+                rest = text[len(label):].strip() if text.startswith(label) else ""
+                if label in seen or not rest or set(rest) - {".", "…"}:
+                    continue
+                nodes = [n for n in paragraph.iter(f"{W}t") if _owner_paragraph(n) is paragraph]
+                nodes[0].text = f"{label} {value}"
+                nodes[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                for node in nodes[1:]:
+                    node.text = ""
+                seen.add(label)
+        missing = set(values) - seen
+        if missing:
+            raise TemplateError(f"{self.path.name}: dotted fields not found: {sorted(missing)}")
+
     def replace_variables(self, values: Mapping[str, str]) -> None:
         from helper.office.word_helper import _replace_scl_report3_text_tokens
 
