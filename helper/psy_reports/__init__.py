@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from helper.psy_reports import anx, dep, internet
+from helper.psy_reports import anx, dep, internet, motivation
 from helper.psy_reports.context import PsyAttempt, PsyReportContext, PsyStudent
 from helper.psy_reports.history import build_history_metadata, history_attempts
 from helper.psy_reports.plan import DocumentPlan
@@ -19,6 +19,7 @@ BUILDERS: dict[str, Callable[[PsyReportContext], list[DocumentPlan]]] = {
     anx.PACKAGE: anx.build_plans,
     dep.PACKAGE: dep.build_plans,
     internet.PACKAGE: internet.build_plans,
+    motivation.PACKAGE: motivation.build_plans,
 }
 
 # File names served to students and advisors, per package (see helper/report_catalog.py).
@@ -38,6 +39,12 @@ REPORT_FILES: dict[str, dict[str, str]] = {
         "summary": "PSY_INTERNET_Summary.pdf",
         "protocols": "PSY_INTERNET_Protocols.pdf",
         "family": "PSY_INTERNET_Family.pdf",
+    },
+    motivation.PACKAGE: {
+        "report": "PSY_MOTIVATION_Report.pdf",
+        "summary": "PSY_MOTIVATION_Summary.pdf",
+        "protocols": "PSY_MOTIVATION_Protocols.pdf",
+        "family": "PSY_MOTIVATION_Family.pdf",
     },
 }
 
