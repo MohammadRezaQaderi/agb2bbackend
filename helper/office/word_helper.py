@@ -14,6 +14,8 @@ from typing import Iterable, List, Mapping, Sequence, Tuple
 import config
 from lxml import etree
 from PIL import Image, ImageOps
+
+from helper.office.template_media import TemplateMedia
 from config import (
     REPORT1_TEMPLATE_PATH,
     REPORT2_TEMPLATE_PATH,
@@ -444,11 +446,23 @@ def replace_images_in_word_folder(
         replace_image_in_word_folder(source_folder, old, new)
 
 
-def _replace_report2_logo(source_folder: Path | str, source_file: Path | str) -> None:
+def replace_template_images(
+        source_folder: Path | str, template_key: str,
+        reference_names: Sequence[str], new_image_files: Sequence[Path | str],
+) -> None:
+    """Replace template pictures found by content (see helper.office.template_media)."""
+    media = TemplateMedia(source_folder, template_key)
+    for reference, new in zip(reference_names, new_image_files):
+        for actual in media.resolve(reference):
+            replace_image_in_word_folder(source_folder, actual, new)
+
+
+def _replace_report2_logo(source_folder: Path | str, source_file: Path | str,
+                          target_name: str = "image15.jpeg") -> None:
     """Replace Report2's shared header logo while preserving its media aspect ratio."""
-    target = Path(source_folder) / "word" / "media" / "image15.jpeg"
+    target = Path(source_folder) / "word" / "media" / target_name
     if not target.is_file():
-        raise FileNotFoundError("DOCX media target does not exist: image15.jpeg")
+        raise FileNotFoundError(f"DOCX media target does not exist: {target_name}")
     with Image.open(target) as original:
         target_size = original.size
     with Image.open(source_file) as opened:
@@ -875,7 +889,7 @@ def generate_first_report_documents(
         with tempfile.TemporaryDirectory(prefix="ag-report1-", dir=user_directory) as temporary:
             folder_word = Path(temporary) / "docx"
             unzip_word_file(REPORT1_TEMPLATE, folder_word)
-            replace_images_in_word_folder(folder_word, image_names, user_report_pictures)
+            replace_template_images(folder_word, "ag/Report1.docx", image_names, user_report_pictures)
 
             xml_parts = [folder_word / "word" / "document.xml"]
             xml_parts.extend((folder_word / "word").glob("header*.xml"))
@@ -925,11 +939,13 @@ def generate_second_report_documents(
             folder_word = Path(temporary) / "docx"
             unzip_word_file(REPORT2_TEMPLATE, folder_word)
             tree_path = folder_word / "word"
+            media = TemplateMedia(folder_word, "ag/Report2.docx")
             for image_name, image_path in zip(image_names, user_report_pictures):
-                if image_name == "image15.jpeg":
-                    _replace_report2_logo(folder_word, image_path)
-                else:
-                    replace_image_in_word_folder(folder_word, image_name, image_path)
+                for actual in media.resolve(image_name):
+                    if image_name == "image15.jpeg":
+                        _replace_report2_logo(folder_word, image_path, actual)
+                    else:
+                        replace_image_in_word_folder(folder_word, actual, image_path)
 
             replacements = {
                 key: _persianize_user_visible_numbers(value)
@@ -1360,8 +1376,10 @@ def generate_third_report_documents(
         tree = load_xml_file(tree_path / "document.xml")
 
         # Validate the media map before editing the isolated DOCX workspace.
+        media = TemplateMedia(folder_word, "scl/Report3.docx")
         for target_name, image_path in image_replacements:
-            _replace_scl_report3_image(folder_word, target_name, image_path)
+            for actual in media.resolve(target_name):
+                _replace_scl_report3_image(folder_word, actual, image_path)
 
         headers = [*tree_path.glob("header*.xml"), *tree_path.glob("footer*.xml")]
         all_replacements = {**user_report_info, **report_text_replacements}
@@ -1596,8 +1614,9 @@ def _generate_scl_level_report_documents(
     tree = load_xml_file(tree_path / "document.xml")
 
     if image_replacements:
-        replace_images_in_word_folder(
+        replace_template_images(
             folder_word,
+            f"scl/{report_name}.docx",
             [old for old, _ in image_replacements],
             [new for _, new in image_replacements],
         )

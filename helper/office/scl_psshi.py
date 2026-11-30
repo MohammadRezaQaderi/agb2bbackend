@@ -16,6 +16,7 @@ from PIL import Image, ImageOps
 import config
 from helper.diagram.scl_report4 import chart_radar
 from helper.diagram.scl_report3.report import _register_bundled_iran_font, _shape_svg_text
+from helper.office.template_media import TemplateMedia
 from helper.office.word_helper import (
     _replace_scl_report3_text_tokens,
     convert_docx_to_pdf,
@@ -47,8 +48,7 @@ PSYCH_FACTOR_TO_CHALLENGE = {
     "motivation": "motive",
     "self_confident": "conf",
 }
-PSSHI_RADAR_TARGET = "image4.png"
-PSSHI_RADAR_RELATIONSHIP_TARGET = "media/image4.png"
+PSSHI_RADAR_TARGET = "image4.png"  # reference name; found by content (template_media.json)
 _MARKER_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])(?:timePSSHI[1-4]|placePSSHI[1-4]|readingPSSHI[1-4]|"
     r"writtingPSSHI[1-4]|memoryPSSHI[1-4]|motivationPSSHI[1-4]|examPSSHI[1-4]|"
@@ -362,18 +362,23 @@ def _add_header_logo(folder: Path, logo_path: Path | None) -> None:
 
 
 def _render_radar(levels: Mapping[str, int], template_folder: Path, output_path: Path) -> None:
+    # Word renumbers media on save, so find the sample radar by its content.
+    candidates = TemplateMedia(template_folder, "scl/Report4.docx").resolve(PSSHI_RADAR_TARGET)
     document_rels_path = template_folder / "word" / "_rels" / "document.xml.rels"
     document_tree = etree.parse(str(document_rels_path))
     rels = document_tree.getroot()
     matching = []
+    radar_name = None
     for rel in rels:
         target = rel.get("Target", "")
         resolved = posixpath.normpath(posixpath.join("word", target))
-        if resolved == f"word/{PSSHI_RADAR_RELATIONSHIP_TARGET}":
-            matching.append(rel.get("Id"))
+        for candidate in candidates:
+            if resolved == f"word/media/{candidate}":
+                matching.append(rel.get("Id"))
+                radar_name = candidate
     if len(matching) != 1:
         raise ValueError(
-            f"PSSHI radar relationship target must resolve exactly once to {PSSHI_RADAR_RELATIONSHIP_TARGET}; "
+            f"PSSHI radar picture must be referenced exactly once (media {candidates}); "
             f"found {matching}"
         )
     document_path = template_folder / "word" / "document.xml"
@@ -387,9 +392,9 @@ def _render_radar(levels: Mapping[str, int], template_folder: Path, output_path:
         rid=matching[0],
     )
     if not referenced:
-        raise ValueError(f"PSSHI radar media {PSSHI_RADAR_TARGET} is not referenced by document.xml")
+        raise ValueError(f"PSSHI radar media {radar_name} is not referenced by document.xml")
 
-    target = template_folder / "word" / "media" / PSSHI_RADAR_TARGET
+    target = template_folder / "word" / "media" / radar_name
     if not target.is_file():
         raise FileNotFoundError(f"PSSHI radar media target is missing: {target}")
     with Image.open(target) as background:
