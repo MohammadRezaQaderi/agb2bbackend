@@ -7,6 +7,7 @@ import logging
 import posixpath
 import re
 import shutil
+from copy import deepcopy
 from pathlib import Path
 from typing import Mapping
 
@@ -28,6 +29,7 @@ from quiz_packages.scl.legacy_v1.scoring import bookmark_scl_object
 
 
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 CONTENT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
@@ -39,6 +41,10 @@ NS = {"w": WORD_NS, "r": REL_NS}
 PSSHI_SKILLS = (
     "timePSSHI", "placePSSHI", "readingPSSHI", "writtingPSSHI",
     "memoryPSSHI", "motivationPSSHI", "examPSSHI",
+)
+PSSHI_SECTION_TITLES = (
+    "۱. مدیریت زمان", "۲. محل درس خواندن", "۳. مهارت مطالعه", "۴. مهارت نوشتن",
+    "۵. مشکلات حافظه", "۶. انگیزه", "۷. مهارت امتحان دادن",
 )
 PSSHI_CHALLENGES = ("anx", "dep", "ocd", "motive", "conf")
 PSYCH_FACTOR_TO_CHALLENGE = {
@@ -253,6 +259,163 @@ def _relax_orphan_skill_page_breaks(tree: etree._ElementTree) -> None:
         raise ValueError("PSSHI orphan-page layout adjustment did not match its expected sections")
 
 
+def _separate_psshi_skill_banner_rows(tree: etree._ElementTree) -> None:
+    """Isolate each banner and two-cell introduction from conditional advice rows.
+
+    LibreOffice mislays the introduction row's two grid-spanned cells after
+    conditional filtering when the selected single-cell advice row remains in
+    the same table. Keeping the banner and introduction together in a lead
+    table preserves their original grid, shading and drawings while isolating
+    the filtered advice rows in the following table.
+    """
+    body = tree.getroot().find(f"{{{WORD_NS}}}body")
+    if body is None:
+        raise ValueError("PSSHI document.xml has no Word body")
+
+    targets = set(PSSHI_SECTION_TITLES)
+    matches = {}
+    for table in body.iter(f"{{{WORD_NS}}}tbl"):
+        rows = table.findall(f"{{{WORD_NS}}}tr")
+        if len(rows) < 3:
+            continue
+        first_row_text = "".join(rows[0].itertext())
+        title = next((title for title in PSSHI_SECTION_TITLES if title in first_row_text), None)
+        if title:
+            if title in matches:
+                raise ValueError(f"Duplicate PSSHI skill banner table for {title!r}")
+            matches[title] = (table, rows[:2])
+
+    if set(matches) != targets:
+        missing = sorted(targets - set(matches))
+        extra = sorted(set(matches) - targets)
+        raise ValueError(f"PSSHI skill banner tables changed (missing={missing}, extra={extra})")
+
+    for title in PSSHI_SECTION_TITLES:
+        content_table, lead_rows = matches[title]
+        parent = content_table.getparent()
+        if parent is None:
+            raise ValueError(f"PSSHI skill table for {title!r} is detached")
+
+        banner_table = etree.Element(content_table.tag, nsmap=content_table.nsmap)
+        for child in content_table:
+            if child.tag in {f"{{{WORD_NS}}}tblPr", f"{{{WORD_NS}}}tblGrid"}:
+                banner_table.append(deepcopy(child))
+        for row in lead_rows:
+            banner_table.append(deepcopy(row))
+
+        for row in lead_rows:
+            content_table.remove(row)
+        separator = etree.Element(f"{{{WORD_NS}}}p")
+        ppr = etree.SubElement(separator, f"{{{WORD_NS}}}pPr")
+        etree.SubElement(ppr, f"{{{WORD_NS}}}spacing", {
+            f"{{{WORD_NS}}}before": "0", f"{{{WORD_NS}}}after": "0",
+            f"{{{WORD_NS}}}line": "20", f"{{{WORD_NS}}}lineRule": "exact",
+        })
+        content_table.addprevious(banner_table)
+        content_table.addprevious(separator)
+
+
+def _repair_psshi_level_legend(tree: etree._ElementTree) -> None:
+    """Use native cells for the four-level legend in place of its grouped shape.
+
+    The template stores the labels in two alternate grouped-drawing versions.
+    After dynamic report generation, LibreOffice may lose the VML fallback and
+    overlap the DrawingML text. The fallback paragraphs retain the exact label
+    formatting, so place those paragraphs in four colored cells at the
+    original drawing's size. This only changes the generated document copy.
+    """
+    body = tree.getroot().find(f"{{{WORD_NS}}}body")
+    if body is None:
+        raise ValueError("PSSHI document.xml has no Word body")
+
+    labels = ("مطلوب", "نیاز به توجه", "نیاز به تقویت", "نیاز جدی")
+    fills = ("3BB273", "F2C14E", "F28C38", "E04848")
+    matches = []
+    for alternate in tree.getroot().iter(f"{{{MC_NS}}}AlternateContent"):
+        fallback = alternate.find(f"{{{MC_NS}}}Fallback")
+        choice = alternate.find(f"{{{MC_NS}}}Choice")
+        if fallback is None or choice is None:
+            continue
+        fallback_paragraphs = [
+            paragraph for paragraph in fallback.iter(f"{{{WORD_NS}}}p")
+            if any(label in _paragraph_text(paragraph) for label in labels)
+        ]
+        fallback_text = "".join(_paragraph_text(paragraph) for paragraph in fallback_paragraphs)
+        if not all(label in fallback_text for label in labels):
+            continue
+        drawings = choice.findall(f"{{{WORD_NS}}}drawing")
+        if len(drawings) != 1:
+            continue
+        inline = drawings[0].find(f"{{{WP_NS}}}inline")
+        extent = inline.find(f"{{{WP_NS}}}extent") if inline is not None else None
+        if extent is None:
+            continue
+        matches.append((alternate, fallback_paragraphs, extent))
+
+    if len(matches) != 1:
+        raise ValueError(f"Expected one PSSHI four-level legend alternate; found {len(matches)}")
+
+    alternate, fallback_paragraphs, extent = matches[0]
+    if len(fallback_paragraphs) != 4:
+        raise ValueError(f"PSSHI legend label structure changed; found {len(fallback_paragraphs)} labels")
+    legend_paragraph = alternate
+    while legend_paragraph is not None and legend_paragraph.tag != f"{{{WORD_NS}}}p":
+        legend_paragraph = legend_paragraph.getparent()
+    if legend_paragraph is None or legend_paragraph.getparent() is not body:
+        raise ValueError("PSSHI legend drawing is not in a body paragraph")
+    if not any(
+        br.get(f"{{{WORD_NS}}}type") == "page"
+        for br in legend_paragraph.iter(f"{{{WORD_NS}}}br")
+    ):
+        raise ValueError("PSSHI legend paragraph no longer carries its following page break")
+
+    width_twips = int(extent.get("cx")) // 635
+    height_twips = int(extent.get("cy")) // 635
+    cell_widths = [width_twips // 4] * 4
+    cell_widths[-1] += width_twips - sum(cell_widths)
+    w = f"{{{WORD_NS}}}"
+    table = etree.Element(f"{w}tbl")
+    properties = etree.SubElement(table, f"{w}tblPr")
+    etree.SubElement(properties, f"{w}tblW", {f"{w}w": str(width_twips), f"{w}type": "dxa"})
+    etree.SubElement(properties, f"{w}jc", {f"{w}val": "center"})
+    etree.SubElement(properties, f"{w}tblLayout", {f"{w}type": "fixed"})
+    margins = etree.SubElement(properties, f"{w}tblCellMar")
+    for side in ("top", "bottom", "left", "right"):
+        etree.SubElement(margins, f"{w}{side}", {f"{w}w": "0", f"{w}type": "dxa"})
+    grid = etree.SubElement(table, f"{w}tblGrid")
+    for cell_width in cell_widths:
+        etree.SubElement(grid, f"{w}gridCol", {f"{w}w": str(cell_width)})
+
+    row = etree.SubElement(table, f"{w}tr")
+    row_properties = etree.SubElement(row, f"{w}trPr")
+    etree.SubElement(row_properties, f"{w}trHeight", {f"{w}val": str(height_twips), f"{w}hRule": "exact"})
+    etree.SubElement(row_properties, f"{w}cantSplit")
+    for fill, cell_width, paragraph in zip(fills, cell_widths, fallback_paragraphs):
+        cell = etree.SubElement(row, f"{w}tc")
+        cell_properties = etree.SubElement(cell, f"{w}tcPr")
+        etree.SubElement(cell_properties, f"{w}tcW", {f"{w}w": str(cell_width), f"{w}type": "dxa"})
+        etree.SubElement(cell_properties, f"{w}shd", {f"{w}val": "clear", f"{w}color": "auto", f"{w}fill": fill})
+        borders = etree.SubElement(cell_properties, f"{w}tcBorders")
+        for side in ("left", "right"):
+            etree.SubElement(borders, f"{w}{side}", {
+                f"{w}val": "single", f"{w}sz": "12", f"{w}space": "0", f"{w}color": "FFFFFF",
+            })
+        etree.SubElement(cell_properties, f"{w}vAlign", {f"{w}val": "center"})
+        cell.append(deepcopy(paragraph))
+
+    # Keep the original page-break paragraph after the new block table.
+    drawing_runs = [
+        run for run in legend_paragraph.findall(f"{w}r")
+        if run.find(f".//{{{MC_NS}}}AlternateContent") is not None
+        or run.find(f".//{w}drawing") is not None
+        or run.find(f".//{w}pict") is not None
+    ]
+    if len(drawing_runs) != 1:
+        raise ValueError(f"Expected one PSSHI legend drawing run; found {len(drawing_runs)}")
+    legend_paragraph.remove(drawing_runs[0])
+    body.insert(body.index(legend_paragraph), table)
+
+
 def _resolve_logo(identity_logo: str | None) -> Path | None:
     candidates = [Path(identity_logo)] if identity_logo else []
     if config.DEFAULT_REPORT_LOGO_PATH:
@@ -450,6 +613,8 @@ def generate_study_skills_report_documents(
     document_tree = etree.parse(str(document_path), etree.XMLParser(remove_blank_text=False))
     _filter_psshi_blocks(document_tree, levels, selected_challenge)
     _relax_orphan_skill_page_breaks(document_tree)
+    _repair_psshi_level_legend(document_tree)
+    _separate_psshi_skill_banner_rows(document_tree)
     stabilize_tables_after_page_breaks(document_tree)
     replacements = {
         "#name": student_name,
