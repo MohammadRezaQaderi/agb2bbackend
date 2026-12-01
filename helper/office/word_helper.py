@@ -1535,20 +1535,20 @@ _MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 
 
 def stabilize_tables_after_page_breaks(xml_tree: etree.ElementTree) -> etree.ElementTree:
-    """Work around LibreOffice losing table formatting at the top of a page.
+    """Work around LibreOffice dropping the shading of tables that start a page.
 
-    In the SCL templates each section starts with a table whose first cell holds an
-    icon wrapped in ``mc:AlternateContent`` (a "wps" choice around a plain inline
-    picture, plus a VML fallback), right after an empty paragraph containing only
-    a page break. LibreOffice moves such a break onto the following table, and on
-    the server's build those tables then lose their cell shading or layout.
-    Neither change below alters how the page looks:
+    The SCL templates open each section with a banner table (white text on a
+    coloured first row). When such a table directly follows a paragraph holding
+    only a page break, or directly follows another table, LibreOffice renders the
+    banner row without its cell shading, so the white title disappears. The one
+    banner that survives in the server PDFs is preceded by an ordinary empty
+    paragraph, so every banner table gets one:
 
-    * an ``mc:AlternateContent`` whose choice is just an inline picture is replaced
-      by that picture;
-    * an empty paragraph that only carries a page-break run and is followed by a
-      table gets ``w:pageBreakBefore`` instead, so it stays a real paragraph and the
-      table is no longer the element receiving the break.
+    * a thin (1pt, no spacing) empty paragraph, kept with the table, is inserted
+      between a page-break-only paragraph and the following table, and between
+      two directly adjacent tables;
+    * an ``mc:AlternateContent`` whose choice is just an inline picture is
+      replaced by that picture (Word shows the choice anyway).
     """
     root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
     w, mc = f"{{{_W_NS}}}", f"{{{_MC_NS}}}"
@@ -1569,31 +1569,35 @@ def stabilize_tables_after_page_breaks(xml_tree: etree.ElementTree) -> etree.Ele
     body = root.find(f"{w}body")
     if body is None:
         return xml_tree
-    children = list(body)
-    for index, paragraph in enumerate(children[:-1]):
-        if paragraph.tag != f"{w}p" or children[index + 1].tag != f"{w}tbl":
-            continue
+
+    def is_break_only(paragraph) -> bool:
+        if paragraph.tag != f"{w}p":
+            return False
         if "".join(node.text or "" for node in paragraph.iter(f"{w}t")).strip():
-            continue
-        breaks = [br for br in paragraph.iter(f"{w}br") if br.get(f"{w}type") == "page"]
-        if not breaks or paragraph.find(f".//{w}drawing") is not None:
-            continue
-        for br in breaks:
-            br.getparent().remove(br)
-        properties = paragraph.find(f"{w}pPr")
-        if properties is None:
-            properties = etree.Element(f"{w}pPr")
-            paragraph.insert(0, properties)
-        if properties.find(f"{w}pageBreakBefore") is None:
-            # Schema order: pStyle, keepNext, keepLines, pageBreakBefore, ...
-            leading = 0
-            for child in properties:
-                if child.tag in (f"{w}pStyle", f"{w}keepNext", f"{w}keepLines"):
-                    leading += 1
-                else:
-                    break
-            properties.insert(leading, etree.Element(f"{w}pageBreakBefore"))
+            return False
+        if paragraph.find(f".//{w}drawing") is not None:
+            return False
+        has_break = any(br.get(f"{w}type") == "page" for br in paragraph.iter(f"{w}br"))
+        return has_break or paragraph.find(f"{w}pPr/{w}pageBreakBefore") is not None
+
+    for table in list(body.iterchildren(f"{w}tbl")):
+        previous = table.getprevious()
+        if previous is not None and (previous.tag == f"{w}tbl" or is_break_only(previous)):
+            table.addprevious(_thin_spacer_paragraph())
     return xml_tree
+
+
+def _thin_spacer_paragraph() -> etree._Element:
+    w = f"{{{_W_NS}}}"
+    paragraph = etree.Element(f"{w}p")
+    properties = etree.SubElement(paragraph, f"{w}pPr")
+    etree.SubElement(properties, f"{w}keepNext")
+    etree.SubElement(properties, f"{w}spacing", {f"{w}before": "0", f"{w}after": "0",
+                                                 f"{w}line": "20", f"{w}lineRule": "exact"})
+    run_properties = etree.SubElement(properties, f"{w}rPr")
+    etree.SubElement(run_properties, f"{w}sz", {f"{w}val": "2"})
+    etree.SubElement(run_properties, f"{w}szCs", {f"{w}val": "2"})
+    return paragraph
 
 
 def _generate_scl_level_report_documents(
