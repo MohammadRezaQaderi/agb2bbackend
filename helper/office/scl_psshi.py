@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import math
+import hashlib
 import logging
+import math
 import posixpath
 import re
 import shutil
@@ -55,6 +56,7 @@ PSYCH_FACTOR_TO_CHALLENGE = {
     "self_confident": "conf",
 }
 PSSHI_RADAR_TARGET = "image4.png"  # reference name; found by content (template_media.json)
+_PSSHI_SERVER_LEGEND_SHA256 = "3feabe1bf8dfacdf048f884cbfc8932deb213bdfdf11bbb107fd3d2d7165a7be"
 _MARKER_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])(?:timePSSHI[1-4]|placePSSHI[1-4]|readingPSSHI[1-4]|"
     r"writtingPSSHI[1-4]|memoryPSSHI[1-4]|motivationPSSHI[1-4]|examPSSHI[1-4]|"
@@ -315,14 +317,15 @@ def _separate_psshi_skill_banner_rows(tree: etree._ElementTree) -> None:
         content_table.addprevious(separator)
 
 
-def _repair_psshi_level_legend(tree: etree._ElementTree) -> None:
-    """Use native cells for the four-level legend in place of its grouped shape.
+def _repair_psshi_level_legend(
+    tree: etree._ElementTree,
+    template_folder: Path | str | None = None,
+) -> None:
+    """Normalize the verified four-level legend structures in generated DOCX copies.
 
-    The template stores the labels in two alternate grouped-drawing versions.
-    After dynamic report generation, LibreOffice may lose the VML fallback and
-    overlap the DrawingML text. The fallback paragraphs retain the exact label
-    formatting, so place those paragraphs in four colored cells at the
-    original drawing's size. This only changes the generated document copy.
+    Legacy grouped drawings are converted to native cells. The Windows
+    template's verified picture and an already-normalized native table are
+    validated and left unchanged.
     """
     body = tree.getroot().find(f"{{{WORD_NS}}}body")
     if body is None:
@@ -330,6 +333,136 @@ def _repair_psshi_level_legend(tree: etree._ElementTree) -> None:
 
     labels = ("مطلوب", "نیاز به توجه", "نیاز به تقویت", "نیاز جدی")
     fills = ("3BB273", "F2C14E", "F28C38", "E04848")
+
+    def normalized_cell_text(cell) -> str:
+        # Word may include directional controls around RTL labels.
+        return "".join(
+            char for char in "".join(cell.itertext())
+            if char not in "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+        ).strip()
+
+    native_candidates = []
+    for table in body.findall(f"{{{WORD_NS}}}tbl"):
+        rows = table.findall(f"{{{WORD_NS}}}tr")
+        for row in rows:
+            cells = row.findall(f"{{{WORD_NS}}}tc")
+            if len(cells) != 4:
+                continue
+            cell_labels = [normalized_cell_text(cell) for cell in cells]
+            if all(any(label in cell_text for cell_text in cell_labels) for label in labels):
+                native_candidates.append((table, rows, row, cells, cell_labels))
+
+    if native_candidates:
+        if len(native_candidates) != 1:
+            raise ValueError(
+                "PSSHI legend is ambiguous: found "
+                f"{len(native_candidates)} native four-cell legend rows"
+            )
+        table, rows, row, cells, cell_labels = native_candidates[0]
+        if len(rows) != 1 or row is not rows[0] or tuple(cell_labels) != labels:
+            raise ValueError(
+                "Unsupported native PSSHI legend structure: expected one row with "
+                f"four ordered labels; found rows={len(rows)}, labels={cell_labels!r}"
+            )
+        native_fills = [
+            cell.find(f"{{{WORD_NS}}}tcPr/{{{WORD_NS}}}shd").get(f"{{{WORD_NS}}}fill")
+            if cell.find(f"{{{WORD_NS}}}tcPr/{{{WORD_NS}}}shd") is not None
+            else None
+            for cell in cells
+        ]
+        if tuple(native_fills) != fills:
+            raise ValueError(
+                "Unsupported native PSSHI legend formatting: expected fills "
+                f"{fills!r}, found {tuple(native_fills)!r}"
+            )
+        following = table.getnext()
+        if (
+            following is None
+            or following.tag != f"{{{WORD_NS}}}p"
+            or not any(
+                br.get(f"{{{WORD_NS}}}type") == "page"
+                for br in following.iter(f"{{{WORD_NS}}}br")
+            )
+        ):
+            raise ValueError("Native PSSHI legend is missing its following page-break paragraph")
+        # Already normalized: preserve the existing table and formatting as-is.
+        return
+
+    # The current Windows template stores page 2's complete legend in a direct
+    # DrawingML picture. It has no AlternateContent fallback to extract. Keep
+    # that asset untouched, but verify its exact placement, relationship and
+    # bytes so another unrelated picture is never mistaken for the legend.
+    direct_candidates = []
+    for paragraph in body.findall(f"{{{WORD_NS}}}p"):
+        if paragraph.find(f".//{{{MC_NS}}}AlternateContent") is not None:
+            continue
+        for drawing in paragraph.findall(f".//{{{WORD_NS}}}drawing"):
+            inline = drawing.find(f"{{{WP_NS}}}inline")
+            doc_properties = inline.find(f"{{{WP_NS}}}docPr") if inline is not None else None
+            extent = inline.find(f"{{{WP_NS}}}extent") if inline is not None else None
+            if (
+                doc_properties is not None
+                and doc_properties.get("name") == "Picture 3"
+                and extent is not None
+                and extent.get("cx") == "6077585"
+                and extent.get("cy") == "361950"
+            ):
+                direct_candidates.append((paragraph, drawing, inline))
+
+    if direct_candidates:
+        if len(direct_candidates) != 1:
+            raise ValueError(
+                "PSSHI legend is ambiguous: found "
+                f"{len(direct_candidates)} direct Picture 3 candidates"
+            )
+        paragraph, drawing, inline = direct_candidates[0]
+        if paragraph.getparent() is not body:
+            raise ValueError("Direct PSSHI legend picture is not in a body paragraph")
+        if len(paragraph.findall(f".//{{{WORD_NS}}}drawing")) != 1:
+            raise ValueError("Direct PSSHI legend paragraph has multiple drawings")
+        if not any(
+            br.get(f"{{{WORD_NS}}}type") == "page"
+            for br in paragraph.iter(f"{{{WORD_NS}}}br")
+        ):
+            raise ValueError("Direct PSSHI legend paragraph is missing its following page break")
+        blips = inline.findall(f".//{{{DRAWING_NS}}}blip")
+        if len(blips) != 1 or not blips[0].get(f"{{{REL_NS}}}embed"):
+            raise ValueError("Direct PSSHI legend must have exactly one embedded picture relationship")
+        if template_folder is None:
+            raise ValueError("Cannot validate the direct PSSHI legend without its template media folder")
+
+        folder = Path(template_folder)
+        rels_path = folder / "word" / "_rels" / "document.xml.rels"
+        if not rels_path.is_file():
+            raise FileNotFoundError("Direct PSSHI legend validation requires document.xml.rels")
+        rels_tree = etree.parse(str(rels_path), etree.XMLParser(remove_blank_text=False))
+        rid = blips[0].get(f"{{{REL_NS}}}embed")
+        rel_matches = [
+            relation for relation in rels_tree.getroot()
+            if relation.get("Id") == rid
+        ]
+        if len(rel_matches) != 1:
+            raise ValueError(
+                f"Direct PSSHI legend relationship {rid!r} is missing or ambiguous"
+            )
+        relation = rel_matches[0]
+        if not relation.get("Type", "").endswith("/image"):
+            raise ValueError("Direct PSSHI legend relationship is not an image")
+        media_target = posixpath.normpath(posixpath.join("word", relation.get("Target", "")))
+        if not media_target.startswith("word/media/"):
+            raise ValueError(f"Direct PSSHI legend has an unexpected media target: {media_target!r}")
+        media_path = folder / media_target
+        if not media_path.is_file():
+            raise FileNotFoundError(f"Direct PSSHI legend media is missing: {media_target}")
+        media_hash = hashlib.sha256(media_path.read_bytes()).hexdigest()
+        if media_hash != _PSSHI_SERVER_LEGEND_SHA256:
+            raise ValueError(
+                "Unsupported direct PSSHI legend image: expected verified Windows legend "
+                f"SHA256 {_PSSHI_SERVER_LEGEND_SHA256}, found {media_hash}"
+            )
+        # This is the verified four-color label image; preserve it in place.
+        return
+
     matches = []
     for alternate in tree.getroot().iter(f"{{{MC_NS}}}AlternateContent"):
         fallback = alternate.find(f"{{{MC_NS}}}Fallback")
@@ -353,7 +486,12 @@ def _repair_psshi_level_legend(tree: etree._ElementTree) -> None:
         matches.append((alternate, fallback_paragraphs, extent))
 
     if len(matches) != 1:
-        raise ValueError(f"Expected one PSSHI four-level legend alternate; found {len(matches)}")
+        raise ValueError(
+            "Unsupported PSSHI legend structure: expected one four-level "
+            f"alternate, verified direct image or validated native four-cell table; "
+            f"found alternates={len(matches)}, native_candidates={len(native_candidates)}, "
+            f"direct_picture_candidates={len(direct_candidates)}"
+        )
 
     alternate, fallback_paragraphs, extent = matches[0]
     if len(fallback_paragraphs) != 4:
@@ -613,7 +751,7 @@ def generate_study_skills_report_documents(
     document_tree = etree.parse(str(document_path), etree.XMLParser(remove_blank_text=False))
     _filter_psshi_blocks(document_tree, levels, selected_challenge)
     _relax_orphan_skill_page_breaks(document_tree)
-    _repair_psshi_level_legend(document_tree)
+    _repair_psshi_level_legend(document_tree, folder)
     _separate_psshi_skill_banner_rows(document_tree)
     stabilize_tables_after_page_breaks(document_tree)
     replacements = {
