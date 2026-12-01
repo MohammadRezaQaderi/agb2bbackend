@@ -1638,6 +1638,59 @@ def _paginate_report5_safety_sections(xml_tree: etree.ElementTree) -> etree.Elem
     return xml_tree
 
 
+def _keep_report5_factor_headers_together(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Prevent a Report5 factor banner and its status row from splitting.
+
+    The factor heading and status are adjacent rows in the same header table.
+    Each row already has ``cantSplit``, but that only protects a row internally;
+    it does not prevent a page break between the colored banner and status row.
+    Link the paragraphs in those two rows with ``keepNext`` so they move as one
+    unit when conditional filtering changes the amount of preceding content.
+    """
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    w = f"{{{_W_NS}}}"
+
+    for table in root.iter(f"{w}tbl"):
+        rows = table.findall(f"{w}tr")
+        if len(rows) < 2:
+            continue
+
+        status_row = next(
+            (
+                index for index, row in enumerate(rows)
+                if "وضعیت:" in "".join(node.text or "" for node in row.iter(f"{w}t"))
+                and "اولویت مداخله:" in "".join(node.text or "" for node in row.iter(f"{w}t"))
+            ),
+            None,
+        )
+        if status_row is None:
+            continue
+
+        banner_row = next(
+            (
+                index for index in range(status_row - 1, -1, -1)
+                if any(
+                    fill not in {"FFFFFF", "1F2A44", "auto"}
+                    for fill in rows[index].xpath(".//w:tcPr/w:shd/@w:fill", namespaces={"w": _W_NS})
+                )
+            ),
+            None,
+        )
+        if banner_row is None:
+            continue
+
+        for row in rows[banner_row:status_row + 1]:
+            for paragraph in row.iter(f"{w}p"):
+                properties = paragraph.find(f"{w}pPr")
+                if properties is None:
+                    properties = etree.Element(f"{w}pPr")
+                    paragraph.insert(0, properties)
+                if properties.find(f"{w}keepNext") is None:
+                    etree.SubElement(properties, f"{w}keepNext")
+
+    return xml_tree
+
+
 def _relax_report5_first_factor_page_break(xml_tree: etree.ElementTree) -> etree.ElementTree:
     """Let factor 2 use the otherwise empty space after factor 1's level goal."""
     root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
@@ -1730,6 +1783,7 @@ def _generate_scl_level_report_documents(
     if report_name == "Report5":
         tree = _paginate_report5_safety_sections(tree)
         tree = _relax_report5_first_factor_page_break(tree)
+        tree = _keep_report5_factor_headers_together(tree)
     tree = stabilize_tables_after_page_breaks(tree)
     # Cover tokens such as "#name" are split across runs in the templates, so
     # use the run-spanning SCL replacer.
