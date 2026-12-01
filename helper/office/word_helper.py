@@ -1744,132 +1744,86 @@ def _keep_report5_factor_headers_together(xml_tree: etree.ElementTree) -> etree.
     return xml_tree
 
 
-def _shade_report5_factor_header_paragraphs(xml_tree: etree.ElementTree) -> etree.ElementTree:
-    """Repeat Report5 factor-row cell fills on their paragraphs for LibreOffice.
+def _repair_report5_level_callouts(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Remove the empty level callouts that level filtering leaves in factor cells.
 
-    The real generated Report5 DOCX can retain ``w:tcPr/w:shd`` while
-    LibreOffice omits those fills on some factor header/status rows after
-    conditional filtering. Paragraph shading with the same fill is rendered
-    correctly and leaves the editable text, cell grid, and image relationships
-    intact. Restrict this normalization to the banner and status rows of factor
-    tables, identified by their status labels.
+    Each factor's content cell holds one small nested table per level (dialogue
+    sample, safety protocol, ...). ``remove_labeled_texts`` deletes the
+    paragraphs of the levels the student does not have, which leaves nested
+    tables whose cells contain no block at all. Such ``w:tc`` elements are
+    invalid OOXML (a cell must contain at least one paragraph), and so is a cell
+    that ends with a nested table. Word repairs both silently; LibreOffice does
+    not: when a factor header table is followed, after one paragraph, by a
+    content cell that starts and ends with such empty tables, LibreOffice fails
+    to build the *header* table and lays its cells out as plain paragraphs (the
+    banner disappears, the icon detaches and the three status cells stack).
+
+    Drop nested tables whose cells are all empty (they belong to levels that
+    were filtered out) and make every remaining cell end with a paragraph.
     """
     root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
     w = f"{{{_W_NS}}}"
-    excluded_fills = {"", "FFFFFF", "auto"}
-    non_banner_fills = excluded_fills | {"1F2A44"}
 
-    for table in root.iter(f"{w}tbl"):
-        rows = table.findall(f"{w}tr")
-        if len(rows) < 2:
+    def blocks(cell):
+        return [child for child in cell if child.tag != f"{w}tcPr"]
+
+    for nested in list(root.iter(f"{w}tbl")):
+        parent = nested.getparent()
+        if parent is None or parent.tag != f"{w}tc":
             continue
+        cells = nested.findall(f".//{w}tc")
+        if cells and not any(blocks(cell) for cell in cells):
+            parent.remove(nested)
 
-        status_row = next(
-            (
-                index for index, row in enumerate(rows)
-                if "وضعیت:" in "".join(node.text or "" for node in row.iter(f"{w}t"))
-                and "اولویت مداخله:" in "".join(node.text or "" for node in row.iter(f"{w}t"))
-            ),
-            None,
-        )
-        if status_row is None:
-            continue
-
-        banner_row = next(
-            (
-                index for index in range(status_row - 1, -1, -1)
-                if any(
-                    fill not in non_banner_fills
-                    for fill in rows[index].xpath(".//w:tcPr/w:shd/@w:fill", namespaces={"w": _W_NS})
-                )
-            ),
-            None,
-        )
-        if banner_row is None:
-            continue
-
-        for row in rows[banner_row:status_row + 1]:
-            for cell in row.findall(f"{w}tc"):
-                cell_properties = cell.find(f"{w}tcPr")
-                cell_shading = (
-                    cell_properties.find(f"{w}shd") if cell_properties is not None else None
-                )
-                if cell_shading is None:
-                    continue
-                fill = cell_shading.get(f"{w}fill", "")
-                if fill in excluded_fills:
-                    continue
-
-                for paragraph in cell.iter(f"{w}p"):
-                    paragraph_properties = paragraph.find(f"{w}pPr")
-                    if paragraph_properties is None:
-                        paragraph_properties = etree.Element(f"{w}pPr")
-                        paragraph.insert(0, paragraph_properties)
-
-                    paragraph_shading = paragraph_properties.find(f"{w}shd")
-                    if paragraph_shading is None:
-                        paragraph_shading = etree.Element(f"{w}shd")
-                        insert_at = next(
-                            (
-                                index for index, child in enumerate(paragraph_properties)
-                                if etree.QName(child).localname in {
-                                    "spacing", "ind", "contextualSpacing", "jc",
-                                    "textDirection", "textAlignment", "rPr",
-                                }
-                            ),
-                            len(paragraph_properties),
-                        )
-                        paragraph_properties.insert(insert_at, paragraph_shading)
-
-                    paragraph_shading.set(f"{w}val", cell_shading.get(f"{w}val", "clear"))
-                    paragraph_shading.set(f"{w}color", cell_shading.get(f"{w}color", "auto"))
-                    paragraph_shading.set(f"{w}fill", fill)
-
+    for cell in root.iter(f"{w}tc"):
+        content = blocks(cell)
+        if not content or content[-1].tag != f"{w}p":
+            cell.append(etree.Element(f"{w}p"))
     return xml_tree
 
 
-def _relax_report5_first_factor_page_break(xml_tree: etree.ElementTree) -> etree.ElementTree:
-    """Let factor 2 use the otherwise empty space after factor 1's level goal."""
+def _let_report5_factor_content_split(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Let each factor's one-row content table start on the header's page.
+
+    The content cell opens with the «تصویر وضعیت» heading, which carries
+    ``keepNext``. Once the cell ends with a paragraph (see
+    ``_repair_report5_level_callouts``), LibreOffice refuses to split that row
+    while its first paragraph is keep-with-next, so the whole table jumps to the
+    next page and the factor header is left alone at the bottom. In Word a
+    paragraph's keep-with-next inside a table is used to keep rows together; on
+    this single, splittable row the flag on the first paragraph is not expected
+    to change Word's layout (not verified in Word itself).
+    """
     root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
     body = root.find(f"{{{_W_NS}}}body")
     if body is None:
         return xml_tree
-
     w = f"{{{_W_NS}}}"
-    children = list(body)
-    first_factor_header = next(
-        (
-            index for index, node in enumerate(children)
-            if node.tag == f"{w}tbl"
-            and "ضعف روانی" in "".join(part.text or "" for part in node.iter(f"{w}t"))
-            and "وضعیت:" in "".join(part.text or "" for part in node.iter(f"{w}t"))
-            and "اولویت مداخله:" in "".join(part.text or "" for part in node.iter(f"{w}t"))
-        ),
-        None,
-    )
-    if first_factor_header is None:
-        return xml_tree
 
-    for index in range(first_factor_header + 1, min(first_factor_header + 6, len(children) - 1)):
-        factor_content = children[index]
-        if factor_content.tag != f"{w}tbl":
+    for header in body.iterchildren(f"{w}tbl"):
+        if not _is_report5_factor_header(header):
             continue
-        text = "".join(part.text or "" for part in factor_content.iter(f"{w}t"))
-        if "تصویر وضعیت" not in text or "هدف این سطح" not in text:
+        content = header.getnext()
+        while content is not None and content.tag == f"{w}p":
+            content = content.getnext()
+        if content is None or content.tag != f"{w}tbl" or _is_report5_factor_header(content):
             continue
-
-        separator = children[index + 1]
-        if separator.tag != f"{w}p":
-            return xml_tree
-        if "".join(part.text or "" for part in separator.iter(f"{w}t")).strip():
-            return xml_tree
-        if separator.find(f".//{w}drawing") is not None:
-            return xml_tree
-        if any(br.get(f"{w}type") == "page" for br in separator.iter(f"{w}br")):
-            body.remove(separator)
-        return xml_tree
-
+        rows = content.findall(f"{w}tr")
+        if len(rows) != 1:
+            continue
+        for cell in rows[0].findall(f"{w}tc"):
+            first = next((child for child in cell if child.tag == f"{w}p"), None)
+            if first is None:
+                continue
+            keep = first.find(f"{w}pPr/{w}keepNext")
+            if keep is not None:
+                keep.getparent().remove(keep)
     return xml_tree
+
+
+def _is_report5_factor_header(table: etree._Element) -> bool:
+    text = "".join(node.text or "" for node in table.iter(f"{{{_W_NS}}}t"))
+    return "وضعیت:" in text and "اولویت مداخله:" in text
 
 
 def _thin_spacer_paragraph() -> etree._Element:
@@ -1918,12 +1872,11 @@ def _generate_scl_level_report_documents(
     # Keep only the block for the student's level in each factor (<prefix>fast1..4).
     tree = remove_labeled_texts(tree, unneeded, needed)
     if report_name == "Report5":
+        tree = _repair_report5_level_callouts(tree)
         tree = _paginate_report5_safety_sections(tree)
-        tree = _relax_report5_first_factor_page_break(tree)
         tree = _keep_report5_factor_headers_together(tree)
+        tree = _let_report5_factor_content_split(tree)
     tree = stabilize_tables_after_page_breaks(tree)
-    if report_name == "Report5":
-        tree = _shade_report5_factor_header_paragraphs(tree)
     # Cover tokens such as "#name" are split across runs in the templates, so
     # use the run-spanning SCL replacer.
     tree = _replace_scl_report3_text_tokens(
