@@ -1587,6 +1587,101 @@ def stabilize_tables_after_page_breaks(xml_tree: etree.ElementTree) -> etree.Ele
     return xml_tree
 
 
+def _paginate_report5_safety_sections(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Keep each selected factor's level goal with its safety callout.
+
+    A long selected block can leave the nested safety table at the top of a
+    continuation page. Keep the final level-goal paragraph with that table, but
+    allow the rest of the selected advice to paginate naturally. This avoids
+    forcing sparse introduction pages while retaining the factor separator.
+    """
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    w = f"{{{_W_NS}}}"
+    marker = "در صورت مشاهده نشانه‌های خطر فوری"
+    goal_heading = "هدف این سطح"
+
+    for safety_table in list(root.iter(f"{w}tbl")):
+        text = "".join(node.text or "" for node in safety_table.iter(f"{w}t"))
+        if marker not in text:
+            continue
+
+        cell = safety_table.getparent()
+        if cell is None or cell.tag != f"{w}tc":
+            continue
+        siblings = list(cell)
+        safety_index = siblings.index(safety_table)
+        preceding_text = "".join(
+            part.text or "" for node in siblings[:safety_index] for part in node.iter(f"{w}t")
+        )
+        if goal_heading not in preceding_text:
+            # The introductory, always-present protocol callout has no factor
+            # level goal and must remain in the front matter.
+            continue
+        goal_paragraph = next(
+            (
+                node for node in reversed(siblings[:safety_index])
+                if node.tag == f"{w}p"
+                and "".join(part.text or "" for part in node.iter(f"{w}t")).strip()
+            ),
+            None,
+        )
+        if goal_paragraph is None:
+            continue
+
+        properties = goal_paragraph.find(f"{w}pPr")
+        if properties is None:
+            properties = etree.Element(f"{w}pPr")
+            goal_paragraph.insert(0, properties)
+        if properties.find(f"{w}keepNext") is None:
+            etree.SubElement(properties, f"{w}keepNext")
+
+    return xml_tree
+
+
+def _relax_report5_first_factor_page_break(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Let factor 2 use the otherwise empty space after factor 1's level goal."""
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    body = root.find(f"{{{_W_NS}}}body")
+    if body is None:
+        return xml_tree
+
+    w = f"{{{_W_NS}}}"
+    children = list(body)
+    first_factor_header = next(
+        (
+            index for index, node in enumerate(children)
+            if node.tag == f"{w}tbl"
+            and "ضعف روانی" in "".join(part.text or "" for part in node.iter(f"{w}t"))
+            and "وضعیت:" in "".join(part.text or "" for part in node.iter(f"{w}t"))
+            and "اولویت مداخله:" in "".join(part.text or "" for part in node.iter(f"{w}t"))
+        ),
+        None,
+    )
+    if first_factor_header is None:
+        return xml_tree
+
+    for index in range(first_factor_header + 1, min(first_factor_header + 6, len(children) - 1)):
+        factor_content = children[index]
+        if factor_content.tag != f"{w}tbl":
+            continue
+        text = "".join(part.text or "" for part in factor_content.iter(f"{w}t"))
+        if "تصویر وضعیت" not in text or "هدف این سطح" not in text:
+            continue
+
+        separator = children[index + 1]
+        if separator.tag != f"{w}p":
+            return xml_tree
+        if "".join(part.text or "" for part in separator.iter(f"{w}t")).strip():
+            return xml_tree
+        if separator.find(f".//{w}drawing") is not None:
+            return xml_tree
+        if any(br.get(f"{w}type") == "page" for br in separator.iter(f"{w}br")):
+            body.remove(separator)
+        return xml_tree
+
+    return xml_tree
+
+
 def _thin_spacer_paragraph() -> etree._Element:
     w = f"{{{_W_NS}}}"
     paragraph = etree.Element(f"{w}p")
@@ -1632,6 +1727,9 @@ def _generate_scl_level_report_documents(
     )
     # Keep only the block for the student's level in each factor (<prefix>fast1..4).
     tree = remove_labeled_texts(tree, unneeded, needed)
+    if report_name == "Report5":
+        tree = _paginate_report5_safety_sections(tree)
+        tree = _relax_report5_first_factor_page_break(tree)
     tree = stabilize_tables_after_page_breaks(tree)
     # Cover tokens such as "#name" are split across runs in the templates, so
     # use the run-spanning SCL replacer.
