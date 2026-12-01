@@ -68,6 +68,59 @@ def convert_word_to_pdf(source_file: Path | str, destination_file: Path | str) -
     convert_docx_to_pdf(source_file, destination_file)
 
 
+def _report5_diagnostic_preservation_enabled() -> bool:
+    """Return whether the opt-in Report5 diagnostic copy is enabled."""
+    value = os.getenv("AG_REPORT5_DIAGNOSTIC_PRESERVE_DOCX", "").strip().lower()
+    if value in {"", "0", "false", "no", "off"}:
+        return False
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    raise ValueError("AG_REPORT5_DIAGNOSTIC_PRESERVE_DOCX must be set to 1 or 0")
+
+
+def _copy_file_without_overwrite(source: Path, destination: Path) -> Path:
+    """Copy bytes to a new path exclusively, removing a partial copy on error."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    created = False
+    try:
+        with source.open("rb") as source_stream, destination.open("xb") as destination_stream:
+            created = True
+            shutil.copyfileobj(source_stream, destination_stream)
+    except Exception:
+        if created:
+            try:
+                destination.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    return destination
+
+
+def _preserve_report5_diagnostic_docx(source_docx: Path | str) -> Path | None:
+    """Save an exact, uniquely named Report5 DOCX copy when explicitly enabled."""
+    if not _report5_diagnostic_preservation_enabled():
+        return None
+
+    directory = os.getenv("AG_REPORT5_DIAGNOSTIC_DIR", "").strip()
+    if not directory:
+        raise ValueError(
+            "AG_REPORT5_DIAGNOSTIC_DIR is required when Report5 DOCX preservation is enabled"
+        )
+
+    source = Path(source_docx)
+    timestamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    unique_id = uuid.uuid4().hex
+    destination = Path(directory) / f"Report5_diagnostic_{timestamp}_{unique_id}.docx"
+    return _copy_file_without_overwrite(source, destination)
+
+
+def _preserve_report5_diagnostic_pdf(source_pdf: Path | str, captured_docx: Path | None) -> Path | None:
+    """Copy the matching Report5 PDF beside its captured DOCX without overwriting."""
+    if captured_docx is None:
+        return None
+    return _copy_file_without_overwrite(Path(source_pdf), captured_docx.with_suffix(".pdf"))
+
+
 def _resolve_libreoffice_command() -> str:
     candidates = [config.LIBREOFFICE_PATH]
     if os.name == "nt":
@@ -1795,7 +1848,13 @@ def _generate_scl_level_report_documents(
     destination_docx = Path(user_directory) / f"{report_name}{phone}.docx"
     destination_pdf = Path(user_directory) / f"{report_name}.pdf"
     zip_word_folder(folder_word, destination_docx)
+    diagnostic_docx = (
+        _preserve_report5_diagnostic_docx(destination_docx)
+        if report_name == "Report5" else None
+    )
     convert_docx_to_pdf(destination_docx, destination_pdf)
+    if report_name == "Report5":
+        _preserve_report5_diagnostic_pdf(destination_pdf, diagnostic_docx)
     remove_unneeded_files(user_directory, DONT_REMOVE)
 
 

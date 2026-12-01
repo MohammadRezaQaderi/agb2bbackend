@@ -1,8 +1,12 @@
+import pytest
 from lxml import etree
 
 from helper.office.word_helper import (
+    _copy_file_without_overwrite,
     _keep_report5_factor_headers_together,
     _paginate_report5_safety_sections,
+    _preserve_report5_diagnostic_docx,
+    _preserve_report5_diagnostic_pdf,
     _relax_report5_first_factor_page_break,
 )
 
@@ -104,3 +108,51 @@ def test_keeps_report5_factor_banner_and_status_rows_together_idempotently():
     )[0]
     assert not _has_property(unrelated, "keepNext")
     assert "factor banner" in "".join(tree.getroot().xpath(".//w:t/text()", namespaces={"w": W}))
+
+
+def test_report5_diagnostic_docx_preservation_is_disabled_by_default(tmp_path, monkeypatch):
+    source = tmp_path / "Report5SYNTHETIC.docx"
+    source.write_bytes(b"exact generated DOCX bytes")
+    diagnostic_dir = tmp_path / "private-diagnostics"
+    monkeypatch.delenv("AG_REPORT5_DIAGNOSTIC_PRESERVE_DOCX", raising=False)
+    monkeypatch.setenv("AG_REPORT5_DIAGNOSTIC_DIR", str(diagnostic_dir))
+
+    assert _preserve_report5_diagnostic_docx(source) is None
+    assert not diagnostic_dir.exists()
+    assert source.read_bytes() == b"exact generated DOCX bytes"
+
+
+def test_report5_diagnostic_docx_and_pdf_are_captured_uniquely(tmp_path, monkeypatch):
+    source_docx = tmp_path / "Report5SYNTHETIC.docx"
+    source_pdf = tmp_path / "Report5.pdf"
+    source_docx.write_bytes(b"exact generated DOCX bytes")
+    source_pdf.write_bytes(b"%PDF-matching generated PDF")
+    diagnostic_dir = tmp_path / "private-diagnostics"
+    monkeypatch.setenv("AG_REPORT5_DIAGNOSTIC_PRESERVE_DOCX", "1")
+    monkeypatch.setenv("AG_REPORT5_DIAGNOSTIC_DIR", str(diagnostic_dir))
+
+    first = _preserve_report5_diagnostic_docx(source_docx)
+    assert first is not None
+    assert first.read_bytes() == source_docx.read_bytes()
+    matching_pdf = _preserve_report5_diagnostic_pdf(source_pdf, first)
+    assert matching_pdf == first.with_suffix(".pdf")
+    assert matching_pdf.read_bytes() == source_pdf.read_bytes()
+
+    second = _preserve_report5_diagnostic_docx(source_docx)
+    assert second is not None and second != first
+    assert first.read_bytes() == b"exact generated DOCX bytes"
+    assert len(list(diagnostic_dir.glob("*.docx"))) == 2
+    assert len(list(diagnostic_dir.glob("*.pdf"))) == 1
+
+
+def test_diagnostic_copy_refuses_to_overwrite_existing_file(tmp_path):
+    source = tmp_path / "source.docx"
+    destination = tmp_path / "diagnostics" / "existing.docx"
+    source.write_bytes(b"new bytes")
+    destination.parent.mkdir()
+    destination.write_bytes(b"existing bytes")
+
+    with pytest.raises(FileExistsError):
+        _copy_file_without_overwrite(source, destination)
+
+    assert destination.read_bytes() == b"existing bytes"
