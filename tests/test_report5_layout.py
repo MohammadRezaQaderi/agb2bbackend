@@ -8,6 +8,7 @@ from helper.office.word_helper import (
     _preserve_report5_diagnostic_docx,
     _preserve_report5_diagnostic_pdf,
     _relax_report5_first_factor_page_break,
+    _shade_report5_factor_header_paragraphs,
 )
 
 
@@ -108,6 +109,42 @@ def test_keeps_report5_factor_banner_and_status_rows_together_idempotently():
     )[0]
     assert not _has_property(unrelated, "keepNext")
     assert "factor banner" in "".join(tree.getroot().xpath(".//w:t/text()", namespaces={"w": W}))
+
+
+def test_repeats_report5_factor_cell_fills_on_header_paragraphs_idempotently():
+    tree = _document(
+        "<w:tbl><w:tr>"
+        "<w:tc><w:tcPr><w:shd w:val='clear' w:color='auto' w:fill='F08A24'/></w:tcPr>"
+        '<w:p><w:r><w:t>icon</w:t></w:r></w:p></w:tc>'
+        "<w:tc><w:tcPr><w:shd w:val='clear' w:color='auto' w:fill='F08A24'/></w:tcPr>"
+        '<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t>factor banner</w:t></w:r></w:p></w:tc>'
+        "</w:tr><w:tr>"
+        "<w:tc><w:tcPr><w:shd w:val='clear' w:color='auto' w:fill='1F2A44'/></w:tcPr>"
+        '<w:p><w:r><w:t>وضعیت: متوسط</w:t></w:r></w:p></w:tc>'
+        "<w:tc><w:tcPr><w:shd w:val='clear' w:color='auto' w:fill='1F2A44'/></w:tcPr>"
+        '<w:p><w:r><w:t>اولویت مداخله: زیاد</w:t></w:r></w:p></w:tc>'
+        "</w:tr></w:tbl>"
+        "<w:tbl><w:tr><w:tc><w:tcPr><w:shd w:fill='F08A24'/></w:tcPr>"
+        '<w:p><w:r><w:t>unrelated banner</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+    )
+
+    _shade_report5_factor_header_paragraphs(tree)
+    _shade_report5_factor_header_paragraphs(tree)
+
+    factor = tree.getroot().xpath(
+        ".//w:tbl[.//w:t[contains(., 'وضعیت:')]]", namespaces={"w": W}
+    )[0]
+    paragraphs = factor.xpath("./w:tr[position() <= 2]//w:p", namespaces={"w": W})
+    fills = [
+        shading.get(f"{{{W}}}fill")
+        for shading in factor.xpath("./w:tr[position() <= 2]//w:pPr/w:shd", namespaces={"w": W})
+    ]
+    assert len(paragraphs) == 4
+    assert fills == ["F08A24", "F08A24", "1F2A44", "1F2A44"]
+    unrelated = tree.getroot().xpath(
+        ".//w:tbl[.//w:t='unrelated banner']//w:p", namespaces={"w": W}
+    )[0]
+    assert not _has_property(unrelated, "shd")
 
 
 def test_report5_diagnostic_docx_preservation_is_disabled_by_default(tmp_path, monkeypatch):

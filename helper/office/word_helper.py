@@ -1744,6 +1744,90 @@ def _keep_report5_factor_headers_together(xml_tree: etree.ElementTree) -> etree.
     return xml_tree
 
 
+def _shade_report5_factor_header_paragraphs(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Repeat Report5 factor-row cell fills on their paragraphs for LibreOffice.
+
+    The real generated Report5 DOCX can retain ``w:tcPr/w:shd`` while
+    LibreOffice omits those fills on some factor header/status rows after
+    conditional filtering. Paragraph shading with the same fill is rendered
+    correctly and leaves the editable text, cell grid, and image relationships
+    intact. Restrict this normalization to the banner and status rows of factor
+    tables, identified by their status labels.
+    """
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    w = f"{{{_W_NS}}}"
+    excluded_fills = {"", "FFFFFF", "auto"}
+    non_banner_fills = excluded_fills | {"1F2A44"}
+
+    for table in root.iter(f"{w}tbl"):
+        rows = table.findall(f"{w}tr")
+        if len(rows) < 2:
+            continue
+
+        status_row = next(
+            (
+                index for index, row in enumerate(rows)
+                if "وضعیت:" in "".join(node.text or "" for node in row.iter(f"{w}t"))
+                and "اولویت مداخله:" in "".join(node.text or "" for node in row.iter(f"{w}t"))
+            ),
+            None,
+        )
+        if status_row is None:
+            continue
+
+        banner_row = next(
+            (
+                index for index in range(status_row - 1, -1, -1)
+                if any(
+                    fill not in non_banner_fills
+                    for fill in rows[index].xpath(".//w:tcPr/w:shd/@w:fill", namespaces={"w": _W_NS})
+                )
+            ),
+            None,
+        )
+        if banner_row is None:
+            continue
+
+        for row in rows[banner_row:status_row + 1]:
+            for cell in row.findall(f"{w}tc"):
+                cell_properties = cell.find(f"{w}tcPr")
+                cell_shading = (
+                    cell_properties.find(f"{w}shd") if cell_properties is not None else None
+                )
+                if cell_shading is None:
+                    continue
+                fill = cell_shading.get(f"{w}fill", "")
+                if fill in excluded_fills:
+                    continue
+
+                for paragraph in cell.iter(f"{w}p"):
+                    paragraph_properties = paragraph.find(f"{w}pPr")
+                    if paragraph_properties is None:
+                        paragraph_properties = etree.Element(f"{w}pPr")
+                        paragraph.insert(0, paragraph_properties)
+
+                    paragraph_shading = paragraph_properties.find(f"{w}shd")
+                    if paragraph_shading is None:
+                        paragraph_shading = etree.Element(f"{w}shd")
+                        insert_at = next(
+                            (
+                                index for index, child in enumerate(paragraph_properties)
+                                if etree.QName(child).localname in {
+                                    "spacing", "ind", "contextualSpacing", "jc",
+                                    "textDirection", "textAlignment", "rPr",
+                                }
+                            ),
+                            len(paragraph_properties),
+                        )
+                        paragraph_properties.insert(insert_at, paragraph_shading)
+
+                    paragraph_shading.set(f"{w}val", cell_shading.get(f"{w}val", "clear"))
+                    paragraph_shading.set(f"{w}color", cell_shading.get(f"{w}color", "auto"))
+                    paragraph_shading.set(f"{w}fill", fill)
+
+    return xml_tree
+
+
 def _relax_report5_first_factor_page_break(xml_tree: etree.ElementTree) -> etree.ElementTree:
     """Let factor 2 use the otherwise empty space after factor 1's level goal."""
     root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
@@ -1838,6 +1922,8 @@ def _generate_scl_level_report_documents(
         tree = _relax_report5_first_factor_page_break(tree)
         tree = _keep_report5_factor_headers_together(tree)
     tree = stabilize_tables_after_page_breaks(tree)
+    if report_name == "Report5":
+        tree = _shade_report5_factor_header_paragraphs(tree)
     # Cover tokens such as "#name" are split across runs in the templates, so
     # use the run-spanning SCL replacer.
     tree = _replace_scl_report3_text_tokens(
