@@ -1,6 +1,7 @@
 from helper.db.sqlalchemy.queries.report_downloads import (
     _access_values as report_download_access_values,
 )
+from helper.constants import PACKAGE_DISPLAY_NAMES, get_kind_name
 from helper.report_catalog import build_student_report_catalog
 
 
@@ -51,6 +52,16 @@ def test_report_catalog_explains_incomplete_and_missing_queue():
     assert ag["status"] == "quiz_incomplete"
     assert ag["completed_quizzes"] == 1
     assert scl["status"] == "not_requested"
+    assert ag["code"] == "AG"
+    assert PACKAGE_DISPLAY_NAMES["AG"] in ag["subtitle"]
+    assert scl["code"] == "SCL"
+    assert scl["title"].find(PACKAGE_DISPLAY_NAMES["SCL"]) >= 0
+
+
+def test_stable_package_codes_keep_new_display_names():
+    assert PACKAGE_DISPLAY_NAMES == {"AG": "قطب‌نما", "SCL": "خودنما", "PSY": "راه‌نما"}
+    assert get_kind_name("PSY") == "راه‌نما"
+    assert get_kind_name("PSY_ANX").startswith("راه‌نما")
 
 
 def test_report_catalog_returns_granted_psy_packages_without_fake_downloads(monkeypatch):

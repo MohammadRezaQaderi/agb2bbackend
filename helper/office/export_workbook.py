@@ -16,7 +16,8 @@ def build_export_workbook(
     if headers is None:
         headers = [("نام", "first_name"), ("نام خانوادگی", "last_name"), ("مشاور", "con_name")]
         if rows and "access_state" in rows[0]:
-            headers.extend([("ذره‌بین", "ag_state"), ("دوپامین", "scl_state")])
+            from helper.constants import PACKAGE_DISPLAY_NAMES
+            headers.extend([(PACKAGE_DISPLAY_NAMES["AG"], "ag_state"), (PACKAGE_DISPLAY_NAMES["SCL"], "scl_state")])
 
     workbook = Workbook()
     sheet = workbook.active

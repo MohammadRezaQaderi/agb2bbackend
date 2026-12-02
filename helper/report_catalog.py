@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from helper.constants import PSY_PACKAGE_TITLES
+from helper.constants import PACKAGE_DISPLAY_NAMES, PSY_PACKAGE_TITLES
 from helper.psy_reports import REPORT_FILES as PSY_REPORT_FILES
 
 
@@ -23,8 +23,8 @@ REPORT_STATUS_MESSAGES = {
 
 CORE_REPORT_PRODUCTS = {
     "AG": {
-        "title": "کارنامه رغبت و توان",
-        "subtitle": "کارنامه‌های مرتبط با ذره‌بین",
+        "title": f"کارنامه {PACKAGE_DISPLAY_NAMES['AG']}: رغبت و توان",
+        "subtitle": f"کارنامه‌های مرتبط با {PACKAGE_DISPLAY_NAMES['AG']}",
         "description": "نتایج شخصیت‌شناسی، استعدادسنجی و هدایت تحصیلی و شغلی.",
         "icon": "school",
         "color": "#018790",
@@ -48,8 +48,8 @@ CORE_REPORT_PRODUCTS = {
         ],
     },
     "SCL": {
-        "title": "کارنامه دوپامین تحصیلی",
-        "subtitle": "کارنامه‌های مرتبط با دوپامین",
+        "title": f"کارنامه {PACKAGE_DISPLAY_NAMES['SCL']} تحصیلی",
+        "subtitle": f"کارنامه‌های مرتبط با {PACKAGE_DISPLAY_NAMES['SCL']}",
         "description": "نتایج آسیب‌شناسی تحصیلی و الگوی مطالعه.",
         "icon": "brain",
         "color": "#76153C",
@@ -325,8 +325,8 @@ def build_student_report_catalog(
         products.append(
             {
                 "code": "PSY",
-                "title": "کارنامه‌های روان‌شناسی",
-                "subtitle": "کارنامه‌های بسته‌های PSY",
+                "title": PACKAGE_DISPLAY_NAMES["PSY"],
+                "subtitle": f"کارنامه‌های بسته‌های {PACKAGE_DISPLAY_NAMES['PSY']}",
                 "description": "وضعیت کارنامه آزمون‌های روان‌شناسی فعال شما.",
                 "icon": "psychology",
                 "color": "#5B3FD6",

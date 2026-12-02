@@ -144,6 +144,23 @@ def test_report_permission_denied_before_file_lookup(monkeypatch, prefix):
     file_lookup.assert_not_called()
 
 
+@pytest.mark.parametrize("report_name", ["get_ag_first_pdf", "get_scl_first_pdf"])
+def test_incomplete_report_is_rejected_before_file_lookup(monkeypatch, report_name):
+    status_lookup = Mock(return_value={"status": "quiz_incomplete"})
+    file_lookup = Mock(side_effect=AssertionError("unfinished report file was accessed"))
+    monkeypatch.setattr(reports, "session_scope", lambda: nullcontext(Mock()))
+    monkeypatch.setattr(reports, "get_report_download_status", status_lookup)
+    monkeypatch.setattr(reports.file_helper, "safe_storage_path", file_lookup)
+    client = TestClient(FastAPI())
+    client.app.include_router(reports.router)
+
+    response = client.get(f"/ags_api/{report_name}/09123456789/AG" if "ag_first" in report_name else f"/ags_api/{report_name}/09123456789/SCL")
+
+    assert response.status_code == 321
+    assert "آزمون‌های" in response.json()["error"]
+    file_lookup.assert_not_called()
+
+
 def test_wrong_report_kind_does_not_query_database(monkeypatch):
     session_scope = Mock(side_effect=AssertionError("wrong kind opened a database session"))
     monkeypatch.setattr(reports, "session_scope", session_scope)

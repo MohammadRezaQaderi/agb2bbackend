@@ -27,6 +27,17 @@ PSY_PACKAGE_TITLES = {
     "PSY_STUDY_SKILLS": "مهارت‌های مطالعه",
 }
 
+PACKAGE_DISPLAY_NAMES = {
+    "AG": "قطب‌نما",
+    "SCL": "خودنما",
+    "PSY": "راه‌نما",
+}
+
+
+def get_package_display_name(package_name: str) -> str:
+    normalized_name = str(package_name or "").upper()
+    return PACKAGE_DISPLAY_NAMES.get(normalized_name, PSY_PACKAGE_TITLES.get(normalized_name, package_name))
+
 PSY_PACKAGE_DESCRIPTIONS = {
     "PSY_ANX": "سنجش نشانه‌های اضطراب",
     "PSY_DEP": "سنجش نشانه‌های افسردگی",
@@ -225,9 +236,14 @@ PROVINCES = [
 def get_kind_name(kind: str) -> str:
     normalized_kind = kind.upper()
     if normalized_kind == "SCL":
-        return "SCL دوپامین"
+        return f"SCL {PACKAGE_DISPLAY_NAMES['SCL']}"
     if normalized_kind == "AG":
-        return "AG استعدادسنجی"
+        return f"AG {PACKAGE_DISPLAY_NAMES['AG']}"
+    if normalized_kind == "PSY":
+        return PACKAGE_DISPLAY_NAMES["PSY"]
+    if normalized_kind.startswith("PSY_"):
+        title = PSY_PACKAGE_TITLES.get(normalized_kind, normalized_kind)
+        return f"{PACKAGE_DISPLAY_NAMES['PSY']} {title}"
     if normalized_kind in PSY_PACKAGE_TITLES:
-        return f"PSY {PSY_PACKAGE_TITLES[normalized_kind]}"
+        return f"{PACKAGE_DISPLAY_NAMES['PSY']} {PSY_PACKAGE_TITLES[normalized_kind]}"
     return kind
