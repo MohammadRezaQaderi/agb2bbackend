@@ -124,6 +124,8 @@ MANAGEMENT_INSERT_ACTIONS = {
 MANAGEMENT_SELECT_ACTIONS = {
     "ag_get_dashboard": management_gateway.get_dashboard,
     "ag_get_capacity": management_gateway.get_capacity,
+    "ag_get_assessment_price_catalog": other_gateway.get_assessment_price_catalog,
+    "ag_quote_assessment_price": other_gateway.quote_assessment_price,
     "ag_get_psy_catalog": management_gateway.get_psy_catalog,
     "ag_get_students_without_product_access": management_gateway.get_students_without_product_access,
     "ag_get_consultants": management_gateway.get_consultants,

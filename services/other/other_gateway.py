@@ -4,6 +4,13 @@ from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.students import get_student_access_for_relation
 from helper.request_validation import validate_request_data_fields
 from helper.service_errors import not_method_access_return
+from helper.assessment_pricing import (
+    PURCHASER_ROLES,
+    ProductUnavailableError,
+    public_price_catalog,
+    quote_assessment,
+)
+from helper.tracking import get_tracking_code
 import services.other.other_service as other_service
 from services.gateway_helpers import DEFAULT_SERVICE_ERROR, error_response, service_response
 
@@ -106,6 +113,35 @@ def get_transactions(request_data, user_info):
         tracking_token, response_data, response_message = other_service.get_transactions(request_data, user_info)
         return service_response(method_type, tracking_token, response_data, response_message)
     return not_method_access_return()
+
+
+def get_assessment_price_catalog(request_data, user_info):
+    if user_info.get("role") not in PURCHASER_ROLES:
+        return not_method_access_return()
+    return service_response(
+        "SELECT",
+        get_tracking_code(),
+        public_price_catalog(),
+        "",
+    )
+
+
+def quote_assessment_price(request_data, user_info):
+    if user_info.get("role") not in PURCHASER_ROLES:
+        return not_method_access_return()
+    try:
+        quote = quote_assessment(
+            request_data.get("product_id"),
+            request_data.get("quantity"),
+            request_data.get("assessment_name"),
+        )
+    except ProductUnavailableError as exc:
+        response = error_response("SELECT", str(exc))
+        response["error_code"] = "PRODUCT_UNAVAILABLE"
+        return response
+    except ValueError as exc:
+        return error_response("SELECT", str(exc))
+    return service_response("SELECT", get_tracking_code(), quote, "")
 
 
 def apply_discount(request_data, user_info):
