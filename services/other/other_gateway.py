@@ -9,6 +9,7 @@ from helper.assessment_pricing import (
     ProductUnavailableError,
     public_price_catalog,
     quote_assessment,
+    quote_purchase_cart,
 )
 from helper.tracking import get_tracking_code
 import services.other.other_service as other_service
@@ -135,6 +136,20 @@ def quote_assessment_price(request_data, user_info):
             request_data.get("quantity"),
             request_data.get("assessment_name"),
         )
+    except ProductUnavailableError as exc:
+        response = error_response("SELECT", str(exc))
+        response["error_code"] = "PRODUCT_UNAVAILABLE"
+        return response
+    except ValueError as exc:
+        return error_response("SELECT", str(exc))
+    return service_response("SELECT", get_tracking_code(), quote, "")
+
+
+def quote_purchase_cart_action(request_data, user_info):
+    if user_info.get("role") not in PURCHASER_ROLES:
+        return not_method_access_return()
+    try:
+        quote = quote_purchase_cart(request_data.get("items"))
     except ProductUnavailableError as exc:
         response = error_response("SELECT", str(exc))
         response["error_code"] = "PRODUCT_UNAVAILABLE"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from helper.constants import PACKAGES_DATA, PACKAGE_DISPLAY_NAMES
 
 PRICE_SCHEDULE_VERSION = "assessment-prices-phase1-2026"
 PRICE_CURRENCY = "IRT"
@@ -107,6 +108,18 @@ def public_price_catalog() -> dict:
         "price_schedule_version": PRICE_SCHEDULE_VERSION,
         "payment_enabled": False,
         "quantities": list(PRICE_QUANTITIES),
+        "legacy_packages": {
+            kind: {
+                "display_name": PACKAGE_DISPLAY_NAMES[kind],
+                "currency": PRICE_CURRENCY,
+                "prices_toman": {
+                    quantity: amount
+                    for quantity, amount in PACKAGES_DATA[kind].items()
+                    if quantity in PRICE_QUANTITIES
+                },
+            }
+            for kind in ("AG", "SCL")
+        },
         "items": [
             {
                 "assessment_name": item.name,
@@ -120,6 +133,85 @@ def public_price_catalog() -> dict:
             }
             for item in ASSESSMENT_PRICES
         ],
+    }
+
+
+def quote_purchase_cart(items: list[dict]) -> dict:
+    """Quote legacy AG/SCL tiers and PSY assessments with existing server rules."""
+    if not isinstance(items, list) or not items:
+        raise ValueError("سبد خرید خالی است.")
+
+    line_quotes = []
+    seen_products = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("یکی از اقلام سبد خرید معتبر نیست.")
+
+        category = item.get("category")
+        product_id = item.get("product_id")
+        quantity = item.get("quantity")
+        if not isinstance(category, str):
+            raise ValueError("دسته‌بندی محصول معتبر نیست.")
+        if product_id is not None and not isinstance(product_id, str):
+            raise ValueError("شناسه محصول معتبر نیست.")
+        if item.get("assessment_name") is not None and not isinstance(item.get("assessment_name"), str):
+            raise ValueError("نام ارزیابی معتبر نیست.")
+        identity = (category, product_id)
+        if identity in seen_products:
+            raise ValueError("محصول تکراری در سبد خرید وجود دارد.")
+        seen_products.add(identity)
+
+        if category in ("AG", "SCL"):
+            if product_id != category:
+                raise ValueError("شناسه بسته معتبر نیست.")
+            if type(quantity) is not int or quantity not in PRICE_QUANTITIES:
+                raise ValueError("تعداد این بسته پشتیبانی نمی‌شود.")
+            total = PACKAGES_DATA[category].get(quantity)
+            if type(total) is not int or total <= 0:
+                raise ValueError("قیمت این بسته در دسترس نیست.")
+            unit = total // quantity
+            if unit * quantity != total:
+                raise ValueError("قیمت این بسته قابل محاسبه نیست.")
+            line_quotes.append({
+                "key": category,
+                "category": category,
+                "product_id": category,
+                "product_name": PACKAGE_DISPLAY_NAMES[category],
+                "quantity": quantity,
+                "unit_price_toman": unit,
+                "line_total_toman": total,
+                "currency": PRICE_CURRENCY,
+                "available": True,
+                "price_source": "legacy_package_catalog",
+            })
+            continue
+
+        if category != "PSY":
+            raise ValueError("دسته‌بندی محصول معتبر نیست.")
+        if product_id is None and item.get("assessment_name") == "نمای رابطه با والدین":
+            raise ProductUnavailableError("این ارزیابی فعلاً موجود نیست.")
+        quote = quote_assessment(product_id, quantity, item.get("assessment_name"))
+        line_quotes.append({
+            "key": f"PSY:{quote['product_id']}",
+            "category": "PSY",
+            "product_id": quote["product_id"],
+            "product_name": quote["assessment_name"],
+            "quantity": quote["quantity"],
+            "unit_price_toman": quote["unit_price_toman"],
+            "line_total_toman": quote["total_amount_toman"],
+            "currency": quote["currency"],
+            "available": quote["available"],
+            "price_source": "assessment_price_schedule",
+        })
+
+    currencies = {line["currency"] for line in line_quotes}
+    if len(currencies) != 1:
+        raise ValueError("ترکیب واحدهای پولی در سبد خرید پشتیبانی نمی‌شود.")
+    return {
+        "items": line_quotes,
+        "total_amount_toman": sum(line["line_total_toman"] for line in line_quotes),
+        "currency": currencies.pop(),
+        "payment_enabled": False,
     }
 
 

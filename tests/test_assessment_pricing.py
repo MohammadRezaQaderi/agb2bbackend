@@ -11,6 +11,7 @@ from helper.assessment_pricing import (
     calculate_draft_total,
     public_price_catalog,
     quote_assessment,
+    quote_purchase_cart,
 )
 from services.other import other_gateway
 from services.payment_foundation import (
@@ -77,6 +78,47 @@ def test_catalog_exposes_approved_iq_mapping_and_unavailable_parent_prices():
     assert parents["mapping_note"] == "این محصول هنوز در سامانه موجود نیست."
 
 
+def test_catalog_exposes_server_owned_legacy_ag_scl_price_tiers():
+    catalog = public_price_catalog()
+    assert catalog["legacy_packages"]["AG"]["prices_toman"] == {
+        10: 1600000, 20: 2900000, 50: 5800000, 100: 9600000,
+    }
+    assert catalog["legacy_packages"]["SCL"]["prices_toman"] == catalog["legacy_packages"]["AG"]["prices_toman"]
+
+
+def test_purchase_cart_quote_combines_legacy_and_psy_server_prices():
+    quote = quote_purchase_cart([
+        {"category": "AG", "product_id": "AG", "quantity": 20},
+        {"category": "SCL", "product_id": "SCL", "quantity": 10},
+        {"category": "PSY", "product_id": "PSY_ANX", "quantity": 50},
+        {"category": "PSY", "product_id": "PSY_EQ_IQ", "quantity": 10},
+    ])
+    assert [line["key"] for line in quote["items"]] == [
+        "AG", "SCL", "PSY:PSY_ANX", "PSY:PSY_EQ_IQ",
+    ]
+    assert [line["line_total_toman"] for line in quote["items"]] == [
+        2900000, 1600000, 8500000, 2600000,
+    ]
+    assert quote["total_amount_toman"] == 15600000
+    assert quote["currency"] == "IRT"
+    assert quote["payment_enabled"] is False
+
+
+@pytest.mark.parametrize("items", [
+    [],
+    [{"category": "AG", "product_id": "SCL", "quantity": 10}],
+    [{"category": "AG", "product_id": "AG", "quantity": 101}],
+    [
+        {"category": "PSY", "product_id": "PSY_ANX", "quantity": 10},
+        {"category": "PSY", "product_id": "PSY_ANX", "quantity": 20},
+    ],
+    [{"category": "PSY", "product_id": None, "assessment_name": "نمای رابطه با والدین", "quantity": 10}],
+])
+def test_purchase_cart_rejects_invalid_duplicate_or_unavailable_lines(items):
+    with pytest.raises((ValueError, ProductUnavailableError)):
+        quote_purchase_cart(items)
+
+
 @pytest.mark.parametrize("quantity", [0, 5, 15, 101, True, "10", 10.0])
 def test_unsupported_or_non_integer_quantities_are_rejected(quantity):
     with pytest.raises(ValueError):
@@ -133,6 +175,43 @@ def test_unavailable_quote_returns_controlled_domain_error(monkeypatch):
     )
     assert denied["error_code"] == "PRODUCT_UNAVAILABLE"
     assert denied["error"] == "این ارزیابی فعلاً موجود نیست."
+
+
+def test_cart_quote_action_is_authenticated_and_returns_backend_quote(monkeypatch):
+    monkeypatch.setattr(other_gateway, "get_tracking_code", lambda: "mock-track")
+    allowed = other_gateway.quote_purchase_cart_action(
+        {"items": [{"category": "AG", "product_id": "AG", "quantity": 10}]},
+        {"user_id": 9, "role": "ins"},
+    )
+    assert allowed["response"]["data"]["total_amount_toman"] == 1600000
+
+    denied = other_gateway.quote_purchase_cart_action(
+        {"items": [{"category": "AG", "product_id": "AG", "quantity": 10}]},
+        {"user_id": 9, "role": "stu"},
+    )
+    assert denied["status"] != 200 or denied.get("tracking_code") is None
+
+
+def test_cart_quote_action_is_registered_as_authenticated_select(monkeypatch):
+    authorizer = AsyncMock(return_value=(True, "", {"user_id": 9, "role": "ins"}))
+    monkeypatch.setattr(action_helpers.auth_context, "authorizer", authorizer)
+    monkeypatch.setattr(other_gateway, "get_tracking_code", lambda: "mock-track")
+    app = FastAPI()
+    app.include_router(actions.router)
+    response = TestClient(app).post(
+        "/ag_api/select_request",
+        json={
+            "action_type": "ag_quote_purchase_cart",
+            "request_data": {
+                "items": [
+                    {"category": "AG", "product_id": "AG", "quantity": 10},
+                    {"category": "PSY", "product_id": "PSY_ANX", "quantity": 20},
+                ],
+            },
+        },
+    )
+    payload = response.json()
+    assert payload["response"]["data"]["total_amount_toman"] == 5800000
 
 
 def test_quote_action_is_authenticated_and_returns_backend_quote(monkeypatch):
