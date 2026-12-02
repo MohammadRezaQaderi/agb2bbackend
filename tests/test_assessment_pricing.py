@@ -104,6 +104,20 @@ def test_purchase_cart_quote_combines_legacy_and_psy_server_prices():
     assert quote["payment_enabled"] is False
 
 
+def test_owner_screenshot_example_matches_backend_catalog_and_mixed_quote():
+    quote = quote_purchase_cart([
+        {"category": "PSY", "product_id": "PSY_EQ_IQ", "quantity": 50},
+        {"category": "AG", "product_id": "AG", "quantity": 20},
+        {"category": "PSY", "product_id": "PSY_GARDNER", "quantity": 10},
+    ])
+    assert [line["line_total_toman"] for line in quote["items"]] == [
+        9000000, 2900000, 2800000,
+    ]
+    assert quote["total_amount_toman"] == 14700000
+    assert quote["currency"] == "IRT"
+    assert quote["payment_enabled"] is False
+
+
 @pytest.mark.parametrize("items", [
     [],
     [{"category": "AG", "product_id": "SCL", "quantity": 10}],
@@ -204,14 +218,21 @@ def test_cart_quote_action_is_registered_as_authenticated_select(monkeypatch):
             "action_type": "ag_quote_purchase_cart",
             "request_data": {
                 "items": [
-                    {"category": "AG", "product_id": "AG", "quantity": 10},
-                    {"category": "PSY", "product_id": "PSY_ANX", "quantity": 20},
+                    {"category": "PSY", "product_id": "PSY_EQ_IQ", "quantity": 50},
+                    {"category": "AG", "product_id": "AG", "quantity": 20},
+                    {"category": "PSY", "product_id": "PSY_GARDNER", "quantity": 10},
                 ],
             },
         },
     )
     payload = response.json()
-    assert payload["response"]["data"]["total_amount_toman"] == 5800000
+    quote = payload["response"]["data"]
+    assert [line["line_total_toman"] for line in quote["items"]] == [
+        9000000, 2900000, 2800000,
+    ]
+    assert quote["total_amount_toman"] == 14700000
+    assert quote["currency"] == "IRT"
+    assert quote["payment_enabled"] is False
 
 
 def test_quote_action_is_authenticated_and_returns_backend_quote(monkeypatch):
