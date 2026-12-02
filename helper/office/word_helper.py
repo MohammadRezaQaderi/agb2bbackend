@@ -1453,7 +1453,7 @@ def generate_third_report_documents(
         for tag, color in zip(colors_tag, colors_color):
             tree = change_graphic_background_color(tree, color, tag, None)
 
-        tree = remove_labeled_texts(tree, unneeded, needed)
+        tree = repair_level_callouts(remove_labeled_texts(tree, unneeded, needed))
 
         if roadmap_images is None:
             raise ValueError("SCL Report3 requires generated surface, psych, and root roadmaps")
@@ -1741,19 +1741,18 @@ def _keep_report5_factor_headers_together(xml_tree: etree.ElementTree) -> etree.
     return xml_tree
 
 
-def _repair_report5_level_callouts(xml_tree: etree.ElementTree) -> etree.ElementTree:
-    """Remove the empty level callouts that level filtering leaves in factor cells.
+def repair_level_callouts(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Remove the hollow level callouts that level filtering leaves in SCL content boxes.
 
-    Each factor's content cell holds one small nested table per level (dialogue
-    sample, safety protocol, ...). ``remove_labeled_texts`` deletes the
-    paragraphs of the levels the student does not have, which leaves nested
-    tables whose cells contain no block at all. Such ``w:tc`` elements are
-    invalid OOXML (a cell must contain at least one paragraph), and so is a cell
-    that ends with a nested table. Word repairs both silently; LibreOffice does
-    not: when a factor header table is followed, after one paragraph, by a
-    content cell that starts and ends with such empty tables, LibreOffice fails
-    to build the *header* table and lays its cells out as plain paragraphs (the
-    banner disappears, the icon detaches and the three status cells stack).
+    Reports 3, 4 and 5 keep each advice text in a one-cell box (thin outline and
+    thick coloured stripe, defined on the cell) that also holds small nested
+    callout tables per level. Filtering deletes the paragraphs of the levels the
+    student does not have, which leaves nested tables whose cells contain no
+    block at all. Such ``w:tc`` elements are invalid OOXML (a cell must contain
+    at least one paragraph), and so is a cell that ends with a nested table.
+    Word repairs both silently; LibreOffice can instead fail to build the box,
+    or the table before it, and lays its cells out as plain paragraphs: borders,
+    fills and padding disappear although the DOCX still defines them.
 
     Drop nested tables whose cells are all empty (they belong to levels that
     were filtered out) and make every remaining cell end with a paragraph.
@@ -1784,7 +1783,7 @@ def _let_report5_factor_content_split(xml_tree: etree.ElementTree) -> etree.Elem
 
     The content cell opens with the «تصویر وضعیت» heading, which carries
     ``keepNext``. Once the cell ends with a paragraph (see
-    ``_repair_report5_level_callouts``), LibreOffice refuses to split that row
+    ``repair_level_callouts``), LibreOffice refuses to split that row
     while its first paragraph is keep-with-next, so the whole table jumps to the
     next page and the factor header is left alone at the bottom. In Word a
     paragraph's keep-with-next inside a table is used to keep rows together; on
@@ -1871,7 +1870,7 @@ def _generate_scl_level_report_documents(
     # Keep only the block for the student's level in each factor (<prefix>fast1..4).
     tree = remove_labeled_texts(tree, unneeded, needed)
     if report_name == "Report5":
-        tree = _repair_report5_level_callouts(tree)
+        tree = repair_level_callouts(tree)
         tree = _paginate_report5_safety_sections(tree)
         tree = _keep_report5_factor_headers_together(tree)
         tree = _let_report5_factor_content_split(tree)

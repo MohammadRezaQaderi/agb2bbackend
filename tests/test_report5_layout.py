@@ -14,7 +14,7 @@ from helper.office.word_helper import (
     _paginate_report5_safety_sections,
     _preserve_report5_diagnostic_docx,
     _preserve_report5_diagnostic_pdf,
-    _repair_report5_level_callouts,
+    repair_level_callouts,
 )
 
 
@@ -159,9 +159,9 @@ def test_level_callout_repair_drops_empty_callouts_and_closes_cells_idempotently
     root = tree.getroot()
     assert _invalid_cells(root)
 
-    _repair_report5_level_callouts(tree)
+    repair_level_callouts(tree)
     once = etree.tostring(root)
-    _repair_report5_level_callouts(tree)
+    repair_level_callouts(tree)
 
     assert etree.tostring(root) == once
     assert not _invalid_cells(root)
@@ -180,7 +180,7 @@ def test_level_callout_repair_keeps_safety_callout_and_adds_closing_paragraph():
     )
     tree = _document(_factor_section(trail=safety))
 
-    _repair_report5_level_callouts(tree)
+    repair_level_callouts(tree)
     _paginate_report5_safety_sections(tree)
 
     content = tree.getroot().xpath("./w:body/w:tbl", namespaces={"w": W})[1]
@@ -247,7 +247,7 @@ def test_libreoffice_builds_every_factor_header_table_after_repair(tmp_path):
                     body.append(child)
                 body.append(section)
                 tree = etree.ElementTree(root)
-                _repair_report5_level_callouts(tree)
+                repair_level_callouts(tree)
                 _let_report5_factor_content_split(tree)
                 data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             target.writestr(item, data)
