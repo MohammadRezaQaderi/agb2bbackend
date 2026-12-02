@@ -210,6 +210,8 @@ class AGReportScheduler:
             else:
                 consultant_name = f"{student.get('ocon_first_name') or ''} {student.get('ocon_last_name') or ''}".strip()
                 institute_name = consultant_name
+                if student.get("ocon_logo"):
+                    logo_path = os.path.join(INS_PIC_DIR, student["ocon_logo"])
 
             if student.get("consultant_user_id") and student["owner_role"] != "ocon":
                 consultant_name = (

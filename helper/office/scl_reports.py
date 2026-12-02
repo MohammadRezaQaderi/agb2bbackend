@@ -334,12 +334,6 @@ def _report3_renderer(context: SCLReportContext, output_dir: Path, assets_dir: P
         raise ValueError("SCL Report3 media mapping contains duplicate DOCX targets")
     media.append(("image5.png", visuals["image5.png"]))
 
-    if context.student.logo_path:
-        logo = Path(context.student.logo_path)
-        if not logo.is_file():
-            raise FileNotFoundError(f"SCL Report3 logo file is missing: {logo}")
-        media.append(("image4.png", logo))
-
     generate_third_report_documents(
         user_directory=output_dir,
         user_report_info=dict(context.report3_user_info),
@@ -355,6 +349,7 @@ def _report3_renderer(context: SCLReportContext, output_dir: Path, assets_dir: P
             "psych": visuals["roadmap_psych"],
             "root": visuals["roadmap_root"],
         },
+        logo_path=context.student.logo_path,
     )
     return output_dir / "Report3.pdf"
 
@@ -399,6 +394,7 @@ def _report5_renderer(context: SCLReportContext, output_dir: Path, assets_dir: P
         phone=context.student.phone,
         needed=list(context.report5_needed),
         unneeded=list(context.report5_unneeded),
+        logo_path=context.student.logo_path,
     )
     return output_dir / "Report5.pdf"
 
@@ -411,6 +407,7 @@ def _report6_renderer(context: SCLReportContext, output_dir: Path, assets_dir: P
         phone=context.student.phone,
         needed=list(context.report5_needed),
         unneeded=list(context.report5_unneeded),
+        logo_path=context.student.logo_path,
     )
     return output_dir / "Report6.pdf"
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import math
 import posixpath
 import re
@@ -13,11 +12,11 @@ from pathlib import Path
 from typing import Mapping
 
 from lxml import etree
-from PIL import Image, ImageOps
+from PIL import Image
 
-import config
 from helper.diagram.scl_report4 import chart_radar
 from helper.diagram.scl_report3.report import _register_bundled_iran_font, _shape_svg_text
+from helper.office.report_logo import replace_organization_logo
 from helper.office.template_media import TemplateMedia
 from helper.office.word_helper import (
     _replace_scl_report3_text_tokens,
@@ -32,11 +31,8 @@ from quiz_packages.scl.legacy_v1.scoring import bookmark_scl_object
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
-CONTENT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 DRAWING_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
-PIC_NS = "http://schemas.openxmlformats.org/drawingml/2006/picture"
 NS = {"w": WORD_NS, "r": REL_NS}
 
 PSSHI_SKILLS = (
@@ -554,114 +550,6 @@ def _repair_psshi_level_legend(
     body.insert(body.index(legend_paragraph), table)
 
 
-def _resolve_logo(identity_logo: str | None) -> Path | None:
-    candidates = [Path(identity_logo)] if identity_logo else []
-    if config.DEFAULT_REPORT_LOGO_PATH:
-        candidates.append(Path(config.DEFAULT_REPORT_LOGO_PATH))
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    logging.warning("No usable organization logo is available; leaving the PSSHI header logo cell empty")
-    return None
-
-
-def _add_header_logo(folder: Path, logo_path: Path | None) -> None:
-    if logo_path is None:
-        return
-    header_path = folder / "word" / "header1.xml"
-    if not header_path.is_file():
-        raise FileNotFoundError("PSSHI template is missing word/header1.xml")
-    parser = etree.XMLParser(remove_blank_text=False)
-    header_tree = etree.parse(str(header_path), parser)
-    root = header_tree.getroot()
-    cells = root.xpath(".//w:tbl/w:tr[1]/w:tc", namespaces=NS)
-    if len(cells) != 3:
-        raise ValueError(f"PSSHI header logo target changed: expected 3 cells, found {len(cells)}")
-    cell = cells[2]
-    if "".join(cell.xpath(".//w:t/text()", namespaces=NS)).strip() or cell.xpath(".//w:drawing", namespaces=NS):
-        raise ValueError("PSSHI header logo cell is no longer empty; refusing to overwrite its content")
-    paragraphs = cell.xpath("./w:p", namespaces=NS)
-    if not paragraphs:
-        raise ValueError("PSSHI header logo cell has no paragraph anchor")
-
-    rels_path = folder / "word" / "_rels" / "header1.xml.rels"
-    rels_path.parent.mkdir(parents=True, exist_ok=True)
-    if rels_path.is_file():
-        rels_tree = etree.parse(str(rels_path), parser)
-        rels_root = rels_tree.getroot()
-    else:
-        rels_root = etree.Element(f"{{{PKG_REL_NS}}}Relationships", nsmap={None: PKG_REL_NS})
-        rels_tree = etree.ElementTree(rels_root)
-    relation_ids = [int(value[3:]) for value in rels_root.xpath("./*[starts-with(@Id, 'rId')]/@Id") if value[3:].isdigit()]
-    relation_id = f"rId{max(relation_ids, default=0) + 1}"
-
-    media_dir = folder / "word" / "media"
-    media_dir.mkdir(parents=True, exist_ok=True)
-    media_name = "psshi_organization_logo.png"
-    media_path = media_dir / media_name
-    with Image.open(logo_path) as opened:
-        logo = ImageOps.exif_transpose(opened).convert("RGBA")
-        logo.save(media_path, format="PNG")
-        logo_width, logo_height = logo.size
-
-    etree.SubElement(
-        rels_root,
-        f"{{{PKG_REL_NS}}}Relationship",
-        Id=relation_id,
-        Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
-        Target=f"media/{media_name}",
-    )
-    rels_tree.write(str(rels_path), xml_declaration=True, encoding="UTF-8", standalone=True)
-
-    content_types_path = folder / "[Content_Types].xml"
-    content_tree = etree.parse(str(content_types_path), parser)
-    content_root = content_tree.getroot()
-    has_png_type = content_root.xpath("./*[local-name()='Default' and @Extension='png']")
-    if not has_png_type:
-        etree.SubElement(
-            content_root,
-            f"{{{CONTENT_NS}}}Default",
-            Extension="png",
-            ContentType="image/png",
-        )
-    content_tree.write(str(content_types_path), xml_declaration=True, encoding="UTF-8", standalone=True)
-
-    cell_width_twips = cell.xpath("./w:tcPr/w:tcW/@w:w", namespaces=NS)
-    max_width = min(int(cell_width_twips[0]) * 635, 0.52 * 914400) if cell_width_twips else 0.52 * 914400
-    max_height = 0.5 * 914400
-    scale = min(max_width / logo_width, max_height / logo_height)
-    cx, cy = int(logo_width * scale), int(logo_height * scale)
-
-    q = lambda namespace, local: f"{{{namespace}}}{local}"
-    inline = etree.Element(q(WP_NS, "inline"), distT="0", distB="0", distL="0", distR="0")
-    etree.SubElement(inline, q(WP_NS, "extent"), cx=str(cx), cy=str(cy))
-    etree.SubElement(inline, q(WP_NS, "effectExtent"), l="0", t="0", r="0", b="0")
-    doc_ids = [int(value) for value in root.xpath(".//wp:docPr/@id", namespaces={**NS, "wp": WP_NS}) if value.isdigit()]
-    etree.SubElement(inline, q(WP_NS, "docPr"), id=str(max(doc_ids, default=0) + 1), name="Study Skills Organization Logo")
-    frame = etree.SubElement(inline, q(WP_NS, "cNvGraphicFramePr"))
-    etree.SubElement(frame, q(DRAWING_NS, "graphicFrameLocks"), noChangeAspect="1")
-    graphic = etree.SubElement(inline, q(DRAWING_NS, "graphic"))
-    graphic_data = etree.SubElement(graphic, q(DRAWING_NS, "graphicData"), uri=PIC_NS)
-    pic = etree.SubElement(graphic_data, q(PIC_NS, "pic"))
-    non_visual = etree.SubElement(pic, q(PIC_NS, "nvPicPr"))
-    etree.SubElement(non_visual, q(PIC_NS, "cNvPr"), id="0", name=media_name)
-    etree.SubElement(non_visual, q(PIC_NS, "cNvPicPr"))
-    fill = etree.SubElement(pic, q(PIC_NS, "blipFill"))
-    etree.SubElement(fill, q(DRAWING_NS, "blip"), {q(REL_NS, "embed"): relation_id})
-    stretch = etree.SubElement(fill, q(DRAWING_NS, "stretch"))
-    etree.SubElement(stretch, q(DRAWING_NS, "fillRect"))
-    shape = etree.SubElement(pic, q(PIC_NS, "spPr"))
-    transform = etree.SubElement(shape, q(DRAWING_NS, "xfrm"))
-    etree.SubElement(transform, q(DRAWING_NS, "off"), x="0", y="0")
-    etree.SubElement(transform, q(DRAWING_NS, "ext"), cx=str(cx), cy=str(cy))
-    geometry = etree.SubElement(shape, q(DRAWING_NS, "prstGeom"), prst="rect")
-    etree.SubElement(geometry, q(DRAWING_NS, "avLst"))
-    run = etree.SubElement(paragraphs[0], q(WORD_NS, "r"))
-    drawing = etree.SubElement(run, q(WORD_NS, "drawing"))
-    drawing.append(inline)
-    header_tree.write(str(header_path), xml_declaration=True, encoding="UTF-8", standalone=True)
-
-
 def _render_radar(levels: Mapping[str, int], template_folder: Path, output_path: Path) -> None:
     # Word renumbers media on save, so find the sample radar by its content.
     candidates = TemplateMedia(template_folder, "scl/Report4.docx").resolve(PSSHI_RADAR_TARGET)
@@ -743,7 +631,6 @@ def generate_study_skills_report_documents(
     output_dir.mkdir(parents=True, exist_ok=True)
     levels = build_psshi_levels(labels)
     selected_challenge = select_psshi_challenge(psychological_order, psychological_scores)
-    resolved_logo = _resolve_logo(logo_path)
 
     folder = output_dir / "StudySkillsTree"
     unzip_word_file(template_path, folder)
@@ -772,7 +659,7 @@ def generate_study_skills_report_documents(
         header_tree = etree.parse(str(header_path), etree.XMLParser(remove_blank_text=False))
         header_tree = _replace_scl_report3_text_tokens(header_tree, replacements)
         header_tree.write(str(header_path), xml_declaration=True, encoding="UTF-8", standalone=True)
-    _add_header_logo(folder, resolved_logo)
+    replace_organization_logo(folder, "scl/Report4.docx", logo_path)
 
     # The template's existing drawing relationship, not a guessed image ID, is the target.
     radar_media = output_dir / "psshi_radar.png"

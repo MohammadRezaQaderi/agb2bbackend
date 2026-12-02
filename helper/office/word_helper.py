@@ -15,6 +15,7 @@ import config
 from lxml import etree
 from PIL import Image, ImageOps
 
+from helper.office.report_logo import replace_organization_logo
 from helper.office.template_media import TemplateMedia
 from config import (
     REPORT1_TEMPLATE_PATH,
@@ -510,22 +511,13 @@ def replace_template_images(
             replace_image_in_word_folder(source_folder, actual, new)
 
 
-def _replace_report2_logo(source_folder: Path | str, source_file: Path | str,
-                          target_name: str = "image15.jpeg") -> None:
-    """Replace Report2's shared header logo while preserving its media aspect ratio."""
-    target = Path(source_folder) / "word" / "media" / target_name
-    if not target.is_file():
-        raise FileNotFoundError(f"DOCX media target does not exist: {target_name}")
-    with Image.open(target) as original:
-        target_size = original.size
-    with Image.open(source_file) as opened:
-        logo = ImageOps.exif_transpose(opened).convert("RGBA")
-    logo.thumbnail(target_size, Image.Resampling.LANCZOS)
-    canvas = Image.new("RGB", target_size, "white")
-    x = (target_size[0] - logo.width) // 2
-    y = (target_size[1] - logo.height) // 2
-    canvas.paste(logo, (x, y), logo.getchannel("A"))
-    canvas.save(target, format="JPEG", quality=95)
+def _split_logo(
+        logo_name: str, image_names: Sequence[str], pictures: Sequence[Path | str],
+) -> tuple[list[tuple[str, Path | str]], Path | str | None]:
+    """Separate the organization logo the scheduler passes along with the AG charts."""
+    images = dict(zip(image_names, pictures))
+    logo = images.pop(logo_name, None)
+    return list(images.items()), logo
 
 
 def _replace_scl_report3_image(source_folder: Path | str, target_name: str, source_file: Path | str) -> None:
@@ -942,7 +934,11 @@ def generate_first_report_documents(
         with tempfile.TemporaryDirectory(prefix="ag-report1-", dir=user_directory) as temporary:
             folder_word = Path(temporary) / "docx"
             unzip_word_file(REPORT1_TEMPLATE, folder_word)
-            replace_template_images(folder_word, "ag/Report1.docx", image_names, user_report_pictures)
+            images, logo_path = _split_logo("image14.jpeg", image_names, user_report_pictures)
+            replace_template_images(
+                folder_word, "ag/Report1.docx", [name for name, _ in images], [path for _, path in images],
+            )
+            replace_organization_logo(folder_word, "ag/Report1.docx", logo_path)
 
             xml_parts = [folder_word / "word" / "document.xml"]
             xml_parts.extend((folder_word / "word").glob("header*.xml"))
@@ -993,12 +989,11 @@ def generate_second_report_documents(
             unzip_word_file(REPORT2_TEMPLATE, folder_word)
             tree_path = folder_word / "word"
             media = TemplateMedia(folder_word, "ag/Report2.docx")
-            for image_name, image_path in zip(image_names, user_report_pictures):
+            images, logo_path = _split_logo("image15.jpeg", image_names, user_report_pictures)
+            for image_name, image_path in images:
                 for actual in media.resolve(image_name):
-                    if image_name == "image15.jpeg":
-                        _replace_report2_logo(folder_word, image_path, actual)
-                    else:
-                        replace_image_in_word_folder(folder_word, actual, image_path)
+                    replace_image_in_word_folder(folder_word, actual, image_path)
+            replace_organization_logo(folder_word, "ag/Report2.docx", logo_path)
 
             replacements = {
                 key: _persianize_user_visible_numbers(value)
@@ -1417,6 +1412,7 @@ def generate_third_report_documents(
         unneeded: list[str],
         image_replacements: list[Tuple[str, Path | str]] = (),
         roadmap_images: Mapping[str, Path | str] | None = None,
+        logo_path: Path | str | None = None,
 ) -> Path:
     """Generate third report docx/pdf with provided data and assets."""
     try:
@@ -1433,6 +1429,7 @@ def generate_third_report_documents(
         for target_name, image_path in image_replacements:
             for actual in media.resolve(target_name):
                 _replace_scl_report3_image(folder_word, actual, image_path)
+        replace_organization_logo(folder_word, "scl/Report3.docx", logo_path)
 
         headers = [*tree_path.glob("header*.xml"), *tree_path.glob("footer*.xml")]
         all_replacements = {**user_report_info, **report_text_replacements}
@@ -1848,6 +1845,7 @@ def _generate_scl_level_report_documents(
         needed: list[str],
         unneeded: list[str],
         image_replacements: Sequence[Tuple[str, Path | str]] = (),
+        logo_path: Path | str | None = None,
 ) -> None:
     """Fill an SCL level-based template (Report5/Report6): names, level blocks, images."""
     folder_word = Path(user_directory) / f"Tree{report_name}"
@@ -1863,6 +1861,7 @@ def _generate_scl_level_report_documents(
             [old for old, _ in image_replacements],
             [new for _, new in image_replacements],
         )
+    replace_organization_logo(folder_word, f"scl/{report_name}.docx", logo_path)
 
     replace_texts_in_headers(
         folder_word,
@@ -1906,6 +1905,7 @@ def generate_fifth_report_documents(
         needed: list[str],
         unneeded: list[str],
         image_replacements: Sequence[Tuple[str, Path | str]] = (),
+        logo_path: Path | str | None = None,
 ) -> None:
     """Generate the SCL counselor summary (Report5) with its score chart."""
     try:
@@ -1918,6 +1918,7 @@ def generate_fifth_report_documents(
             needed,
             unneeded,
             [*zip(image_names, user_report_pictures), *image_replacements],
+            logo_path=logo_path,
         )
     except Exception as exc:
         raise RuntimeError(f"Failed to generate fifth report documents: {exc}") from exc
@@ -1929,6 +1930,7 @@ def generate_sixth_report_documents(
         phone: str,
         needed: list[str],
         unneeded: list[str],
+        logo_path: Path | str | None = None,
 ) -> None:
     """Generate the SCL four-week worksheets (Report6) for the student's levels."""
     try:
@@ -1940,6 +1942,7 @@ def generate_sixth_report_documents(
             phone,
             needed,
             unneeded,
+            logo_path=logo_path,
         )
     except Exception as exc:
         raise RuntimeError(f"Failed to generate sixth report documents: {exc}") from exc
