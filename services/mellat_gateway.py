@@ -48,12 +48,22 @@ def _require_configuration() -> None:
         raise MellatGatewayError("شناسه ترمینال بانک ملت معتبر نیست.")
 
     callback = urlsplit(config.MELLAT_CALLBACK_URL)
-    if callback.scheme != "https" or not callback.hostname or callback.username or callback.password:
+    if (
+        callback.scheme != "https"
+        or not callback.hostname
+        or callback.username
+        or callback.password
+        or callback.path != "/ag_api/payment/mellat/callback"
+    ):
         raise MellatGatewayError("نشانی بازگشت بانک ملت باید HTTPS معتبر باشد.")
 
     wsdl = urlsplit(config.MELLAT_WSDL_URL or WSDL_URL)
     if wsdl.scheme != "https" or wsdl.hostname != PAYMENT_HOST:
         raise MellatGatewayError("نشانی سرویس بانک ملت معتبر نیست.")
+
+    return_url = urlsplit(config.MELLAT_RETURN_URL) if config.MELLAT_RETURN_URL else None
+    if return_url and (return_url.scheme != "https" or not return_url.hostname or return_url.username or return_url.password):
+        raise MellatGatewayError("نشانی بازگشت کاربر باید HTTPS معتبر باشد.")
 
     payment_url = urlsplit(config.MELLAT_PAYMENT_URL)
     if (

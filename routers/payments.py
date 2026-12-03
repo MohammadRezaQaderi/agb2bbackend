@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Form
@@ -12,6 +13,7 @@ import helper.api_metrics as api_metrics
 from services.purchase_gateway import process_mellat_callback
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -31,6 +33,7 @@ async def payment_mellat_callback(
             sale_reference_id=SaleReferenceId,
         )
     except Exception:
+        logger.exception("Bank Mellat callback processing failed")
         result = {"status": "verification_pending", "order_id": None}
 
     return_url = config.MELLAT_RETURN_URL
