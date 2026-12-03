@@ -152,3 +152,29 @@ DB_CONN_STRING = (
     f'PWD={DB_PWD};'
     f'TrustServerCertificate={DB_TRUST_CERT}'
 )
+
+
+# Bank Mellat checkout. Disabled unless explicitly enabled by deployment config.
+# Credentials are never given source-code defaults.
+MELLAT_ENABLED = _env("AG_MELLAT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+MELLAT_USERNAME = _env("AG_MELLAT_USERNAME", "", required_in_prod=MELLAT_ENABLED)
+MELLAT_PASSWORD = _env("AG_MELLAT_PASSWORD", "", required_in_prod=MELLAT_ENABLED)
+MELLAT_TERMINAL_ID = _env("AG_MELLAT_TERMINAL_ID", "", required_in_prod=MELLAT_ENABLED)
+MELLAT_WSDL_URL = _env(
+    "AG_MELLAT_WSDL_URL",
+    "https://bpm.shaparak.ir/pgwchannel/services/pgw?wsdl",
+)
+MELLAT_PAYMENT_URL = _env(
+    "AG_MELLAT_PAYMENT_URL",
+    "https://bpm.shaparak.ir/pgwchannel/result.mellat?RefId=",
+)
+MELLAT_CALLBACK_URL = _env(
+    "AG_MELLAT_CALLBACK_URL",
+    "",
+    required_in_prod=MELLAT_ENABLED,
+)
+MELLAT_RETURN_URL = _env(
+    "AG_MELLAT_RETURN_URL",
+    "",
+    required_in_prod=MELLAT_ENABLED,
+)
