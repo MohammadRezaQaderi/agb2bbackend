@@ -169,12 +169,12 @@ MELLAT_PAYMENT_URL = _env(
     "https://bpm.shaparak.ir/pgwchannel/result.mellat?RefId=",
 )
 MELLAT_CALLBACK_URL = _env(
-    "AG_MELLAT_CALLBACK_URL",
+    "AGB2B_MELLAT_CALLBACK_URL",
     "",
     required_in_prod=MELLAT_ENABLED,
 )
 MELLAT_RETURN_URL = _env(
-    "AG_MELLAT_RETURN_URL",
+    "AGB2B_MELLAT_RETURN_URL",
     "",
     required_in_prod=MELLAT_ENABLED,
 )

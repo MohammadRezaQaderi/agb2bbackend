@@ -43,8 +43,8 @@ Required when AG_MELLAT_ENABLED=true in production:
 - AG_MELLAT_USERNAME
 - AG_MELLAT_PASSWORD
 - AG_MELLAT_TERMINAL_ID
-- AG_MELLAT_CALLBACK_URL — exact public API callback URL
-- AG_MELLAT_RETURN_URL — approved U frontend return page
+- AGB2B_MELLAT_CALLBACK_URL — exact public API callback URL
+- AGB2B_MELLAT_RETURN_URL — approved U frontend return page
 
 Optional:
 
