@@ -44,6 +44,7 @@ class VerifiedPaymentEvidence:
     payment_attempt_id: str
     verified_at: datetime
     verification_payload_hash: str | None = None
+    provider_payment_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -529,6 +530,7 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
                     PaymentVerification.payment_attempt_id == attempt.id,
                     PaymentVerification.provider == evidence.provider,
                     PaymentVerification.provider_reference == payment.provider_reference,
+                    PaymentVerification.provider_payment_id == evidence.provider_payment_id,
                     PaymentVerification.verified.is_(True),
                 )
             )
@@ -579,7 +581,11 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
         or payment.currency != order.currency
         or payment.currency != attempt.currency
         or evidence.provider != attempt.provider
-        or (attempt.provider_payment_id and attempt.provider_payment_id != payment.provider_reference)
+        or (
+            attempt.provider_payment_id
+            and attempt.provider_payment_id
+            != (evidence.provider_payment_id or payment.provider_reference)
+        )
     ):
         raise ValueError("مبلغ، واحد پول یا مرجع پرداخت با سفارش مطابقت ندارد.")
 
@@ -599,6 +605,7 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
         payment_attempt_id=attempt.id,
         order_id=order.order_id,
         provider=evidence.provider,
+        provider_payment_id=evidence.provider_payment_id,
         provider_reference=payment.provider_reference,
         outcome="succeeded",
         amount_toman=payment.amount_toman,
@@ -672,7 +679,8 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
     order.edited_time = evidence.verified_at
     attempt.state = "verified"
     attempt.provider = evidence.provider
-    attempt.provider_payment_id = payment.provider_reference
+    if evidence.provider_payment_id is not None:
+        attempt.provider_payment_id = evidence.provider_payment_id
     attempt.completed_at = evidence.verified_at
     attempt.edited_time = evidence.verified_at
     session.flush()

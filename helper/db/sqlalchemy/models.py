@@ -347,6 +347,7 @@ class PaymentAttempt(Base, TimestampMixin):
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
     state: Mapped[str] = mapped_column(String(20), nullable=False, default="created")
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    initialization_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
@@ -364,12 +365,21 @@ class PaymentVerification(Base, TimestampMixin):
         CheckConstraint("amount_toman >= 0", name="ck_payment_verification_amount_nonnegative"),
         CheckConstraint("outcome IN ('succeeded','failed','canceled','expired')", name="ck_payment_verification_outcome"),
         Index("ix_payment_verification_order", "order_id"),
+        Index(
+            "uq_payment_verification_provider_payment_id",
+            "provider",
+            "provider_payment_id",
+            unique=True,
+            mssql_where=text("provider_payment_id IS NOT NULL"),
+            sqlite_where=text("provider_payment_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     payment_attempt_id: Mapped[int] = mapped_column(ForeignKey("payment_attempt.id"), nullable=False)
     order_id: Mapped[str] = mapped_column(ForeignKey("purchase_order.order_id"), nullable=False)
     provider: Mapped[str] = mapped_column(String(50), nullable=False)
+    provider_payment_id: Mapped[str | None] = mapped_column(String(150), nullable=True)
     provider_reference: Mapped[str] = mapped_column(String(150), nullable=False)
     outcome: Mapped[str] = mapped_column(String(20), nullable=False)
     amount_toman: Mapped[int] = mapped_column(Integer, nullable=False)

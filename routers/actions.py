@@ -14,6 +14,7 @@ import services.accounts_gateway as accounts_gateway
 import services.admin.admin_gateway as admin_gateway
 import services.auth.auth_gateway as auth_gateway
 import services.management_gateway as management_gateway
+import services.mellat_payments as mellat_payments
 import services.other.other_gateway as other_gateway
 import services.quiz.quiz_gateway as quiz_gateway
 import services.student.student_gateway as student_gateway
@@ -116,6 +117,7 @@ STUDENT_DELETE_ACTIONS = {
 
 MANAGEMENT_INSERT_ACTIONS = {
     "ag_add_payment_order": other_gateway.add_payment_order,
+    "ag_start_mellat_purchase": mellat_payments.start_mellat_purchase_action,
     "ag_add_consultant": accounts_gateway.add_consultant,
     "ag_add_student": accounts_gateway.add_student,
     "ag_mark_notification_read": other_gateway.mark_notification_read,

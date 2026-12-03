@@ -102,14 +102,14 @@ redirect URLs against a trusted server-configured allowlist specific to that
 provider. The raw URL is returned transiently to the caller; only its SHA-256
 digest is persisted, avoiding accidental storage of bearer tokens in URL paths
 or query strings. The function performs no network request and cannot mark an
-order paid or allocate capacity. The service is deliberately not registered in `routers/actions.py`:
-no live order-creation, order-list, payment-attempt, callback, or allocation
-endpoint is exposed. Payment remains disabled.
+order paid or allocate capacity. At the Phase 2 foundation stage, no payment
+endpoints were registered; the opt-in Mellat adapter and gated endpoints are
+documented in the Phase 2.2 section below.
 
 ## Exactly-once allocation boundary
 
-The future callback handler must first obtain server-to-server verification
-evidence from an approved provider adapter. It then invokes
+The callback handler obtains server-to-server verification evidence from the
+configured provider adapter. It then invokes
 `finalize_verified_payment` inside one SQLAlchemy transaction. The function:
 
 1. Locks the specific order using SQL Server `UPDLOCK, ROWLOCK` and validates
@@ -149,16 +149,14 @@ An opt-in SQL Server integration suite is in
 databases and requires a disposable database name plus an explicit destructive
 test confirmation. The owner has explicitly deferred SQL Server integration
 testing until access to the actual server database is provided for a separate
-inspection. The accepted offline verification result is 89 passed and 5
-skipped (the opt-in SQL Server tests). SQL Server key-range locking, query
+inspection. SQL Server key-range locking, query
 plans, deadlock retry behavior, and concurrent allocation therefore remain
 unverified; SQLite results are not evidence of SQL Server concurrency
 correctness.
-The provider redirect allowlist is a required trusted argument today; the
-selected provider's canonical host list and secret-management contract must be
-configured before any adapter can call this boundary. Failure/reversal policy
-is intentionally incomplete: verified failures close only their attempt,
-orders remain pending for retries, and refunds/chargebacks are not modeled.
+Provider-specific redirect allowlists are supplied from trusted server
+configuration. Failure/reversal policy is intentionally incomplete: verified
+failures close only their attempt, orders remain pending for retries, and
+refunds/chargebacks are not modeled.
 
 ## Compatibility and next work
 
@@ -169,7 +167,57 @@ assessment sub-features diverge from `PSY_*`, introduce a separate entitlement
 consumer before selling those products. Existing AG/SCL package-wide semantics
 remain unchanged.
 
-No gateway is selected. Remaining prerequisites before enabling payment are:
+## Phase 2.2 Mellat adapter status
+
+Mellat is the selected provider. `services/payment_providers/mellat.py` adapts
+the existing AGUserBackend protocol (SOAP `bpPayRequest`, then server-side
+`bpVerifyRequest` and `bpSettleRequest`) without reusing its legacy payment or
+capacity writes. Mellat receives Rials only at the adapter boundary
+(`amount_toman * 10`); all order and verification amounts remain integer
+Tomans and `IRT`.
+
+The authenticated `ag_start_mellat_purchase` action creates a backend-quoted
+order and a distinct payment attempt, persists an initialization-start marker
+before calling the bank, and stores the initialization `RefId` as
+`PaymentAttempt.provider_payment_id`. Repeated requests return the existing
+redirect when initialized; an uncertain SOAP outcome is left pending and is
+not reinitialized. A definite bank rejection closes only that attempt, so a
+new attempt can use a distinct numeric bank order reference.
+
+`POST /ag_api/payment/mellat/callback` accepts callback fields as untrusted
+form input. It checks the attempt ID, order state, expiration, stored `RefId`,
+Toman amount snapshot, and IRT currency before invoking Verify and Settle.
+Only a successful server-side Verify/Settle result enters
+`finalize_verified_payment_with_retry`; the same transaction persists the
+immutable verification, marks the order paid, and allocates every line.
+Mellat `RefId` and `SaleReferenceId` are retained separately in the attempt
+and verification row. Duplicate callbacks are idempotent after success.
+Provider status 43 (already verified) proceeds to Settle, and status 45
+(already settled) is accepted as settled only after the callback references
+have matched the persisted attempt and order.
+
+`AG_MELLAT_ENABLED` defaults to false. Enabling requires `AG_MELLAT_TERMINAL_ID`,
+`AG_MELLAT_USERNAME`, `AG_MELLAT_PASSWORD`, and an HTTPS
+`AG_MELLAT_CALLBACK_URL`, `AG_MELLAT_WSDL_URL`, and
+`AG_MELLAT_PAYMENT_URL`; endpoint URLs must be explicitly configured and HTTPS
+so enabling cannot silently fall back to the legacy production endpoint.
+`AG_MELLAT_TIMEOUT_SECONDS` controls the bounded SOAP timeout. The configured
+redirect host is validated and used as the provider host allowlist. No credentials are committed. The U
+frontend remains unchanged and payment actions remain unavailable by default.
+
+An additive, source-only migration is prepared at
+`helper/db/migrations/2026_12_03_mellat_payment_references.sql`; it adds an
+initialization marker and the second provider reference with a filtered unique
+index. Neither it nor the purchase-order foundation migration has been
+executed. The installed SQL Server schema must be reviewed before either is
+applied.
+
+Offline verification uses fabricated SQLite data and a mocked SOAP client;
+this does not establish SQL Server lock, uniqueness-index, transaction, or
+gateway sandbox behavior. Payment must not be enabled until SQL Server
+integration testing and controlled Mellat TEST-server acceptance pass.
+
+Remaining prerequisites before enabling payment are:
 
 - Owner-provided access for a separate, read-only inspection of actual SQL
   Server capacity records, including duplicate natural keys.
@@ -177,15 +225,13 @@ No gateway is selected. Remaining prerequisites before enabling payment are:
   after any required duplicate reconciliation plan is approved.
 - SQL Server integration validation against a dedicated disposable database
   after the server/schema assumptions are confirmed.
-- Provider selection and its documented sandbox/API contract: amount
-  denomination, initialization fields, callback authentication, server-side
-  verification request/response, reference uniqueness, expiration, refunds,
-  and retry semantics.
+- Controlled Mellat TEST credentials and an HTTPS callback endpoint, followed
+  by sandbox contract/acceptance tests. No credentials or gateway calls were
+  used in this implementation.
 - A defined terminal failure, refund, and reversal policy, followed by
-  purchaser-only API integration and review of the exactly-once allocation
-  path.
+  purchaser-only frontend integration and review of exactly-once allocation.
 
-Payment initialization remains an adapter boundary only. There is no live
-payment endpoint, gateway call, payment activation, or automatic capacity
-allocation in this implementation. AG/SCL legacy checkout and historical
-transactions remain unchanged.
+No live gateway call, payment activation, or frontend payment enablement was
+performed. The authenticated server action and callback are gated off unless
+the operator explicitly sets `AG_MELLAT_ENABLED`; AG/SCL legacy checkout and
+historical transactions remain unchanged.

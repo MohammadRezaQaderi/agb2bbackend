@@ -5,6 +5,7 @@ SQLAlchemy==2.0.36
 walrus==0.9.4
 uvicorn==0.34.0
 python-multipart==0.0.20
+suds==1.2.0
 pandas==2.2.3
 openpyxl==3.1.5
 prometheus_client==0.21.1
