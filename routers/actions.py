@@ -124,6 +124,7 @@ MANAGEMENT_INSERT_ACTIONS = {
 }
 
 MANAGEMENT_SELECT_ACTIONS = {
+    "ag_get_purchase_order": mellat_payments.get_purchase_order_action,
     "ag_get_dashboard": management_gateway.get_dashboard,
     "ag_get_capacity": management_gateway.get_capacity,
     "ag_get_assessment_price_catalog": other_gateway.get_assessment_price_catalog,

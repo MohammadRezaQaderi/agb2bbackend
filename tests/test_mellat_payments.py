@@ -3,12 +3,14 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import Session
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from helper.db.sqlalchemy.base import Base
 from helper.db.sqlalchemy.models import CapacityAllocation, CapacityPackage, Institute, PaymentAttempt, User
+from services.purchase_orders import get_purchase_order
 from services import mellat_payments
 from services.payment_providers.mellat import (
     MellatConfigurationError,
@@ -23,7 +25,11 @@ from routers import payment_callbacks
 
 @pytest.fixture
 def db_factory():
-    engine = create_engine("sqlite+pysqlite:///:memory:")
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
     Base.metadata.create_all(engine)
     with Session(engine) as session:
         session.add(User(user_id=101, phone="09120000001", password="unused", role="ins"))
@@ -42,6 +48,7 @@ def settings(**overrides):
         "username": "merchant-test",
         "password": "not-a-real-secret",
         "callback_url": "https://test.example.invalid/ag_api/payment/mellat/callback",
+        "return_url": "https://shop.example.invalid/payment/result",
     }
     values.update(overrides)
     return MellatSettings(**values)
@@ -159,6 +166,17 @@ def test_settings_reject_untrusted_payment_host_but_allow_configured_https_callb
     MellatGateway(settings(callback_url="https://merchant.example/callback"))
 
 
+@pytest.mark.parametrize("url", ["http://shop.example/result", "https://user@shop.example/result", "https://shop.example:444/result", "https://shop.example/result#frag"])
+def test_settings_require_safe_https_return_url(url):
+    with pytest.raises(MellatConfigurationError):
+        MellatGateway(settings(return_url=url))
+
+
+def test_settings_require_return_url_when_payment_is_enabled():
+    with pytest.raises(MellatConfigurationError):
+        MellatGateway(settings(return_url=""))
+
+
 def test_callback_requires_all_numeric_gateway_fields():
     valid = {
         "RefId": "123",
@@ -252,10 +270,10 @@ def test_successful_callback_finalizes_once_and_keeps_mellat_references_distinct
     }
     assert mellat_payments.handle_mellat_callback(
         callback, settings=settings(), session_factory=db_factory, gateway_factory=lambda _: gateway
-    ) == "پرداخت با موفقیت انجام شد."
+    ).status_category == "paid"
     assert mellat_payments.handle_mellat_callback(
         callback, settings=settings(), session_factory=db_factory, gateway_factory=lambda _: gateway
-    ) == "پرداخت با موفقیت ثبت شده است."
+    ).outcome == "duplicate_success"
     assert gateway.verified == [(sale_order_id, "1122334455")]
     with db_factory() as session:
         attempt = session.execute(select(PaymentAttempt)).scalar_one()
@@ -266,6 +284,85 @@ def test_successful_callback_finalizes_once_and_keeps_mellat_references_distinct
         assert verification.provider_reference == "1122334455"
         assert capacity.package_name == "PSY_EQ_IQ" and capacity.allowed == 10
         assert session.execute(select(func.count()).select_from(CapacityAllocation)).scalar_one() == 1
+
+
+@pytest.mark.parametrize("paid", [False, True])
+def test_authenticated_order_status_exposes_safe_order_and_latest_attempt(db_factory, paid):
+    gateway = StubGateway(settings())
+    start = mellat_payments.start_mellat_purchase(
+        {"user_id": 101, "role": "ins"},
+        [{"category": "AG", "product_id": "AG", "quantity": 10}],
+        f"status-order-{paid}", f"status-attempt-{paid}", settings=settings(),
+        session_factory=db_factory, gateway_factory=lambda _: gateway,
+    )
+    with db_factory() as session:
+        attempt = session.execute(select(PaymentAttempt)).scalar_one()
+        if paid:
+            sale_order_id = attempt.id
+        else:
+            sale_order_id = None
+    if paid:
+        mellat_payments.handle_mellat_callback(
+            {"RefId": "998877", "ResCode": "0", "SaleOrderId": str(sale_order_id), "SaleReferenceId": "112233"},
+            settings=settings(), session_factory=db_factory, gateway_factory=lambda _: gateway,
+        )
+    with db_factory() as session:
+        data = get_purchase_order(session, start["order_id"], {"user_id": 101, "role": "ins"})
+        assert data["state"] == ("paid" if paid else "pending")
+        assert data["currency"] == "IRT" and data["total_amount_toman"] > 0
+        assert data["expires_at"] is not None and data["items"]
+        assert data["latest_payment_attempt"]["state"] == ("verified" if paid else "initialized")
+        assert data["latest_payment_attempt"]["attempt_number"] == 1
+        assert "provider_payment_id" not in str(data) and "redirect_url" not in str(data)
+        with pytest.raises(PermissionError):
+            get_purchase_order(session, start["order_id"], {"user_id": 102, "role": "ins"})
+        for invalid in (None, "", "  ", "not-a-uuid"):
+            with pytest.raises(ValueError):
+                get_purchase_order(session, invalid, {"user_id": 101, "role": "ins"})
+
+
+def test_uncertain_verify_outcome_preserves_initialized_attempt(db_factory):
+    gateway = StubGateway(settings(), error=RuntimeError("network"))
+    start = mellat_payments.start_mellat_purchase(
+        {"user_id": 101, "role": "ins"}, [{"category": "AG", "product_id": "AG", "quantity": 10}],
+        "uncertain-callback-order", "uncertain-callback-attempt", settings=settings(), session_factory=db_factory,
+        gateway_factory=lambda _: StubGateway(settings()),
+    )
+    with db_factory() as session:
+        attempt = session.execute(select(PaymentAttempt)).scalar_one()
+        sale_order_id = attempt.id
+    result = mellat_payments.handle_mellat_callback(
+        {"RefId": "998877", "ResCode": "0", "SaleOrderId": str(sale_order_id), "SaleReferenceId": "112233"},
+        settings=settings(), session_factory=db_factory, gateway_factory=lambda _: gateway,
+    )
+    assert result.status_category == "pending" and result.order_id == start["order_id"]
+    with db_factory() as session:
+        assert session.execute(select(PaymentAttempt.state)).scalar_one() == "initialized"
+        assert session.execute(select(func.count()).select_from(CapacityAllocation)).scalar_one() == 0
+
+
+def test_order_status_is_registered_on_authenticated_select_endpoint(monkeypatch, db_factory):
+    from routers import actions, action_helpers
+    from unittest.mock import AsyncMock
+
+    start = mellat_payments.start_mellat_purchase(
+        {"user_id": 101, "role": "ins"}, [{"category": "AG", "product_id": "AG", "quantity": 10}],
+        "endpoint-order", "endpoint-attempt", settings=settings(), session_factory=db_factory,
+        gateway_factory=lambda config: StubGateway(config),
+    )
+    authorizer = AsyncMock(return_value=(True, "", {"user_id": 101, "role": "ins"}))
+    monkeypatch.setattr(action_helpers.auth_context, "authorizer", authorizer)
+    monkeypatch.setattr(mellat_payments, "create_session", db_factory)
+    app = FastAPI()
+    app.include_router(actions.router)
+    response = TestClient(app).post(
+        "/ag_api/select_request",
+        json={"action_type": "ag_get_purchase_order", "request_data": {"order_id": start["order_id"]}},
+    )
+    assert response.status_code == 200
+    assert response.json()["response"]["data"]["latest_payment_attempt"]["state"] == "initialized"
+    assert "provider_payment_id" not in str(response.json()) and "redirect_url" not in str(response.json())
+    authorizer.assert_awaited_once()
 
 
 def test_bad_refs_failed_verify_and_nonzero_callback_never_allocate(db_factory):
@@ -285,13 +382,13 @@ def test_bad_refs_failed_verify_and_nonzero_callback_never_allocate(db_factory):
     bad_ref = {"RefId": "bad", "ResCode": "0", "SaleOrderId": str(sale_order_id), "SaleReferenceId": "55"}
     assert "معتبر نیست" in mellat_payments.handle_mellat_callback(
         bad_ref, settings=settings(), session_factory=db_factory, gateway_factory=lambda _: gateway
-    )
+    ).message
     nonzero = {**bad_ref, "RefId": "998877", "ResCode": "17"}
-    mellat_payments.handle_mellat_callback(nonzero, settings=settings(), session_factory=db_factory)
+    assert mellat_payments.handle_mellat_callback(nonzero, settings=settings(), session_factory=db_factory).status_category == "pending"
     valid = {**bad_ref, "RefId": "998877"}
     assert "تأیید" in mellat_payments.handle_mellat_callback(
         valid, settings=settings(), session_factory=db_factory, gateway_factory=lambda _: gateway
-    )
+    ).message
     with db_factory() as session:
         assert session.execute(select(func.count()).select_from(CapacityAllocation)).scalar_one() == 0
         assert session.execute(select(func.count()).select_from(CapacityPackage)).scalar_one() == 0
@@ -328,7 +425,7 @@ def test_expired_or_amount_mismatched_attempt_is_not_sent_to_gateway(db_factory,
         session_factory=db_factory,
         gateway_factory=lambda _: gateway,
     )
-    assert "به پایان" in result if mutation == "expired" else "مطابقت" in result
+    assert "به پایان" in result.message if mutation == "expired" else "مطابقت" in result.message
     assert gateway.verified == []
     with db_factory() as session:
         assert session.execute(select(func.count()).select_from(CapacityAllocation)).scalar_one() == 0
@@ -355,6 +452,7 @@ def test_environment_configuration_defaults_disabled_and_requires_explicit_endpo
         "AG_MELLAT_USERNAME",
         "AG_MELLAT_PASSWORD",
         "AG_MELLAT_CALLBACK_URL",
+        "AG_MELLAT_RETURN_URL",
         "AG_MELLAT_WSDL_URL",
         "AG_MELLAT_PAYMENT_URL",
     ):
@@ -383,3 +481,35 @@ def test_callback_http_route_parses_bank_form_without_auth(monkeypatch):
     assert response.status_code == 200
     assert response.text == "callback received"
     assert received["SaleReferenceId"] == "567"
+
+
+def test_callback_redirect_is_configured_https_and_contains_only_order_id(monkeypatch):
+    from services.mellat_payments import MellatCallbackResult
+
+    monkeypatch.setattr(payment_callbacks.MellatSettings, "from_env", classmethod(lambda cls: settings()))
+    monkeypatch.setattr(
+        payment_callbacks, "handle_mellat_callback",
+        lambda fields, *, settings: MellatCallbackResult("order-safe", "paid", "paid", "ok"),
+    )
+    app = FastAPI()
+    app.include_router(payment_callbacks.router)
+    response = TestClient(app).post(
+        "/ag_api/payment/mellat/callback",
+        data={"RefId": "secret-ref", "ResCode": "0", "SaleOrderId": "71", "SaleReferenceId": "secret-sale-ref", "redirect_url": "https://evil.example"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "https://shop.example.invalid/payment/result?order_id=order-safe"
+    assert all(value not in response.headers["location"] for value in ("secret-ref", "secret-sale-ref", "evil.example", "71"))
+
+
+def test_invalid_callback_redirect_is_generic_without_order_id(monkeypatch):
+    from services.mellat_payments import MellatCallbackResult
+
+    monkeypatch.setattr(payment_callbacks.MellatSettings, "from_env", classmethod(lambda cls: settings()))
+    monkeypatch.setattr(payment_callbacks, "handle_mellat_callback", lambda fields, *, settings: MellatCallbackResult(None, "invalid_callback", "unknown", "invalid"))
+    app = FastAPI()
+    app.include_router(payment_callbacks.router)
+    response = TestClient(app).post("/ag_api/payment/mellat/callback", data={"next": "https://evil.example"}, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "https://shop.example.invalid/payment/result"

@@ -198,12 +198,22 @@ have matched the persisted attempt and order.
 
 `AG_MELLAT_ENABLED` defaults to false. Enabling requires `AG_MELLAT_TERMINAL_ID`,
 `AG_MELLAT_USERNAME`, `AG_MELLAT_PASSWORD`, and an HTTPS
-`AG_MELLAT_CALLBACK_URL`, `AG_MELLAT_WSDL_URL`, and
+`AG_MELLAT_CALLBACK_URL`, `AG_MELLAT_RETURN_URL`, `AG_MELLAT_WSDL_URL`, and
 `AG_MELLAT_PAYMENT_URL`; endpoint URLs must be explicitly configured and HTTPS
-so enabling cannot silently fall back to the legacy production endpoint.
+so enabling cannot silently fall back to the legacy production endpoint. The
+return URL is the fixed frontend result route; callback handling appends only
+the resolved `order_id`, and the frontend must fetch authenticated order status.
 `AG_MELLAT_TIMEOUT_SECONDS` controls the bounded SOAP timeout. The configured
 redirect host is validated and used as the provider host allowlist. No credentials are committed. The U
 frontend remains unchanged and payment actions remain unavailable by default.
+
+Callback `ResCode` is browser submitted and is not accepted as proof of payment
+or definitive failure. A transport error or a negative/unknown Verify or Settle
+response therefore leaves the attempt initialized and pending; the current
+Mellat adapter does not provide enough authenticated evidence to classify such
+an outcome as failed, canceled, or expired. These attempts cannot be retried
+automatically and require provider-side reconciliation before an operator
+changes their state.
 
 An additive, source-only migration is prepared at
 `helper/db/migrations/2026_12_03_mellat_payment_references.sql`; it adds an

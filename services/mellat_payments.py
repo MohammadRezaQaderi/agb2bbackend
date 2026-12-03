@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Mapping
 
@@ -41,6 +42,14 @@ class MellatPaymentUnavailable(RuntimeError):
 
 class MellatPaymentPending(RuntimeError):
     """The provider outcome is uncertain; the attempt must not be reinitialized."""
+
+
+@dataclass(frozen=True)
+class MellatCallbackResult:
+    order_id: str | None
+    outcome: str
+    status_category: str
+    message: str
 
 
 @contextmanager
@@ -153,22 +162,19 @@ def handle_mellat_callback(
     settings: MellatSettings,
     session_factory: Callable = create_session,
     gateway_factory: Callable = MellatGateway,
-) -> str:
+) -> MellatCallbackResult:
     if not settings.enabled:
-        return "پرداخت آنلاین فعال نیست."
+        return MellatCallbackResult(None, "disabled", "unavailable", "پرداخت آنلاین فعال نیست.")
     try:
         callback = parse_callback(fields)
     except ValueError:
-        return "اطلاعات بازگشتی پرداخت معتبر نیست."
-    if callback.response_code != "0":
-        return "پرداخت توسط درگاه تکمیل نشد. در صورت کسر وجه، پیگیری بانکی انجام خواهد شد."
-
+        return MellatCallbackResult(None, "invalid_callback", "unknown", "اطلاعات بازگشتی پرداخت معتبر نیست.")
     with _transaction(session_factory) as session:
         attempt = (
             session.execute(select(PaymentAttempt).where(PaymentAttempt.id == callback.sale_order_id)).scalars().first()
         )
         if attempt is None or attempt.provider != MELLAT_PROVIDER or attempt.provider_payment_id != callback.ref_id:
-            return "مرجع پرداخت معتبر نیست."
+            return MellatCallbackResult(None, "invalid_reference", "unknown", "مرجع پرداخت معتبر نیست.")
         order = (
             session.execute(select(PurchaseOrder).where(PurchaseOrder.order_id == attempt.order_id)).scalars().first()
         )
@@ -178,9 +184,13 @@ def handle_mellat_callback(
             or attempt.currency != "IRT"
             or order.total_amount_toman != attempt.amount_toman
         ):
-            return "اطلاعات سفارش با پرداخت مطابقت ندارد."
+            return MellatCallbackResult(None, "order_mismatch", "unknown", "اطلاعات سفارش با پرداخت مطابقت ندارد.")
+        if callback.response_code != "0":
+            # ResCode is browser submitted and does not prove a final unsuccessful
+            # outcome. Resolve the saved order for the result page, but keep pending.
+            return MellatCallbackResult(order.order_id, "provider_not_success", "pending", "نتیجه پرداخت از سمت درگاه نیازمند بررسی است.")
         if (attempt.expires_at and attempt.expires_at <= _now()) or (order.expires_at and order.expires_at <= _now()):
-            return "مهلت پرداخت به پایان رسیده است."
+            return MellatCallbackResult(order.order_id, "expired_window", "pending", "مهلت پرداخت به پایان رسیده است.")
         if order.state == "paid":
             existing = (
                 session.execute(
@@ -197,12 +207,12 @@ def handle_mellat_callback(
                 .first()
             )
             if existing:
-                return "پرداخت با موفقیت ثبت شده است."
-            return "وضعیت سفارش با این پرداخت مطابقت ندارد."
+                return MellatCallbackResult(order.order_id, "duplicate_success", "paid", "پرداخت با موفقیت ثبت شده است.")
+            return MellatCallbackResult(order.order_id, "state_mismatch", "unknown", "وضعیت سفارش با این پرداخت مطابقت ندارد.")
         if order.state != "pending" or attempt.state != "initialized":
-            return "وضعیت سفارش برای تأیید پرداخت معتبر نیست."
+            return MellatCallbackResult(order.order_id, "state_mismatch", "unknown", "وضعیت سفارش برای تأیید پرداخت معتبر نیست.")
         if callback.sale_order_id != attempt.id:
-            return "شماره سفارش درگاه معتبر نیست."
+            return MellatCallbackResult(None, "invalid_reference", "unknown", "شماره سفارش درگاه معتبر نیست.")
         order_id = order.order_id
         payment_attempt_id = attempt.attempt_id
         amount_toman = order.total_amount_toman
@@ -214,10 +224,13 @@ def handle_mellat_callback(
             attempt_id=callback.sale_order_id,
             sale_reference_id=callback.sale_reference_id,
         )
-    except MellatError:
-        return "تأیید پرداخت از سمت بانک انجام نشد."
+    except Exception:
+        # A transport/protocol error is ambiguous; do not make a retryable failure.
+        return MellatCallbackResult(order_id, "verification_uncertain", "pending", "نتیجه تأیید بانکی نامشخص است.")
     if not settled:
-        return "پرداخت توسط بانک تأیید نشد."
+        # Mellat Verify/Settle negative codes do not establish a definitive canceled
+        # or expired payment outcome, so retain the initialized state.
+        return MellatCallbackResult(order_id, "verification_rejected", "pending", "پرداخت توسط بانک تأیید نشد.")
 
     payload_hash = hashlib.sha256(
         json.dumps(
@@ -248,8 +261,23 @@ def handle_mellat_callback(
         finalize_verified_payment_with_retry(session_factory, evidence)
     except Exception as exc:
         logger.error("Mellat finalization failed (error_type=%s)", type(exc).__name__)
-        return "تأیید بانکی انجام شد، اما ثبت نهایی سفارش کامل نشد. لطفاً با پشتیبانی تماس بگیرید."
-    return "پرداخت با موفقیت انجام شد."
+        return MellatCallbackResult(order_id, "verified_finalization_failed", "pending", "تأیید بانکی انجام شد، اما ثبت نهایی سفارش کامل نشد. لطفاً با پشتیبانی تماس بگیرید.")
+    return MellatCallbackResult(order_id, "paid", "paid", "پرداخت با موفقیت انجام شد.")
+
+
+def get_purchase_order_action(request_data: dict, user_info: dict):
+    from services.gateway_helpers import error_response, service_response
+    from helper.tracking import get_tracking_code
+
+    order_id = request_data.get("order_id") if isinstance(request_data, dict) else None
+    try:
+        with create_session() as session:
+            result = get_purchase_order(session, order_id, user_info)
+        return service_response("SELECT", get_tracking_code(), result, "")
+    except PermissionError as exc:
+        return error_response("SELECT", str(exc))
+    except ValueError as exc:
+        return error_response("SELECT", str(exc))
 
 
 def start_mellat_purchase_action(request_data: dict, user_info: dict):

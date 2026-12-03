@@ -33,6 +33,7 @@ class MellatSettings:
     callback_url: str
     wsdl_url: str = MELLAT_WSDL
     payment_url: str = MELLAT_PAYMENT_URL
+    return_url: str = ""
     timeout_seconds: int = 12
 
     @classmethod
@@ -46,6 +47,7 @@ class MellatSettings:
             callback_url=os.getenv("AG_MELLAT_CALLBACK_URL", "").strip(),
             wsdl_url=os.getenv("AG_MELLAT_WSDL_URL", "").strip(),
             payment_url=os.getenv("AG_MELLAT_PAYMENT_URL", "").strip(),
+            return_url=os.getenv("AG_MELLAT_RETURN_URL", "").strip(),
             timeout_seconds=_safe_timeout(os.getenv("AG_MELLAT_TIMEOUT_SECONDS", "12")),
         )
         if enabled:
@@ -62,6 +64,7 @@ class MellatSettings:
         payment_parts = _https_url(self.payment_url, "payment")
         if payment_parts.hostname != "bpm.shaparak.ir":
             raise MellatConfigurationError("Mellat payment host is not trusted.")
+        _https_url(self.return_url, "return")
 
     @property
     def redirect_hosts(self) -> set[str]:

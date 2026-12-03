@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
@@ -213,6 +213,12 @@ def create_purchase_order(
 
 
 def get_purchase_order(session: Session, order_id: str, user_info: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(order_id, str) or not order_id.strip():
+        raise ValueError("شناسه سفارش معتبر نیست.")
+    try:
+        UUID(order_id)
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("شناسه سفارش معتبر نیست.") from exc
     order = _owned_order(session, order_id, user_info)
     lines = (
         session.execute(
@@ -227,6 +233,16 @@ def get_purchase_order(session: Session, order_id: str, user_info: Mapping[str, 
         .scalars()
         .all()
     }
+    latest_attempt = (
+        session.execute(
+            select(PaymentAttempt)
+            .where(PaymentAttempt.order_id == order.order_id)
+            .order_by(PaymentAttempt.attempt_number.desc(), PaymentAttempt.id.desc())
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
     return {
         "order_id": order.order_id,
         "state": order.state,
@@ -234,6 +250,15 @@ def get_purchase_order(session: Session, order_id: str, user_info: Mapping[str, 
         "total_amount_toman": order.total_amount_toman,
         "created_time": order.created_time,
         "expires_at": order.expires_at,
+        "latest_payment_attempt": (
+            {
+                "state": latest_attempt.state,
+                "expires_at": latest_attempt.expires_at,
+                "attempt_number": latest_attempt.attempt_number,
+            }
+            if latest_attempt
+            else None
+        ),
         "items": [
             {
                 "category": line.category,
