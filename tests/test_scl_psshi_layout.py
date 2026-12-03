@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from lxml import etree
 import pytest
+from lxml import etree
 
 from helper.office.scl_psshi import (
     MC_NS,

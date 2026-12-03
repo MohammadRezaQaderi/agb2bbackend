@@ -13,7 +13,6 @@ from helper.db.sqlalchemy.models import (
     CapacityPackage,
     Institute,
     OwnerConsultant,
-    PaymentAttempt,
     PaymentVerification,
     PurchaseOrder,
     PurchaseOrderItem,

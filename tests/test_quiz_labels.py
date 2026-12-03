@@ -6,6 +6,8 @@ import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
+import scheduler.scheduler as scheduler_module
+
 from helper.db.sqlalchemy.base import Base
 from helper.db.sqlalchemy.models import QuizLabel, User
 from helper.db.sqlalchemy.queries.quiz_labels import (
@@ -13,7 +15,6 @@ from helper.db.sqlalchemy.queries.quiz_labels import (
     list_quiz_labels_for_user,
     upsert_quiz_labels,
 )
-import scheduler.scheduler as scheduler_module
 
 
 def _create_session():
