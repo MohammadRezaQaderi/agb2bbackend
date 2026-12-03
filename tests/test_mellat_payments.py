@@ -246,4 +246,4 @@ def test_terminal_payment_attempt_does_not_create_another_bank_request(monkeypat
         {"order_id": "order-123", "idempotency_key": "attempt-1"},
         {"user_id": 101, "role": "ins"},
     )
-    assert "نهایی شده" in response["response"]["message"]
+    assert "نهایی شده" in response["error"]
