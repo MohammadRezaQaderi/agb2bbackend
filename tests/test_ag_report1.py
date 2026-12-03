@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from lxml import etree

@@ -1,7 +1,7 @@
-from helper.constants import PACKAGE_DISPLAY_NAMES, get_kind_name
 from helper.db.sqlalchemy.queries.report_downloads import (
     _access_values as report_download_access_values,
 )
+from helper.constants import PACKAGE_DISPLAY_NAMES, get_kind_name
 from helper.report_catalog import build_student_report_catalog
 
 
