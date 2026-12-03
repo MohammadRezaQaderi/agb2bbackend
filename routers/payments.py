@@ -32,8 +32,8 @@ async def payment_mellat_callback(
             sale_order_id=SaleOrderId,
             sale_reference_id=SaleReferenceId,
         )
-    except Exception:
-        logger.error("Bank Mellat callback processing failed (%s)", type(Exception).__name__)
+    except Exception as exc:
+        logger.error("Bank Mellat callback processing failed (%s)", type(exc).__name__)
         result = {"status": "verification_pending", "order_id": None}
 
     return_url = config.MELLAT_RETURN_URL
