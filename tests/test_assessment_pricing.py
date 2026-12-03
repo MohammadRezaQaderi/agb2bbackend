@@ -293,12 +293,8 @@ def test_order_cannot_be_marked_paid_without_verified_matching_payment():
         transition_order(paid, OrderState.FAILED)
 
 
-def test_failed_order_cannot_become_paid():
+def test_order_failure_requires_an_explicit_terminal_failure_policy():
     order = create_order_snapshot({"user_id": 123, "role": "sch"}, "PSY_ANX", 10)
-    failed = transition_order(order, OrderState.FAILED)
+    pending = transition_order(order, OrderState.PENDING)
     with pytest.raises(ValueError):
-        transition_order(
-            failed,
-            OrderState.PAID,
-            VerifiedPayment(True, 2500000, "IRT", "ref-2"),
-        )
+        transition_order(pending, OrderState.FAILED)
