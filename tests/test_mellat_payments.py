@@ -10,8 +10,6 @@ from helper.db.sqlalchemy.base import Base
 from helper.db.sqlalchemy.models import (
     Institute,
     PaymentVerification,
-    PurchaseOrder,
-    PurchaseOrderItem,
     User,
 )
 from services import mellat_gateway, purchase_orders
