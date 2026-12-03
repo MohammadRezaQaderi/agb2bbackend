@@ -81,11 +81,13 @@ def start_mellat_payment_action(request_data, user_info):
                     provider_payment_id=attempt.provider_payment_id,
                     redirect_url=build_redirect_url(attempt.provider_payment_id),
                 )
-            else:
+            elif attempt.state == "created":
                 initialization = create_payment_initialization(
                     attempt.id,
                     attempt.amount_toman,
                 )
+            else:
+                raise OrderConflictError("این تلاش پرداخت قبلاً نهایی شده یا قابل استفاده نیست.")
 
             initialized = record_payment_initialization(
                 session,
@@ -175,7 +177,7 @@ def process_mellat_callback(
                 "order_id": order.order_id,
             }
 
-        if order.state != "pending" or attempt.state not in {"created", "initialized"}:
+        if order.state != "pending" or attempt.state != "initialized":
             return {"status": "conflict", "order_id": order.order_id}
         if (
             attempt.amount_toman != order.total_amount_toman

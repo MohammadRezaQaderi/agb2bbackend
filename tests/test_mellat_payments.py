@@ -1,4 +1,6 @@
+from contextlib import contextmanager
 from datetime import datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -208,3 +210,40 @@ def test_mellat_ref_id_and_sale_reference_id_are_persisted_separately(session):
     assert verification.provider_reference == "mellat-sale-reference-456"
     assert attempt.provider_payment_id == "mellat-ref-id-123"
     assert order.state == OrderState.PAID.value
+
+
+
+def test_terminal_payment_attempt_does_not_create_another_bank_request(monkeypatch):
+    from services import purchase_gateway
+
+    monkeypatch.setattr(purchase_gateway.config, "MELLAT_ENABLED", True)
+    attempt = SimpleNamespace(
+        id=17,
+        attempt_id="attempt-uuid",
+        amount_toman=1000,
+        currency="IRT",
+        state="verified",
+        provider="mellat",
+        provider_payment_id="ref-123",
+    )
+
+    class FakeSession:
+        pass
+
+    @contextmanager
+    def fake_scope():
+        yield FakeSession()
+
+    monkeypatch.setattr(purchase_gateway, "session_scope", fake_scope)
+    monkeypatch.setattr(purchase_gateway, "create_payment_attempt", lambda *_args, **_kwargs: attempt)
+    monkeypatch.setattr(
+        purchase_gateway,
+        "create_payment_initialization",
+        lambda *_args, **_kwargs: pytest.fail("A terminal attempt must never call bpPayRequest"),
+    )
+
+    response = purchase_gateway.start_mellat_payment_action(
+        {"order_id": "order-123", "idempotency_key": "attempt-1"},
+        {"user_id": 101, "role": "ins"},
+    )
+    assert "نهایی شده" in response["response"]["message"]
