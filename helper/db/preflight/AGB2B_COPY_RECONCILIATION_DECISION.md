@@ -166,6 +166,6 @@ A guarded SQL Server script has been added at `helper/db/preflight/AGB2B_COPY_CA
 - refuses to run unless the current database is exactly `AGB2B_COPY`;
 - defaults to preview-only mode (`@Apply = 0`) and rolls the transaction back;
 - validates the exact two reviewed user IDs, expected parent/child counts, canonical parent shape, AG/SCL balances, PSY zero balances, absence of log/allocation references, and absence of external foreign keys or table triggers;
-- when explicitly switched to `@Apply = 1`, deletes only the eight identified extra AG/SCL child rows, captures their before-image in a temp table, validates one AG and one SCL row remain per account, and intentionally leaves the transaction open for the DBA to inspect and manually COMMIT or ROLLBACK in the same session.
+- when explicitly switched to `@Apply = 1` with `@ExpectedServerName` set to the DBA-verified COPY SQL Server instance, deletes only the eight identified extra AG/SCL child rows, captures their before-image in a temp table, validates one AG and one SCL row remain per account, and intentionally leaves the transaction open for the DBA to inspect and manually COMMIT or ROLLBACK in the same session.
 
 **Current status:** business rule confirmed; reconciliation plan and guarded script prepared. The script has not been run. No DML, migration, or deployment is authorized or performed. The preview-only run can be performed next; changing `@Apply` to `1` and committing the transaction requires separate explicit owner approval.
