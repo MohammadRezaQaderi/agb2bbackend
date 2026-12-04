@@ -44,6 +44,7 @@ class VerifiedPaymentEvidence:
     payment_attempt_id: str
     verified_at: datetime
     verification_payload_hash: str | None = None
+    provider_payment_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -151,8 +152,8 @@ def create_purchase_order(
         for row in canonical
     ]
     quote = quote_purchase_cart(quote_items)
-    if quote.get("currency") != PRICE_CURRENCY or quote.get("payment_enabled") is not False:
-        raise ValueError("وضعیت قیمت‌گذاری برای ایجاد سفارش معتبر نیست.")
+    if quote.get("currency") != PRICE_CURRENCY:
+        raise ValueError("واحد پول قیمت‌گذاری برای ایجاد سفارش معتبر نیست.")
 
     timestamp = now or _utc_now()
     profile_model, profile_id_field = {
@@ -566,6 +567,7 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
             and prior_verification.amount_toman == payment.amount_toman
             and prior_verification.currency == payment.currency
             and prior_verification.outcome == "succeeded"
+            and (evidence.provider_payment_id is None or attempt.provider_payment_id == evidence.provider_payment_id)
         )
         if same_verified_payment and allocations_match_lines:
             return order
@@ -579,7 +581,10 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
         or payment.currency != order.currency
         or payment.currency != attempt.currency
         or evidence.provider != attempt.provider
-        or (attempt.provider_payment_id and attempt.provider_payment_id != payment.provider_reference)
+        or (
+            attempt.provider_payment_id
+            and attempt.provider_payment_id != (evidence.provider_payment_id or payment.provider_reference)
+        )
     ):
         raise ValueError("مبلغ، واحد پول یا مرجع پرداخت با سفارش مطابقت ندارد.")
 
@@ -632,11 +637,12 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
             session.flush()
         current_used = int(capacity_package.used or 0)
         current_allowed = int(capacity_package.allowed or 0)
-        current_total = capacity_package.total_allowed
-        if current_total is None:
-            current_total = current_allowed + current_used
+        current_total = max(
+            int(capacity_package.total_allowed or 0),
+            current_allowed + current_used,
+        )
         capacity_package.allowed = current_allowed + line.quantity
-        capacity_package.total_allowed = int(current_total) + line.quantity
+        capacity_package.total_allowed = current_total + line.quantity
         capacity_package.edited_time = evidence.verified_at
         session.flush()
         session.add(
@@ -672,7 +678,7 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
     order.edited_time = evidence.verified_at
     attempt.state = "verified"
     attempt.provider = evidence.provider
-    attempt.provider_payment_id = payment.provider_reference
+    attempt.provider_payment_id = evidence.provider_payment_id or payment.provider_reference
     attempt.completed_at = evidence.verified_at
     attempt.edited_time = evidence.verified_at
     session.flush()
