@@ -148,24 +148,36 @@ Do not derive new totals automatically. The 14 PSY rows may have been populated 
 **Status after row-level review:** parent lineage is understood and no broken FK was found, but duplicate natural keys remain. AG zero-balance deduplication is a candidate only; SCL and counter anomalies require owner decisions. Migration remains BLOCKED. No data correction is approved.
 
 
-## 10. Owner-confirmed signup entitlement rule (2026-12-04)
+## 10. Owner-confirmed package-capacity policy (2026-12-04)
 
-The owner confirmed the business rule:
+The owner clarified that the prior interpretation (one AG + one SCL at signup, with PSY at zero) was incorrect. The policy is:
 
-- Each account receives exactly **one AG** and **one SCL** entitlement at registration.
-- PSY packages start at zero.
-- Later purchased quantities are separate grants and must be evidenced by the purchase/allocation ledger.
+### New registrations
 
-Therefore the repeated SCL rows for the two reviewed accounts are not four/two intended signup grants. The expected post-reconciliation state is exactly one AG row and one SCL row per account, each with `total_allowed=1, allowed=1, used=0`. **The supplied database snapshot conflicts with this rule for AG:** every AG duplicate row has `total_allowed=0, allowed=0, used=0`, while SCL rows have the expected one unused unit.
+Every account created through the public signup flow (\`ins\`, \`sch\`, and \`ocon\`) receives exactly one initial unit of **every package currently present in \`PACKAGES_DATA\`**:
 
-### Approved reconciliation rule; execution not approved
+- \`AG\`
+- \`SCL\`
+- all 14 package names from \`PSY_PACKAGE_NAMES\`
 
-For the two reviewed accounts only, the intended canonical rows are the AG and SCL rows attached to the sole parent containing all 14 PSY package rows (16 children total). Preserve every `capacity` parent row and every PSY sibling row. However, the current AG balances do not satisfy the owner-confirmed one-unit rule. **Do not delete or update any AG/SCL row until the owner decides whether to backfill one AG unit for these existing accounts.** Do not modify the separate 16 counter anomalies for user 50.
+Each package row starts at \`total_allowed=1, allowed=1, used=0\`. The source implementation is in \`helper/db/sqlalchemy/queries/accounts.py\`; it passes the complete signup package list as the initial allowed set.
 
-A guarded SQL Server script has been added at `helper/db/preflight/AGB2B_COPY_CAPACITY_DEDUP_DRY_RUN.sql`. It:
-- refuses to run unless the current database is exactly `AGB2B_COPY`;
-- defaults to preview-only mode (`@Apply = 0`) and rolls the transaction back;
-- validates the exact two reviewed user IDs, expected parent/child counts, canonical parent shape, AG/SCL balances, PSY zero balances, absence of log/allocation references, and absence of external foreign keys or table triggers;
-- when explicitly switched to `@Apply = 1` with `@ExpectedServerName` set to the DBA-verified COPY SQL Server instance, is designed to delete only the eight identified extra AG/SCL child rows, capture their before-image, and validate one unused AG and one unused SCL row remain per account. Its entitlement guard now expects AG=1 and SCL=1; because the current snapshot has AG=0, it will stop before any deletion. It intentionally leaves a successful apply transaction open for the DBA to inspect and manually COMMIT or ROLLBACK in the same session.
+### Existing accounts — live migration
 
-**Current status:** business rule confirmed; data does not yet satisfy it for AG. The guarded script has not been run and will intentionally stop at the AG entitlement check against the supplied snapshot. No DML, migration, or deployment is authorized or performed. Resolve the existing-account AG entitlement discrepancy before preparing a final apply script.
+The new packages are the 14 independent PSY package names introduced by the 2026-11-06 package-manifest change. The new live migration \`2026_12_04_grant_psy_capacity_to_ins_ocon\` grants one unit of each of those 14 packages to every existing \`ins\` and \`ocon\` account:
+
+- Existing package rows receive an additive grant: \`allowed += 1\`, \`total_allowed += 1\` (when that column exists), with \`used\` unchanged.
+- Missing PSY package rows are inserted with \`allowed=1, total_allowed=1, used=0\`.
+- One capacity-log row is written per grant, using the package row's actual \`capacity_id\`.
+- Duplicate PSY natural keys or missing capacity parents stop the migration before writes. The migration is recorded in \`schema_migrations\` and its data changes plus audit logs are committed atomically.
+- Existing \`sch\` accounts are intentionally not included in this live migration. New \`sch\` registrations do receive every package under the signup rule.
+
+This migration does **not** backfill old \`AG\` or \`SCL\` rows merely because their capacity is zero. It does not repair the 16 previously reported counter anomalies, consolidate duplicate AG/SCL rows, delete parent capacity rows, or alter existing used capacity.
+
+### Safety and status
+
+- The earlier generated \`AGB2B_COPY_CAPACITY_DEDUP_DRY_RUN.sql\` cleanup proposal is obsolete under this clarified policy and has been removed from this branch. Do not execute a copy of that old script.
+- Existing duplicate AG/SCL rows and the 16 counter anomalies remain separate data-reconciliation issues. They must not be changed by this signup/live-grant implementation. The purchase-order migration's duplicate-key preflight remains a separate payment-enablement gate.
+- No live database was connected, no migration was executed, no account balance was changed, and no deployment or payment activation occurred.
+
+**Current status:** source changes and focused regression tests are prepared on \`codex/signup-all-package-capacity\`. The live migration is source-only and must first be reviewed using \`python helper/db/live_migration.py --dry-run\` against the intended environment. A real migration run remains a separate operational action.
