@@ -5,6 +5,7 @@ from routers.actions import router as actions_router
 from routers.files import router as files_router
 from routers.health import router as health_router
 from routers.reports import router as reports_router
+from routers.payments import router as payments_router
 from routers.static_data import router as static_data_router
 from routers.student_imports import router as student_imports_router
 from routers.uploads import router as uploads_router
@@ -15,6 +16,7 @@ app.include_router(actions_router)
 app.include_router(files_router)
 app.include_router(health_router)
 app.include_router(reports_router)
+app.include_router(payments_router)
 app.include_router(static_data_router)
 app.include_router(student_imports_router)
 app.include_router(uploads_router)
