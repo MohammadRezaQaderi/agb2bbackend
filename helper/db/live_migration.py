@@ -345,11 +345,6 @@ def migration_grant_psy_capacity_to_ins_ocon(
         *role_parameters,
     )
     users_without_capacity_parent = int(cursor.fetchone()[0] or 0)
-    if users_without_capacity_parent:
-        raise RuntimeError(
-            "Cannot grant initial PSY capacity: one or more ins/ocon users "
-            "have no capacity parent row."
-        )
 
     duplicate_sql = f"""
         SELECT TOP (1)
@@ -392,6 +387,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
         print(
             "DRY RUN: grant one unit of each of "
             f"{len(PSY_PACKAGE_NAMES)} PSY packages to {eligible_users} ins/ocon users; "
+            f"create {users_without_capacity_parent} missing capacity parents, "
             f"increment {existing_package_rows} existing rows, "
             f"insert {missing_package_rows} missing rows, "
             f"write {eligible_users * len(PSY_PACKAGE_NAMES)} capacity audit logs"
@@ -400,6 +396,16 @@ def migration_grant_psy_capacity_to_ins_ocon(
 
     cursor.execute(
         f"""
+        INSERT INTO {capacity_ref} ([user_id], [created_time], [edited_time])
+        SELECT u.[user_id], GETDATE(), GETDATE()
+        FROM {users_ref} AS u
+        WHERE u.[role] IN (?, ?)
+          AND NOT EXISTS (
+              SELECT 1
+              FROM {capacity_ref} AS c WITH (UPDLOCK, HOLDLOCK)
+              WHERE c.[user_id] = u.[user_id]
+          );
+
         CREATE TABLE #EligiblePsyUsers (
             [user_id] INT NOT NULL PRIMARY KEY,
             [capacity_id] INT NOT NULL
@@ -434,8 +440,16 @@ def migration_grant_psy_capacity_to_ins_ocon(
         );
         """,
         *role_parameters,
+        *role_parameters,
         *PSY_PACKAGE_NAMES,
     )
+
+    cursor.execute("SELECT COUNT_BIG(*) FROM #EligiblePsyUsers")
+    prepared_users = int(cursor.fetchone()[0] or 0)
+    if prepared_users != eligible_users:
+        raise RuntimeError(
+            "Initial PSY capacity migration could not prepare every ins/ocon account."
+        )
 
     if has_total_allowed:
         update_existing_sql = f"""
