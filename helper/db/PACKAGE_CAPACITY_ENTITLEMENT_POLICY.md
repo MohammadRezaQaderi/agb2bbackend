@@ -25,7 +25,8 @@ Live migration `2026_12_04_grant_psy_capacity_to_ins_ocon` grants one additional
 
 1. Review the migration source and take the normal database backup.
 2. Run `python helper/db/live_migration.py --dry-run` against the intended database and inspect the counts.
-3. Run the live migration **before** deploying the updated signup code. This prevents a newly registered account from receiving the PSY grant from both the migration and the new signup path.
-4. Deploy the updated backend signup code.
+3. Schedule the actual migration in a short maintenance window; its serializable transaction can temporarily block capacity writes.
+4. Run the live migration **before** deploying the updated signup code. This prevents a newly registered account from receiving the PSY grant from both the migration and the new signup path.
+5. Deploy the updated backend signup code.
 
 The migration is tracked in `dbo.schema_migrations`. Its package updates, audit-log inserts, and migration marker are committed together. No live database operation is performed by this source change.
