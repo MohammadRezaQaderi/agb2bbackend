@@ -62,3 +62,6 @@ Credentials have no source-code defaults. Do not copy secrets into Git or print 
 - Payment stays disabled unless AG_MELLAT_ENABLED=true.
 - The current callback intentionally does not mark a nonzero ResCode as a verified failure. A separate inquiry/reconciliation policy is required before releasing an initialized attempt for retry after an ambiguous callback.
 - The frontend must use the authenticated actions above and redirect to the returned redirect_url. The return page must fetch the order status from ag_get_purchase_order; query-string status alone is not authoritative.
+
+
+Capacity counter note: paid allocations preserve `used` and advance `total_allowed` from `max(stored total_allowed, allowed + used)` to avoid carrying forward legacy undercounts.
