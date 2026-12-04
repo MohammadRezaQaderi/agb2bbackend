@@ -169,7 +169,7 @@ The new packages are the 14 independent PSY package names introduced by the 2026
 - Existing package rows receive an additive grant: `allowed += 1`, `total_allowed += 1` (when that column exists), with `used` unchanged.
 - Missing PSY package rows are inserted with `allowed=1, total_allowed=1, used=0`.
 - One capacity-log row is written per grant, using the package row's actual `capacity_id`.
-- Duplicate PSY natural keys or missing capacity parents stop the migration before writes. The migration is recorded in `schema_migrations` and its data changes plus audit logs are committed atomically.
+- Duplicate PSY natural keys or missing capacity parents stop the migration before writes. The migration is recorded in `schema_migrations` and its data changes plus audit logs are committed atomically. Operational order is mandatory: run this migration before deploying the updated signup code, so a newly registered account cannot receive the same PSY grant from both paths.
 - Existing `sch` accounts are intentionally not included in this live migration. New `sch` registrations do receive every package under the signup rule.
 
 This migration does **not** backfill old `AG` or `SCL` rows merely because their capacity is zero. It does not repair the 16 previously reported counter anomalies, consolidate duplicate AG/SCL rows, delete parent capacity rows, or alter existing used capacity.
