@@ -42,14 +42,15 @@ class DryRunCursor:
 
 
 def test_live_migration_dry_run_plans_one_of_each_psy_package_for_ins_and_ocon(capsys):
-    cursor = DryRunCursor(eligible_users=2, missing_rows=0)
+    cursor = DryRunCursor(eligible_users=2, missing_capacity_parents=1, missing_rows=len(PACKAGE_NAMES))
 
     migration_grant_psy_capacity_to_ins_ocon(None, cursor, dry_run=True)
 
     output = capsys.readouterr().out
     assert f"{len(PACKAGE_NAMES)} PSY packages to 2 ins/ocon users" in output
-    assert f"increment {2 * len(PACKAGE_NAMES)} existing rows" in output
-    assert "insert 0 missing rows" in output
+    assert "create 1 missing capacity parents" in output
+    assert f"increment {len(PACKAGE_NAMES)} existing rows" in output
+    assert f"insert {len(PACKAGE_NAMES)} missing rows" in output
     assert f"write {2 * len(PACKAGE_NAMES)} capacity audit logs" in output
     assert all(
         not any(token in statement.upper() for token in ("INSERT INTO", "UPDATE ", "DELETE ", "CREATE TABLE", "ALTER TABLE"))
