@@ -102,4 +102,47 @@ The optional preview was run and its output was attached. It corroborates and sh
 
 **Updated immediate next step:** DBA-only row-level review inside SSMS, not a data change. Inspect the exact duplicate package rows together with all sibling package rows under their parent capacity IDs, then privately inspect the affected AG/PSY/SCL counter rows and associated logs. Keep identifiers inside the DBA environment. Send back only a redacted decision summary (for each duplicate group: whether sibling package sets indicate repeated provisioning; for each anomaly family: provenance classification and approved target invariant). No customer IDs, phone numbers, package row IDs, payment references, or raw logs need to be shared in chat.
 
-**Status after follow-up preview:** parent ownership/orphan checks are clean, but duplicate natural keys remain and repair decisions are still **PENDING**. Migration remains BLOCKED. No data correction is approved.
+
+
+## 9. Row-level DBA review results received (2026-12-04 16:21 +03:30)
+
+The follow-up SELECT-only script was run in `AGB2B_COPY`. Raw row identifiers are intentionally omitted from this repository record.
+
+### Duplicate-group lineage
+
+- The four duplicate natural-key groups resolve to **two accounts**: one has two AG rows and two SCL rows; the other has four AG rows and four SCL rows.
+- Every duplicate row has its own parent capacity record. For each account, one parent has 16 package children (AG + SCL + 14 zero-capacity PSY package rows); the remaining parent(s) have two children each (AG + SCL).
+- All AG duplicate rows have zero `allowed`, `used`, and `total_allowed`.
+- Every SCL duplicate row has `allowed=1`, `used=0`, `total_allowed=1`. Thus the SCL aggregate is 2 for the first account and 4 for the second; these are actual positive entitlements in the current data, not zero-value duplicates.
+- The duplicate package rows have no direct capacity-log rows. The only declared FK among the inspected legacy capacity objects is `capacity_package.capacity_id -> capacity.capacity_id`; no declared FK points to `capacity_package`. No triggers were found on the three capacity tables, and the metadata search found no database module definitions mentioning the capacity table names. These are database-level findings only; application code and external jobs remain relevant.
+- **Preserve every parent capacity row.** The 16-child parents carry the PSY/SCL siblings, and the 2-child parents carry SCL siblings. Removing a parent would violate the declared child FK or destroy sibling capacity data.
+
+### Application-code review
+
+- `create_capacity_with_packages` always inserts a new `capacity` parent and one child row per requested package. `create_signup_account` calls it with `initial_allowed_packages={"AG", "SCL"}`, so each such initialization grants one AG and one SCL unit; PSY package rows start at zero.
+- This makes the observed repeated AG/SCL parent bundles **consistent with repeated capacity initialization**, but it does not prove whether the extra SCL grants were authorized or accidental. No purchase/provisioning evidence was present in the inspected database output to establish provenance.
+- Legacy reads and consumption select a row by `(user_id, package_name)` with `.limit(1)` and no deterministic ordering. The admin add-capacity path uses the same natural-key lookup; dashboards enumerate duplicate rows and some responses collapse them into a package-name dictionary. Consequently, duplicate selection and displayed values are not deterministic.
+- The admin add-capacity path separately selects a parent `capacity` row and a package row. With multiple parents, a capacity log can therefore carry a parent ID that is not the selected package row's actual parent. This should be corrected in source independently of data cleanup.
+- The new purchase allocation ledger will FK to a specific `capacity_package_id`. Therefore the eventual canonical row must be chosen before payment allocation is enabled, and the cleanup must retain a stable canonical row ID.
+
+### Counter-anomaly detail
+
+The 16 mismatches are separate from the duplicate groups:
+
+- 14 PSY rows have positive `allowed` (50 except one with 49 and one `used`) while `total_allowed=0`; no matching capacity-log rows were returned.
+- One AG row has `allowed=50`, `used=1`, `total_allowed=1012`; one related log exists and records a historical grant change. That log does not explain the full current difference.
+- One SCL row has `allowed=50`, `used=1`, `total_allowed=11`; no matching capacity-log row was returned.
+
+Do not derive new totals automatically. The 14 PSY rows may have been populated by a legacy/manual path that did not maintain `total_allowed`; the evidence does not establish that. The AG and SCL anomalies also require provenance review.
+
+### Updated repair decision
+
+1. **AG duplicate rows:** candidate to retain one zero-balance AG row per account and remove only the extra AG child rows, while preserving all parent rows and all sibling package rows. This has no observed capacity-log reference or declared FK dependency, but still requires explicit approval and a final row-count/before-image guarded script.
+2. **SCL duplicate rows:** do not merge the 2/4 units or reduce them to one until the owner confirms whether each initial SCL grant is legitimate. The source initializes one SCL unit per capacity initialization; it cannot tell whether repeated initializations represent authorized grants.
+3. **16 counter mismatches:** keep all unchanged until entitlement/provisioning evidence determines the authorized balance invariant for each affected account/package.
+4. **Source hardening:** before migration, change legacy reads/consumption/admin updates to require a single canonical row (or explicitly aggregate by a documented rule), and make admin capacity logs use the selected package row's actual `capacity_id`. The unique index is not merely a migration convenience; the current code already assumes uniqueness.
+
+**Current status:** lineage review complete; no DML or migration authorized. The only proposed low-risk data action is AG zero-row deduplication, pending owner approval. SCL entitlement semantics and all 16 counter anomalies remain unresolved.
+
+
+**Status after row-level review:** parent lineage is understood and no broken FK was found, but duplicate natural keys remain. AG zero-balance deduplication is a candidate only; SCL and counter anomalies require owner decisions. Migration remains BLOCKED. No data correction is approved.
