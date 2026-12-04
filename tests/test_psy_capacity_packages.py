@@ -51,12 +51,12 @@ def test_every_package_starts_with_one_capacity_when_initialized_for_signup():
 )
 def test_signup_grants_one_unit_of_every_package_for_each_signup_role(monkeypatch, role, request_data):
     captured = {}
-    monkeypatch.setattr(queries.accounts, "create_user", lambda **kwargs: 42)
-    monkeypatch.setattr(queries.accounts, "create_institute_profile", lambda **kwargs: None)
-    monkeypatch.setattr(queries.accounts, "create_school_profile", lambda **kwargs: None)
-    monkeypatch.setattr(queries.accounts, "create_owner_consultant_profile", lambda **kwargs: None)
+    monkeypatch.setattr(accounts, "create_user", lambda **kwargs: 42)
+    monkeypatch.setattr(accounts, "create_institute_profile", lambda **kwargs: None)
+    monkeypatch.setattr(accounts, "create_school_profile", lambda **kwargs: None)
+    monkeypatch.setattr(accounts, "create_owner_consultant_profile", lambda **kwargs: None)
     monkeypatch.setattr(
-        queries.accounts,
+        accounts,
         "create_capacity_with_packages",
         lambda **kwargs: captured.update(kwargs),
     )
