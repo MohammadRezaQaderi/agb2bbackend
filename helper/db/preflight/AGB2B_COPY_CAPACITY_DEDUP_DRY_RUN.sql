@@ -91,11 +91,12 @@ BEGIN TRY
         ag_count int NOT NULL,
         scl_count int NOT NULL,
         other_package_count int NOT NULL,
+        mismatched_owner_count int NOT NULL,
         CONSTRAINT PK_ParentSummary PRIMARY KEY (user_id, capacity_id)
     );
 
     INSERT INTO #ParentSummary
-        (user_id, capacity_id, child_count, ag_count, scl_count, other_package_count)
+        (user_id, capacity_id, child_count, ag_count, scl_count, other_package_count, mismatched_owner_count)
     SELECT
         c.user_id,
         c.capacity_id,
@@ -104,6 +105,9 @@ BEGIN TRY
         SUM(CASE WHEN cp.package_name = N'SCL' THEN 1 ELSE 0 END),
         SUM(CASE WHEN cp.package_name IS NOT NULL
                       AND cp.package_name NOT IN (N'AG', N'SCL')
+                 THEN 1 ELSE 0 END),
+        SUM(CASE WHEN cp.capacity_package_id IS NOT NULL
+                      AND (cp.user_id IS NULL OR cp.user_id <> c.user_id)
                  THEN 1 ELSE 0 END)
     FROM dbo.capacity c WITH (UPDLOCK, HOLDLOCK)
     LEFT JOIN dbo.capacity_package cp WITH (UPDLOCK, HOLDLOCK)
@@ -147,7 +151,8 @@ BEGIN TRY
                                     AND ag_count = 1
                                     AND scl_count = 1
                                     AND other_package_count = 0)
-                         THEN 0 ELSE 1 END) AS invalid_parent_count
+                         THEN 0 ELSE 1 END) AS invalid_parent_count,
+                SUM(mismatched_owner_count) AS mismatched_owner_count
             FROM #ParentSummary
             GROUP BY user_id
         ) p
@@ -157,6 +162,7 @@ BEGIN TRY
            OR ISNULL(p.canonical_parent_count, 0) <> 1
            OR ISNULL(p.duplicate_parent_count, 0) <> t.expected_parent_count - 1
            OR ISNULL(p.invalid_parent_count, 0) <> 0
+           OR ISNULL(p.mismatched_owner_count, 0) <> 0
     )
         THROW 51004, 'Safety stop: capacity parent/child lineage differs from the reviewed snapshot.', 1;
 
