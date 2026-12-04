@@ -140,6 +140,39 @@ def test_order_snapshots_mixed_server_quote_and_allocates_specific_capacities(se
     assert session.execute(select(func.count()).select_from(PaymentVerification)).scalar_one() == 1
 
 
+def test_payment_allocation_repairs_understated_total_allowed_without_changing_used(session):
+    order = purchase_orders.create_purchase_order(
+        session,
+        purchaser(),
+        [{"category": "AG", "product_id": "AG", "quantity": 20}],
+        "understated-total-allowed",
+        now=datetime(2026, 1, 1),
+    )
+    existing = CapacityPackage(
+        user_id=101,
+        package_name="AG",
+        total_allowed=0,
+        allowed=7,
+        used=3,
+    )
+    session.add(existing)
+    session.flush()
+
+    attempt = start_attempt(session, order)
+    paid = purchase_orders.finalize_verified_payment(session, evidence(order, attempt))
+    package = session.execute(
+        select(CapacityPackage).where(
+            CapacityPackage.user_id == 101,
+            CapacityPackage.package_name == "AG",
+        )
+    ).scalars().one()
+
+    assert paid.state == OrderState.PAID.value
+    assert package.allowed == 27
+    assert package.used == 3
+    assert package.total_allowed == 30
+
+
 def test_order_retry_is_idempotent_but_key_cannot_be_reused_for_other_request(session):
     first = purchase_orders.create_purchase_order(
         session, purchaser(), [{"category": "AG", "product_id": "AG", "quantity": 20}], "same-key"
