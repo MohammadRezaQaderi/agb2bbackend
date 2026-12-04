@@ -277,6 +277,10 @@ def migration_grant_psy_capacity_to_ins_ocon(
     Existing balances are incremented, never replaced. Missing package rows
     are inserted with one unit. The migration marker is committed by
     mark_migration_applied(), in the same transaction as these changes.
+
+    Operational order: run this migration before deploying the new signup
+    behavior. Otherwise, accounts created after that deployment would receive
+    the PSY signup grant and then be included in this existing-account grant.
     """
     if not dry_run:
         cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
