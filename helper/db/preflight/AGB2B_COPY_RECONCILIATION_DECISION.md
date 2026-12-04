@@ -138,7 +138,7 @@ Do not derive new totals automatically. The 14 PSY rows may have been populated 
 ### Updated repair decision
 
 1. **AG duplicate rows:** candidate to retain one zero-balance AG row per account and remove only the extra AG child rows, while preserving all parent rows and all sibling package rows. This has no observed capacity-log reference or declared FK dependency, but still requires explicit approval and a final row-count/before-image guarded script.
-2. **SCL duplicate rows:** do not merge the 2/4 units or reduce them to one until the owner confirms whether each initial SCL grant is legitimate. The source initializes one SCL unit per capacity initialization; it cannot tell whether repeated initializations represent authorized grants.
+2. **SCL duplicate rows (historical hold):** at the time of this initial analysis, the owner decision was pending. This hold is superseded by the explicit owner confirmation in section 10: one SCL entitlement is granted per account at signup, so only one initial SCL row is to remain.
 3. **16 counter mismatches:** keep all unchanged until entitlement/provisioning evidence determines the authorized balance invariant for each affected account/package.
 4. **Source hardening:** before migration, change legacy reads/consumption/admin updates to require a single canonical row (or explicitly aggregate by a documented rule), and make admin capacity logs use the selected package row's actual `capacity_id`. The unique index is not merely a migration convenience; the current code already assumes uniqueness.
 
@@ -168,4 +168,4 @@ A guarded SQL Server script has been added at `helper/db/preflight/AGB2B_COPY_CA
 - validates the exact two reviewed user IDs, expected parent/child counts, canonical parent shape, AG/SCL balances, PSY zero balances, absence of log/allocation references, and absence of external foreign keys or table triggers;
 - when explicitly switched to `@Apply = 1`, deletes only the eight identified extra AG/SCL child rows, captures their before-image in a temp table, validates one AG and one SCL row remain per account, and intentionally leaves the transaction open for the DBA to inspect and manually COMMIT or ROLLBACK in the same session.
 
-**Current status:** business rule confirmed; reconciliation plan and guarded script prepared. The script has not been run. No DML, migration, or deployment is authorized or performed.
+**Current status:** business rule confirmed; reconciliation plan and guarded script prepared. The script has not been run. No DML, migration, or deployment is authorized or performed. The preview-only run can be performed next; changing `@Apply` to `1` and committing the transaction requires separate explicit owner approval.
