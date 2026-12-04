@@ -156,16 +156,16 @@ The owner confirmed the business rule:
 - PSY packages start at zero.
 - Later purchased quantities are separate grants and must be evidenced by the purchase/allocation ledger.
 
-Therefore the repeated SCL rows for the two reviewed accounts are not four/two intended signup grants. The expected post-reconciliation state is exactly one AG row and one SCL row per account, retaining the existing initial entitlement values: AG `0/0/0`; SCL `total_allowed=1, allowed=1, used=0`.
+Therefore the repeated SCL rows for the two reviewed accounts are not four/two intended signup grants. The expected post-reconciliation state is exactly one AG row and one SCL row per account, each with `total_allowed=1, allowed=1, used=0`. **The supplied database snapshot conflicts with this rule for AG:** every AG duplicate row has `total_allowed=0, allowed=0, used=0`, while SCL rows have the expected one unused unit.
 
 ### Approved reconciliation rule; execution not approved
 
-For the two reviewed accounts only, retain the AG and SCL rows attached to the sole parent containing all 14 PSY package rows (16 children total). Delete only the extra AG/SCL child rows attached to the other parent(s). Preserve every `capacity` parent row and every PSY sibling row. Do not modify the separate 16 counter anomalies for user 50.
+For the two reviewed accounts only, the intended canonical rows are the AG and SCL rows attached to the sole parent containing all 14 PSY package rows (16 children total). Preserve every `capacity` parent row and every PSY sibling row. However, the current AG balances do not satisfy the owner-confirmed one-unit rule. **Do not delete or update any AG/SCL row until the owner decides whether to backfill one AG unit for these existing accounts.** Do not modify the separate 16 counter anomalies for user 50.
 
 A guarded SQL Server script has been added at `helper/db/preflight/AGB2B_COPY_CAPACITY_DEDUP_DRY_RUN.sql`. It:
 - refuses to run unless the current database is exactly `AGB2B_COPY`;
 - defaults to preview-only mode (`@Apply = 0`) and rolls the transaction back;
 - validates the exact two reviewed user IDs, expected parent/child counts, canonical parent shape, AG/SCL balances, PSY zero balances, absence of log/allocation references, and absence of external foreign keys or table triggers;
-- when explicitly switched to `@Apply = 1` with `@ExpectedServerName` set to the DBA-verified COPY SQL Server instance, deletes only the eight identified extra AG/SCL child rows, captures their before-image in a temp table, validates one AG and one SCL row remain per account, and intentionally leaves the transaction open for the DBA to inspect and manually COMMIT or ROLLBACK in the same session.
+- when explicitly switched to `@Apply = 1` with `@ExpectedServerName` set to the DBA-verified COPY SQL Server instance, is designed to delete only the eight identified extra AG/SCL child rows, capture their before-image, and validate one unused AG and one unused SCL row remain per account. Its entitlement guard now expects AG=1 and SCL=1; because the current snapshot has AG=0, it will stop before any deletion. It intentionally leaves a successful apply transaction open for the DBA to inspect and manually COMMIT or ROLLBACK in the same session.
 
-**Current status:** business rule confirmed; reconciliation plan and guarded script prepared. The script has not been run. No DML, migration, or deployment is authorized or performed. The preview-only run can be performed next; changing `@Apply` to `1` and committing the transaction requires separate explicit owner approval.
+**Current status:** business rule confirmed; data does not yet satisfy it for AG. The guarded script has not been run and will intentionally stop at the AG entitlement check against the supplied snapshot. No DML, migration, or deployment is authorized or performed. Resolve the existing-account AG entitlement discrepancy before preparing a final apply script.
