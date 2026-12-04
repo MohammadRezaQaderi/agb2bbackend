@@ -39,7 +39,7 @@ def create_signup_account(
         session=session,
         user_id=user_id,
         package_names=package_names,
-        initial_allowed_packages={"AG", "SCL"},
+        initial_allowed_packages=set(package_names),
     )
     return user_id
 
