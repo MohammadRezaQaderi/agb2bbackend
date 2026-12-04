@@ -23,6 +23,8 @@ class DryRunCursor:
             self.current_row = SimpleNamespace(TABLE_SCHEMA="dbo")
         elif "INFORMATION_SCHEMA.COLUMNS" in statement:
             self.current_row = (1,)
+        elif "CROSS JOIN (VALUES" in normalized and "COUNT_BIG(*)" in normalized:
+            self.current_row = (self.missing_rows,)
         elif "SELECT COUNT_BIG(*)" in normalized and "FROM [dbo].[users]" in normalized:
             if "NOT EXISTS" in normalized and "[dbo].[capacity]" in normalized:
                 self.current_row = (self.missing_capacity_parents,)
@@ -30,8 +32,6 @@ class DryRunCursor:
                 self.current_row = (self.eligible_users,)
         elif "SELECT TOP (1)" in normalized and "[dbo].[capacity_package]" in normalized:
             self.current_row = self.duplicate_row
-        elif "CROSS JOIN (VALUES" in normalized and "COUNT_BIG(*)" in normalized:
-            self.current_row = (self.missing_rows,)
         else:
             raise AssertionError(f"Unexpected dry-run SQL: {statement}")
 
