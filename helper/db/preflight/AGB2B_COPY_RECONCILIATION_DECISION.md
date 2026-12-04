@@ -146,3 +146,26 @@ Do not derive new totals automatically. The 14 PSY rows may have been populated 
 
 
 **Status after row-level review:** parent lineage is understood and no broken FK was found, but duplicate natural keys remain. AG zero-balance deduplication is a candidate only; SCL and counter anomalies require owner decisions. Migration remains BLOCKED. No data correction is approved.
+
+
+## 10. Owner-confirmed signup entitlement rule (2026-12-04)
+
+The owner confirmed the business rule:
+
+- Each account receives exactly **one AG** and **one SCL** entitlement at registration.
+- PSY packages start at zero.
+- Later purchased quantities are separate grants and must be evidenced by the purchase/allocation ledger.
+
+Therefore the repeated SCL rows for the two reviewed accounts are not four/two intended signup grants. The expected post-reconciliation state is exactly one AG row and one SCL row per account, retaining the existing initial entitlement values: AG `0/0/0`; SCL `total_allowed=1, allowed=1, used=0`.
+
+### Approved reconciliation rule; execution not approved
+
+For the two reviewed accounts only, retain the AG and SCL rows attached to the sole parent containing all 14 PSY package rows (16 children total). Delete only the extra AG/SCL child rows attached to the other parent(s). Preserve every `capacity` parent row and every PSY sibling row. Do not modify the separate 16 counter anomalies for user 50.
+
+A guarded SQL Server script has been added at `helper/db/preflight/AGB2B_COPY_CAPACITY_DEDUP_DRY_RUN.sql`. It:
+- refuses to run unless the current database is exactly `AGB2B_COPY`;
+- defaults to preview-only mode (`@Apply = 0`) and rolls the transaction back;
+- validates the exact two reviewed user IDs, expected parent/child counts, canonical parent shape, AG/SCL balances, PSY zero balances, absence of log/allocation references, and absence of external foreign keys or table triggers;
+- when explicitly switched to `@Apply = 1`, deletes only the eight identified extra AG/SCL child rows, captures their before-image in a temp table, validates one AG and one SCL row remain per account, and intentionally leaves the transaction open for the DBA to inspect and manually COMMIT or ROLLBACK in the same session.
+
+**Current status:** business rule confirmed; reconciliation plan and guarded script prepared. The script has not been run. No DML, migration, or deployment is authorized or performed.
