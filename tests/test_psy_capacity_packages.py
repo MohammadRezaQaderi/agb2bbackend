@@ -1,7 +1,7 @@
 import pytest
 
 from helper.constants import PACKAGES_DATA, PSY_PACKAGE_TITLES
-from helper.db.sqlalchemy import queries
+from helper.db.sqlalchemy.queries import accounts
 from helper.db.sqlalchemy.models import CapacityPackage
 from helper.db.sqlalchemy.queries.students import create_capacity_with_packages
 from quiz_packages.psy.generated_manifest import PACKAGE_NAMES
@@ -61,7 +61,7 @@ def test_signup_grants_one_unit_of_every_package_for_each_signup_role(monkeypatc
         lambda **kwargs: captured.update(kwargs),
     )
 
-    result = queries.accounts.create_signup_account(
+    result = accounts.create_signup_account(
         session=RecordingSession(),
         phone="09120000000",
         encrypted_password="hashed",
