@@ -33,7 +33,9 @@ jobs:
       - name: Run focused capacity and payment tests
         run: |
           test_files=(tests/test_live_migration_capacity_grants.py tests/test_psy_capacity_packages.py)
-          if [ -f tests/test_mellat_payments.py ]; then
-            test_files+=(tests/test_purchase_orders.py tests/test_mellat_payments.py)
-          fi
+          for path in tests/test_assessment_pricing.py tests/test_purchase_orders.py tests/test_mellat_payments.py; do
+            if [ -f "$path" ]; then
+              test_files+=("$path")
+            fi
+          done
           python -m pytest -q "${test_files[@]}"
