@@ -154,30 +154,30 @@ The owner clarified that the prior interpretation (one AG + one SCL at signup, w
 
 ### New registrations
 
-Every account created through the public signup flow (\`ins\`, \`sch\`, and \`ocon\`) receives exactly one initial unit of **every package currently present in \`PACKAGES_DATA\`**:
+Every account created through the public signup flow (`ins`, `sch`, and `ocon`) receives exactly one initial unit of **every package currently present in `PACKAGES_DATA`**:
 
-- \`AG\`
-- \`SCL\`
-- all 14 package names from \`PSY_PACKAGE_NAMES\`
+- `AG`
+- `SCL`
+- all 14 package names from `PSY_PACKAGE_NAMES`
 
-Each package row starts at \`total_allowed=1, allowed=1, used=0\`. The source implementation is in \`helper/db/sqlalchemy/queries/accounts.py\`; it passes the complete signup package list as the initial allowed set.
+Each package row starts at `total_allowed=1, allowed=1, used=0`. The source implementation is in `helper/db/sqlalchemy/queries/accounts.py`; it passes the complete signup package list as the initial allowed set.
 
 ### Existing accounts — live migration
 
-The new packages are the 14 independent PSY package names introduced by the 2026-11-06 package-manifest change. The new live migration \`2026_12_04_grant_psy_capacity_to_ins_ocon\` grants one unit of each of those 14 packages to every existing \`ins\` and \`ocon\` account:
+The new packages are the 14 independent PSY package names introduced by the 2026-11-06 package-manifest change. The new live migration `2026_12_04_grant_psy_capacity_to_ins_ocon` grants one unit of each of those 14 packages to every existing `ins` and `ocon` account:
 
-- Existing package rows receive an additive grant: \`allowed += 1\`, \`total_allowed += 1\` (when that column exists), with \`used\` unchanged.
-- Missing PSY package rows are inserted with \`allowed=1, total_allowed=1, used=0\`.
-- One capacity-log row is written per grant, using the package row's actual \`capacity_id\`.
-- Duplicate PSY natural keys or missing capacity parents stop the migration before writes. The migration is recorded in \`schema_migrations\` and its data changes plus audit logs are committed atomically.
-- Existing \`sch\` accounts are intentionally not included in this live migration. New \`sch\` registrations do receive every package under the signup rule.
+- Existing package rows receive an additive grant: `allowed += 1`, `total_allowed += 1` (when that column exists), with `used` unchanged.
+- Missing PSY package rows are inserted with `allowed=1, total_allowed=1, used=0`.
+- One capacity-log row is written per grant, using the package row's actual `capacity_id`.
+- Duplicate PSY natural keys or missing capacity parents stop the migration before writes. The migration is recorded in `schema_migrations` and its data changes plus audit logs are committed atomically.
+- Existing `sch` accounts are intentionally not included in this live migration. New `sch` registrations do receive every package under the signup rule.
 
-This migration does **not** backfill old \`AG\` or \`SCL\` rows merely because their capacity is zero. It does not repair the 16 previously reported counter anomalies, consolidate duplicate AG/SCL rows, delete parent capacity rows, or alter existing used capacity.
+This migration does **not** backfill old `AG` or `SCL` rows merely because their capacity is zero. It does not repair the 16 previously reported counter anomalies, consolidate duplicate AG/SCL rows, delete parent capacity rows, or alter existing used capacity.
 
 ### Safety and status
 
-- The earlier generated \`AGB2B_COPY_CAPACITY_DEDUP_DRY_RUN.sql\` cleanup proposal is obsolete under this clarified policy and has been removed from this branch. Do not execute a copy of that old script.
+- The earlier generated `AGB2B_COPY_CAPACITY_DEDUP_DRY_RUN.sql` cleanup proposal is obsolete under this clarified policy and has been removed from this branch. Do not execute a copy of that old script.
 - Existing duplicate AG/SCL rows and the 16 counter anomalies remain separate data-reconciliation issues. They must not be changed by this signup/live-grant implementation. The purchase-order migration's duplicate-key preflight remains a separate payment-enablement gate.
 - No live database was connected, no migration was executed, no account balance was changed, and no deployment or payment activation occurred.
 
-**Current status:** source changes and focused regression tests are prepared on \`codex/signup-all-package-capacity\`. The live migration is source-only and must first be reviewed using \`python helper/db/live_migration.py --dry-run\` against the intended environment. A real migration run remains a separate operational action.
+**Current status:** source changes and focused regression tests are prepared on `codex/signup-all-package-capacity`. The live migration is source-only and must first be reviewed using `python helper/db/live_migration.py --dry-run` against the intended environment. A real migration run remains a separate operational action.
