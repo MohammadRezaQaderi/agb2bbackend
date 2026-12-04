@@ -1,8 +1,8 @@
 import pytest
 
 from helper.constants import PACKAGES_DATA, PSY_PACKAGE_TITLES
-from helper.db.sqlalchemy.queries import accounts
 from helper.db.sqlalchemy.models import CapacityPackage
+from helper.db.sqlalchemy.queries import accounts
 from helper.db.sqlalchemy.queries.students import create_capacity_with_packages
 from quiz_packages.psy.generated_manifest import PACKAGE_NAMES
 
