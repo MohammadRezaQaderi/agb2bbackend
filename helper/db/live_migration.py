@@ -265,12 +265,346 @@ def migration_psy_capacity_packages(conn: pyodbc.Connection, cursor: pyodbc.Curs
     print(f"APPLIED: added {inserted_rows} missing PSY capacity rows")
 
 
+def migration_grant_psy_capacity_to_ins_ocon(
+    conn: pyodbc.Connection,
+    cursor: pyodbc.Cursor,
+    dry_run: bool,
+) -> None:
+    """
+    Grant one unit of each newly introduced PSY package to every existing
+    institute (ins) and owner-consultant (ocon) account.
+
+    Existing balances are incremented, never replaced. Missing capacity
+    parents are created only when absent, and missing package rows are
+    inserted with one unit. The migration marker is committed by
+    mark_migration_applied(), in the same transaction as these changes.
+
+    Operational order: run this migration before deploying the new signup
+    behavior. Otherwise, accounts created after that deployment would receive
+    the PSY signup grant and then be included in this existing-account grant.
+    """
+    if not dry_run:
+        # End the read-only migration-marker lookup transaction first, then
+        # run preflight, grants, audit logs, and the marker in one serializable
+        # transaction.
+        conn.commit()
+        cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+
+    users_schema = get_table_schema(cursor, "users")
+    capacity_schema = get_table_schema(cursor, "capacity")
+    package_schema = get_table_schema(cursor, "capacity_package")
+    logs_schema = get_table_schema(cursor, "capacity_logs")
+
+    users_ref = f"{quote_identifier(users_schema)}.[users]"
+    capacity_ref = f"{quote_identifier(capacity_schema)}.[capacity]"
+    package_ref = f"{quote_identifier(package_schema)}.[capacity_package]"
+    logs_ref = f"{quote_identifier(logs_schema)}.[capacity_logs]"
+
+    has_total_allowed = column_exists(
+        cursor,
+        package_schema,
+        "capacity_package",
+        "total_allowed",
+    )
+    required_log_columns = (
+        "user_id",
+        "capacity_id",
+        "capacity_package_id",
+        "package_name",
+        "allowed",
+        "used",
+        "change",
+    )
+    missing_log_columns = [
+        name
+        for name in required_log_columns
+        if not column_exists(cursor, logs_schema, "capacity_logs", name)
+    ]
+    if missing_log_columns:
+        raise RuntimeError(
+            "Cannot grant initial PSY capacity: capacity_logs is missing "
+            f"required audit columns: {', '.join(missing_log_columns)}"
+        )
+
+    package_values = ", ".join("(?)" for _ in PSY_PACKAGE_NAMES)
+    package_placeholders = ", ".join("?" for _ in PSY_PACKAGE_NAMES)
+    role_parameters = ("ins", "ocon")
+
+    cursor.execute(
+        f"SELECT COUNT_BIG(*) FROM {users_ref} WHERE [role] IN (?, ?)",
+        *role_parameters,
+    )
+    eligible_users = int(cursor.fetchone()[0] or 0)
+
+    cursor.execute(
+        f"""
+        SELECT COUNT_BIG(*)
+        FROM {users_ref} AS u
+        WHERE u.[role] IN (?, ?)
+          AND NOT EXISTS (
+              SELECT 1
+              FROM {capacity_ref} AS c
+              WHERE c.[user_id] = u.[user_id]
+          )
+        """,
+        *role_parameters,
+    )
+    users_without_capacity_parent = int(cursor.fetchone()[0] or 0)
+
+    duplicate_sql = f"""
+        SELECT TOP (1)
+            cp.[user_id],
+            cp.[package_name],
+            COUNT_BIG(*) AS [duplicate_count]
+        FROM {package_ref} AS cp WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN {users_ref} AS u
+            ON u.[user_id] = cp.[user_id]
+        WHERE u.[role] IN (?, ?)
+          AND cp.[package_name] IN ({package_placeholders})
+        GROUP BY cp.[user_id], cp.[package_name]
+        HAVING COUNT_BIG(*) > 1
+    """
+    cursor.execute(duplicate_sql, *role_parameters, *PSY_PACKAGE_NAMES)
+    duplicate_row = cursor.fetchone()
+    if duplicate_row is not None:
+        raise RuntimeError(
+            "Cannot grant initial PSY capacity: duplicate user/package rows "
+            "exist for an ins/ocon account. Reconcile those rows separately."
+        )
+
+    missing_rows_sql = f"""
+        SELECT COUNT_BIG(*)
+        FROM {users_ref} AS u
+        CROSS JOIN (VALUES {package_values}) AS p([package_name])
+        WHERE u.[role] IN (?, ?)
+          AND NOT EXISTS (
+              SELECT 1
+              FROM {package_ref} AS cp
+              WHERE cp.[user_id] = u.[user_id]
+                AND cp.[package_name] = p.[package_name]
+          )
+    """
+    cursor.execute(missing_rows_sql, *PSY_PACKAGE_NAMES, *role_parameters)
+    missing_package_rows = int(cursor.fetchone()[0] or 0)
+    existing_package_rows = eligible_users * len(PSY_PACKAGE_NAMES) - missing_package_rows
+
+    if dry_run:
+        print(
+            "DRY RUN: grant one unit of each of "
+            f"{len(PSY_PACKAGE_NAMES)} PSY packages to {eligible_users} ins/ocon users; "
+            f"create {users_without_capacity_parent} missing capacity parents, "
+            f"increment {existing_package_rows} existing rows, "
+            f"insert {missing_package_rows} missing rows, "
+            f"write {eligible_users * len(PSY_PACKAGE_NAMES)} capacity audit logs"
+        )
+        return
+
+    cursor.execute(
+        f"""
+        INSERT INTO {capacity_ref} ([user_id], [created_time], [edited_time])
+        SELECT u.[user_id], GETDATE(), GETDATE()
+        FROM {users_ref} AS u
+        WHERE u.[role] IN (?, ?)
+          AND NOT EXISTS (
+              SELECT 1
+              FROM {capacity_ref} AS c WITH (UPDLOCK, HOLDLOCK)
+              WHERE c.[user_id] = u.[user_id]
+          );
+
+        CREATE TABLE #EligiblePsyUsers (
+            [user_id] INT NOT NULL PRIMARY KEY,
+            [capacity_id] INT NOT NULL
+        );
+
+        INSERT INTO #EligiblePsyUsers ([user_id], [capacity_id])
+        SELECT u.[user_id], MIN(c.[capacity_id])
+        FROM {users_ref} AS u
+        INNER JOIN {capacity_ref} AS c WITH (UPDLOCK, HOLDLOCK)
+            ON c.[user_id] = u.[user_id]
+        WHERE u.[role] IN (?, ?)
+        GROUP BY u.[user_id];
+
+        CREATE TABLE #ExistingPsyRows (
+            [capacity_package_id] INT NOT NULL PRIMARY KEY
+        );
+
+        INSERT INTO #ExistingPsyRows ([capacity_package_id])
+        SELECT cp.[capacity_package_id]
+        FROM {package_ref} AS cp WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN #EligiblePsyUsers AS eu
+            ON eu.[user_id] = cp.[user_id]
+        WHERE cp.[package_name] IN ({package_placeholders});
+
+        CREATE TABLE #GrantedPsyRows (
+            [capacity_package_id] INT NOT NULL,
+            [user_id] INT NOT NULL,
+            [capacity_id] INT NULL,
+            [package_name] NVARCHAR(50) NOT NULL,
+            [allowed] INT NOT NULL,
+            [used] INT NULL
+        );
+        """,
+        *role_parameters,
+        *role_parameters,
+        *PSY_PACKAGE_NAMES,
+    )
+
+    cursor.execute("SELECT COUNT_BIG(*) FROM #EligiblePsyUsers")
+    prepared_users = int(cursor.fetchone()[0] or 0)
+    if prepared_users != eligible_users:
+        raise RuntimeError(
+            "Initial PSY capacity migration could not prepare every ins/ocon account."
+        )
+
+    if has_total_allowed:
+        update_existing_sql = f"""
+            UPDATE cp
+            SET
+                cp.[allowed] = ISNULL(cp.[allowed], 0) + 1,
+                cp.[total_allowed] =
+                    CASE
+                        WHEN ISNULL(cp.[total_allowed], 0) <
+                             ISNULL(cp.[allowed], 0) + ISNULL(cp.[used], 0)
+                        THEN ISNULL(cp.[allowed], 0) + ISNULL(cp.[used], 0)
+                        ELSE ISNULL(cp.[total_allowed], 0)
+                    END + 1,
+                cp.[edited_time] = GETDATE()
+            OUTPUT
+                inserted.[capacity_package_id],
+                inserted.[user_id],
+                inserted.[capacity_id],
+                inserted.[package_name],
+                inserted.[allowed],
+                inserted.[used]
+            INTO #GrantedPsyRows
+            FROM {package_ref} AS cp
+            INNER JOIN #ExistingPsyRows AS existing
+                ON existing.[capacity_package_id] = cp.[capacity_package_id]
+        """
+        insert_columns = (
+            "[capacity_id], [package_name], [user_id], [total_allowed], "
+            "[allowed], [used], [created_time], [edited_time]"
+        )
+        insert_values = (
+            "eu.[capacity_id], p.[package_name], eu.[user_id], "
+            "1, 1, 0, GETDATE(), GETDATE()"
+        )
+    else:
+        update_existing_sql = f"""
+            UPDATE cp
+            SET
+                cp.[allowed] = ISNULL(cp.[allowed], 0) + 1,
+                cp.[edited_time] = GETDATE()
+            OUTPUT
+                inserted.[capacity_package_id],
+                inserted.[user_id],
+                inserted.[capacity_id],
+                inserted.[package_name],
+                inserted.[allowed],
+                inserted.[used]
+            INTO #GrantedPsyRows
+            FROM {package_ref} AS cp
+            INNER JOIN #ExistingPsyRows AS existing
+                ON existing.[capacity_package_id] = cp.[capacity_package_id]
+        """
+        insert_columns = (
+            "[capacity_id], [package_name], [user_id], "
+            "[allowed], [used], [created_time], [edited_time]"
+        )
+        insert_values = (
+            "eu.[capacity_id], p.[package_name], eu.[user_id], "
+            "1, 0, GETDATE(), GETDATE()"
+        )
+
+    cursor.execute(update_existing_sql)
+
+    insert_missing_sql = f"""
+        INSERT INTO {package_ref} ({insert_columns})
+        OUTPUT
+            inserted.[capacity_package_id],
+            inserted.[user_id],
+            inserted.[capacity_id],
+            inserted.[package_name],
+            inserted.[allowed],
+            inserted.[used]
+        INTO #GrantedPsyRows
+        SELECT {insert_values}
+        FROM #EligiblePsyUsers AS eu
+        CROSS JOIN (VALUES {package_values}) AS p([package_name])
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM {package_ref} AS existing WITH (UPDLOCK, HOLDLOCK)
+            WHERE existing.[user_id] = eu.[user_id]
+              AND existing.[package_name] = p.[package_name]
+        )
+    """
+    cursor.execute(insert_missing_sql, *PSY_PACKAGE_NAMES)
+
+    cursor.execute("SELECT COUNT_BIG(*) FROM #GrantedPsyRows")
+    granted_rows = int(cursor.fetchone()[0] or 0)
+    expected_rows = eligible_users * len(PSY_PACKAGE_NAMES)
+    if granted_rows != expected_rows:
+        raise RuntimeError(
+            "Initial PSY capacity grant count mismatch: "
+            f"expected {expected_rows}, changed {granted_rows}."
+        )
+
+
+    final_package_check_sql = f"""
+        SELECT TOP (1) eu.[user_id], p.[package_name], COUNT_BIG(cp.[capacity_package_id])
+        FROM #EligiblePsyUsers AS eu
+        CROSS JOIN (VALUES {package_values}) AS p([package_name])
+        LEFT JOIN {package_ref} AS cp
+            ON cp.[user_id] = eu.[user_id]
+           AND cp.[package_name] = p.[package_name]
+        GROUP BY eu.[user_id], p.[package_name]
+        HAVING COUNT_BIG(cp.[capacity_package_id]) <> 1
+    """
+    cursor.execute(final_package_check_sql, *PSY_PACKAGE_NAMES)
+    if cursor.fetchone() is not None:
+        raise RuntimeError(
+            "Initial PSY capacity grant validation failed: every ins/ocon "
+            "account must have exactly one row for each PSY package."
+        )
+
+    log_columns = (
+        "[user_id], [capacity_id], [capacity_package_id], [package_name], "
+        "[allowed], [used], [change]"
+    )
+    log_values = (
+        "g.[user_id], g.[capacity_id], g.[capacity_package_id], "
+        "g.[package_name], g.[allowed], g.[used], 1"
+    )
+    if column_exists(cursor, logs_schema, "capacity_logs", "created_time"):
+        log_columns += ", [created_time]"
+        log_values += ", GETDATE()"
+    if column_exists(cursor, logs_schema, "capacity_logs", "edited_time"):
+        log_columns += ", [edited_time]"
+        log_values += ", GETDATE()"
+
+    cursor.execute(
+        f"""
+        INSERT INTO {logs_ref} ({log_columns})
+        SELECT {log_values}
+        FROM #GrantedPsyRows AS g
+        """
+    )
+    cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    print(
+        "APPLIED: granted one unit of each of "
+        f"{len(PSY_PACKAGE_NAMES)} PSY packages to {eligible_users} ins/ocon users; "
+        f"updated or inserted {granted_rows} package rows and wrote matching audit logs"
+    )
+
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration("2026_08_10_add_ocon_logo", migration_ocon_logo),
     Migration("2026_11_03_add_student_education", migration_student_education),
     Migration("2026_11_06_add_psy_capacity_packages", migration_psy_capacity_packages),
     Migration("2026_11_16_add_student_archiving", migration_student_archiving),
     Migration("2026_11_17_add_quiz_labels", migration_quiz_labels),
+    Migration("2026_12_04_grant_psy_capacity_to_ins_ocon", migration_grant_psy_capacity_to_ins_ocon),
 )
 
 
