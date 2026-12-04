@@ -391,7 +391,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
         )
         return
 
-    cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+    cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRANSACTION")
 
     cursor.execute(
         f"""
@@ -545,6 +545,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
         FROM #GrantedPsyRows AS g
         """
     )
+    cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
     print(
         "APPLIED: granted one unit of each of "
         f"{len(PSY_PACKAGE_NAMES)} PSY packages to {eligible_users} ins/ocon users; "
