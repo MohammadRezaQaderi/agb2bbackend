@@ -15,7 +15,7 @@ Each new package row starts with `total_allowed=1`, `allowed=1`, and `used=0`.
 Live migration `2026_12_04_grant_psy_capacity_to_ins_ocon` grants one additional unit of each of the 14 new PSY packages to every existing `ins` and `ocon` account.
 
 - Existing PSY balances are incremented; `used` is never changed.
-- Missing PSY package rows are created with one unit.
+- If an eligible account has no capacity parent, one parent row is created. Missing PSY package rows are then created with one unit.
 - A `capacity_logs` row is written for each grant, linked to the actual package row and its parent capacity.
 - Duplicate PSY rows or a missing capacity parent stop the migration.
 - Existing `sch` accounts are not included; new `sch` signups still receive all packages.
