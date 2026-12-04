@@ -637,11 +637,12 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
             session.flush()
         current_used = int(capacity_package.used or 0)
         current_allowed = int(capacity_package.allowed or 0)
-        current_total = capacity_package.total_allowed
-        if current_total is None:
-            current_total = current_allowed + current_used
+        current_total = max(
+            int(capacity_package.total_allowed or 0),
+            current_allowed + current_used,
+        )
         capacity_package.allowed = current_allowed + line.quantity
-        capacity_package.total_allowed = int(current_total) + line.quantity
+        capacity_package.total_allowed = current_total + line.quantity
         capacity_package.edited_time = evidence.verified_at
         session.flush()
         session.add(
