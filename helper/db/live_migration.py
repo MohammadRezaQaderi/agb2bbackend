@@ -462,10 +462,12 @@ def migration_grant_psy_capacity_to_ins_ocon(
             SET
                 cp.[allowed] = ISNULL(cp.[allowed], 0) + 1,
                 cp.[total_allowed] =
-                    COALESCE(
-                        cp.[total_allowed],
-                        ISNULL(cp.[allowed], 0) + ISNULL(cp.[used], 0)
-                    ) + 1,
+                    CASE
+                        WHEN ISNULL(cp.[total_allowed], 0) <
+                             ISNULL(cp.[allowed], 0) + ISNULL(cp.[used], 0)
+                        THEN ISNULL(cp.[allowed], 0) + ISNULL(cp.[used], 0)
+                        ELSE ISNULL(cp.[total_allowed], 0)
+                    END + 1,
                 cp.[edited_time] = GETDATE()
             OUTPUT
                 inserted.[capacity_package_id],
