@@ -274,8 +274,9 @@ def migration_grant_psy_capacity_to_ins_ocon(
     Grant one unit of each newly introduced PSY package to every existing
     institute (ins) and owner-consultant (ocon) account.
 
-    Existing balances are incremented, never replaced. Missing package rows
-    are inserted with one unit. The migration marker is committed by
+    Existing balances are incremented, never replaced. Missing capacity
+    parents are created only when absent, and missing package rows are
+    inserted with one unit. The migration marker is committed by
     mark_migration_applied(), in the same transaction as these changes.
 
     Operational order: run this migration before deploying the new signup
