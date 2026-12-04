@@ -80,7 +80,15 @@ def transition_order(
             or not verification.provider_reference
         ):
             raise ValueError("تأیید پرداخت معتبر نیست.")
-    elif target not in {OrderState.PENDING, OrderState.FAILED, OrderState.CANCELED, OrderState.EXPIRED}:
+    elif target == OrderState.PENDING:
+        if order.state != OrderState.DRAFT:
+            raise ValueError("سفارش فقط از وضعیت پیش‌نویس قابل انتظار است.")
+    elif target in {OrderState.CANCELED, OrderState.EXPIRED}:
+        if order.state != OrderState.PENDING:
+            raise ValueError("این وضعیت فقط پس از ایجاد تلاش پرداخت مجاز است.")
+    elif target == OrderState.FAILED:
+        raise ValueError("سیاست نهایی‌سازی سفارش ناموفق هنوز تعریف نشده است.")
+    else:
         raise ValueError("تغییر وضعیت سفارش معتبر نیست.")
     return OrderPriceSnapshot(
         **{
