@@ -84,7 +84,8 @@ No automatic edits to `used` or `allowed` are permitted by this plan. A counter 
 ## 7. Immediate deliverables
 
 - This source-only decision record.
-- `AGB2B_COPY_capacity_reconciliation_preview.sql`: **optional READ-ONLY** corroboration of parent ownership, sibling package relations, duplicate-group balances, and log associations. It emits only anonymous aggregates and is not required for approving the design.
+- `AGB2B_COPY_capacity_reconciliation_preview.sql`: executed READ-ONLY; results are recorded in section 8.
+- `AGB2B_COPY_capacity_rowlevel_review.sql`: DBA-only READ-ONLY follow-up. It displays internal numeric IDs and timestamps for local traceability, so its raw output must stay inside the DBA environment. It checks full sibling package sets, row-level anomaly/log associations, declared FKs, database modules, and triggers.
 - **No executable correction SQL yet**. A row-specific corrective script cannot be justified from the aggregate-only outputs and must await approved restricted evidence and decisions.
 
 ## 8. Follow-up preview results received from AGB2B_COPY (2026-12-04 16:08 +03:30)
