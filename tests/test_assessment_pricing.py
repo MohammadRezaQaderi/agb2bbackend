@@ -293,12 +293,9 @@ def test_order_cannot_be_marked_paid_without_verified_matching_payment():
         transition_order(paid, OrderState.FAILED)
 
 
-def test_failed_order_cannot_become_paid():
+def test_failed_order_transition_requires_an_explicit_terminal_policy():
     order = create_order_snapshot({"user_id": 123, "role": "sch"}, "PSY_ANX", 10)
-    failed = transition_order(order, OrderState.FAILED)
-    with pytest.raises(ValueError):
-        transition_order(
-            failed,
-            OrderState.PAID,
-            VerifiedPayment(True, 2500000, "IRT", "ref-2"),
-        )
+    original_state = order.state
+    with pytest.raises(ValueError, match="سیاست نهایی‌سازی سفارش ناموفق"):
+        transition_order(order, OrderState.FAILED)
+    assert order.state is original_state
