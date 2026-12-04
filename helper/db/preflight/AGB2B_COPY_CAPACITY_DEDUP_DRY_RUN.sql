@@ -179,6 +179,17 @@ BEGIN TRY
     IF (SELECT COUNT(*) FROM #CanonicalParent) <> 2
         THROW 51005, 'Safety stop: could not identify exactly one canonical parent for each reviewed account.', 1;
 
+    IF EXISTS
+    (
+        SELECT cp.user_id, cp.package_name
+        FROM dbo.capacity_package cp WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN #Targets t ON t.user_id = cp.user_id
+        WHERE cp.package_name NOT IN (N'AG', N'SCL')
+        GROUP BY cp.user_id, cp.package_name
+        HAVING COUNT(*) > 1
+    )
+        THROW 51013, 'Safety stop: a duplicate non-AG/SCL package key exists for a reviewed account.', 1;
+
     /*
       Validate every AG/SCL copy before deciding which child rows are extras.
       AG must be zero; each SCL row must represent exactly one unused unit.
@@ -425,9 +436,22 @@ BEGIN TRY
     FROM #ParentSummary
     ORDER BY user_id, capacity_id;
 
+    SELECT
+        N'REMAINING GLOBAL DUPLICATE NATURAL KEYS — MIGRATION GATE' AS result_type,
+        user_id,
+        package_name,
+        COUNT(*) AS duplicate_count
+    FROM dbo.capacity_package
+    WHERE user_id IS NOT NULL
+      AND package_name IS NOT NULL
+    GROUP BY user_id, package_name
+    HAVING COUNT(*) > 1
+    ORDER BY user_id, package_name;
+
     IF @Apply = 0
     BEGIN
         ROLLBACK TRANSACTION;
+        SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
         PRINT 'Preview completed. No database rows were changed; transaction rolled back.';
     END
     ELSE
