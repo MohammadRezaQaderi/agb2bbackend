@@ -212,7 +212,7 @@ BEGIN TRY
 
     /*
       Validate every AG/SCL copy before deciding which child rows are extras.
-      AG must be zero; each SCL row must represent exactly one unused unit.
+      Owner-confirmed signup rule: both AG and SCL must represent one unused unit.
     */
     IF EXISTS
     (
@@ -229,8 +229,8 @@ BEGIN TRY
                 (
                     CASE
                         WHEN cp.package_name = N'AG'
-                             AND ISNULL(cp.total_allowed, -999) = 0
-                             AND ISNULL(cp.allowed, -999) = 0
+                             AND ISNULL(cp.total_allowed, -999) = 1
+                             AND ISNULL(cp.allowed, -999) = 1
                              AND ISNULL(cp.used, -999) = 0 THEN 0
                         WHEN cp.package_name = N'SCL'
                              AND ISNULL(cp.total_allowed, -999) = 1
@@ -249,7 +249,7 @@ BEGIN TRY
         WHERE ISNULL(s.copy_count, 0) <> t.expected_parent_count
            OR ISNULL(s.invalid_balance_count, 0) <> 0
     )
-        THROW 51006, 'Safety stop: AG/SCL duplicate counts or entitlement balances differ from the reviewed output.', 1;
+        THROW 51006, 'Safety stop: expected one unused AG and one unused SCL signup entitlement per account; current rows do not match the owner-confirmed rule.', 1;
 
     /*
       Confirm the 14 PSY children on each canonical parent still have zero
