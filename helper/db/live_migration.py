@@ -284,6 +284,10 @@ def migration_grant_psy_capacity_to_ins_ocon(
     the PSY signup grant and then be included in this existing-account grant.
     """
     if not dry_run:
+        # End the read-only migration-marker lookup transaction first, then
+        # run preflight, grants, audit logs, and the marker in one serializable
+        # transaction.
+        conn.commit()
         cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
 
     users_schema = get_table_schema(cursor, "users")
