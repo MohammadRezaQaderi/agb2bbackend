@@ -87,4 +87,18 @@ No automatic edits to `used` or `allowed` are permitted by this plan. A counter 
 - `AGB2B_COPY_capacity_reconciliation_preview.sql`: **optional READ-ONLY** corroboration of parent ownership, sibling package relations, duplicate-group balances, and log associations. It emits only anonymous aggregates and is not required for approving the design.
 - **No executable correction SQL yet**. A row-specific corrective script cannot be justified from the aggregate-only outputs and must await approved restricted evidence and decisions.
 
-**Status after preparation:** migration BLOCKED by duplicate natural keys; repair decisions PENDING. No data correction is approved.
+## 8. Follow-up preview results received from AGB2B_COPY (2026-12-04 16:08 +03:30)
+
+The optional preview was run and its output was attached. It corroborates and sharpens the initial preflight:
+
+- Parent lineage across all 30,888 package rows: **0** rows without a parent ID, **0** missing parent rows, and **0** parent-owner mismatches.
+- For all four duplicate groups, every duplicate package row has its **own distinct parent capacity ID**. Every such parent has other child package rows (`child_rows_whose_parent_has_other_packages` equals the duplicate row count). Therefore, deleting a parent capacity row would damage sibling package records. **Do not delete parent rows.**
+- The duplicate package rows have **zero direct capacity-log references**. This reduces one known dependency risk but does not prove that the grants are invalid or that no other application-level history exists.
+- The two AG groups have 2 and 4 rows respectively; all six package rows have zero counters. Each is a candidate for canonical-row consolidation only after confirming the corresponding parent/sibling package sets and provisioning provenance.
+- The SCL groups have aggregate balances (2,0,2) and (4,0,4). The preview confirms these are real positive remaining entitlements, not empty duplicates. Do not delete rows or arbitrarily choose one of the balances.
+- The 16 counter anomalies are confirmed as: AG 1 (has capacity-log evidence; total above allowed + used), PSY 14 (no capacity-log evidence; all total=0 while allowed/used is positive), SCL 1 (no capacity-log evidence; total below allowed + used). The log count is evidence to inspect, not proof of a correct or incorrect entitlement.
+- These new results do not establish which SCL grants are legitimate, explain the PSY totals, or authorize any row-level correction.
+
+**Updated immediate next step:** DBA-only row-level review inside SSMS, not a data change. Inspect the exact duplicate package rows together with all sibling package rows under their parent capacity IDs, then privately inspect the affected AG/PSY/SCL counter rows and associated logs. Keep identifiers inside the DBA environment. Send back only a redacted decision summary (for each duplicate group: whether sibling package sets indicate repeated provisioning; for each anomaly family: provenance classification and approved target invariant). No customer IDs, phone numbers, package row IDs, payment references, or raw logs need to be shared in chat.
+
+**Status after follow-up preview:** parent ownership/orphan checks are clean, but duplicate natural keys remain and repair decisions are still **PENDING**. Migration remains BLOCKED. No data correction is approved.
