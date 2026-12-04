@@ -1,5 +1,6 @@
 import logging
 
+import config
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.students import get_student_access_for_relation
 from helper.request_validation import validate_request_data_fields
@@ -119,10 +120,12 @@ def get_transactions(request_data, user_info):
 def get_assessment_price_catalog(request_data, user_info):
     if user_info.get("role") not in PURCHASER_ROLES:
         return not_method_access_return()
+    catalog = public_price_catalog()
+    catalog["payment_enabled"] = bool(config.MELLAT_ENABLED)
     return service_response(
         "SELECT",
         get_tracking_code(),
-        public_price_catalog(),
+        catalog,
         "",
     )
 
@@ -142,6 +145,7 @@ def quote_assessment_price(request_data, user_info):
         return response
     except ValueError as exc:
         return error_response("SELECT", str(exc))
+    quote["payment_enabled"] = bool(config.MELLAT_ENABLED)
     return service_response("SELECT", get_tracking_code(), quote, "")
 
 
@@ -156,6 +160,7 @@ def quote_purchase_cart_action(request_data, user_info):
         return response
     except ValueError as exc:
         return error_response("SELECT", str(exc))
+    quote["payment_enabled"] = bool(config.MELLAT_ENABLED)
     return service_response("SELECT", get_tracking_code(), quote, "")
 
 
