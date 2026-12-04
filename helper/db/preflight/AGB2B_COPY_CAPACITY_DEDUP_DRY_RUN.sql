@@ -5,8 +5,9 @@ Owner-confirmed rule: one AG + one SCL entitlement per account at signup.
 IMPORTANT
 - This script is restricted to AGB2B_COPY. It refuses any other database.
 - Default @Apply = 0: preview only; transaction is rolled back.
-- For a controlled apply, change @Apply to 1 and run in a dedicated SSMS
-  session. The script performs the deletes and validation but intentionally
+- For a controlled apply, set @ExpectedServerName to the exact SQL Server
+  instance name verified by the DBA, change @Apply to 1, and run in a
+  dedicated SSMS session. The script performs the deletes and validation but intentionally
   leaves the transaction OPEN. Review all result sets, then execute either:
       COMMIT TRANSACTION;
   or:
@@ -25,11 +26,24 @@ SET XACT_ABORT ON;
 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 
 DECLARE @Apply bit = 0; -- SAFETY DEFAULT: preview only
+DECLARE @ExpectedServerName sysname = NULL; -- required for @Apply = 1
 DECLARE @LockCount bigint;
+
+SELECT
+    CONVERT(sysname, SERVERPROPERTY('ServerName')) AS connected_server,
+    DB_NAME() AS connected_database;
 DECLARE @DeletedCount int = 0;
 
 IF DB_NAME() <> N'AGB2B_COPY'
     THROW 51000, 'Safety stop: this script may run only in AGB2B_COPY.', 1;
+
+IF @Apply = 1
+   AND
+   (
+       @ExpectedServerName IS NULL
+       OR CONVERT(sysname, SERVERPROPERTY('ServerName')) <> @ExpectedServerName
+   )
+    THROW 51014, 'Safety stop: set @ExpectedServerName to the DBA-verified COPY SQL Server instance before applying.', 1;
 
 IF OBJECT_ID(N'dbo.capacity', N'U') IS NULL
    OR OBJECT_ID(N'dbo.capacity_package', N'U') IS NULL
