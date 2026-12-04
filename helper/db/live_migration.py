@@ -278,6 +278,9 @@ def migration_grant_psy_capacity_to_ins_ocon(
     are inserted with one unit. The migration marker is committed by
     mark_migration_applied(), in the same transaction as these changes.
     """
+    if not dry_run:
+        cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+
     users_schema = get_table_schema(cursor, "users")
     capacity_schema = get_table_schema(cursor, "capacity")
     package_schema = get_table_schema(cursor, "capacity_package")
@@ -390,8 +393,6 @@ def migration_grant_psy_capacity_to_ins_ocon(
             f"write {eligible_users * len(PSY_PACKAGE_NAMES)} capacity audit logs"
         )
         return
-
-    cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRANSACTION")
 
     cursor.execute(
         f"""
@@ -521,6 +522,24 @@ def migration_grant_psy_capacity_to_ins_ocon(
         raise RuntimeError(
             "Initial PSY capacity grant count mismatch: "
             f"expected {expected_rows}, changed {granted_rows}."
+        )
+
+
+    final_package_check_sql = f"""
+        SELECT TOP (1) eu.[user_id], p.[package_name], COUNT_BIG(cp.[capacity_package_id])
+        FROM #EligiblePsyUsers AS eu
+        CROSS JOIN (VALUES {package_values}) AS p([package_name])
+        LEFT JOIN {package_ref} AS cp
+            ON cp.[user_id] = eu.[user_id]
+           AND cp.[package_name] = p.[package_name]
+        GROUP BY eu.[user_id], p.[package_name]
+        HAVING COUNT_BIG(cp.[capacity_package_id]) <> 1
+    """
+    cursor.execute(final_package_check_sql, *PSY_PACKAGE_NAMES)
+    if cursor.fetchone() is not None:
+        raise RuntimeError(
+            "Initial PSY capacity grant validation failed: every ins/ocon "
+            "account must have exactly one row for each PSY package."
         )
 
     log_columns = (
