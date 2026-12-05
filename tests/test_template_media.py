@@ -51,7 +51,12 @@ def test_replace_template_images_writes_every_copy_and_leaves_the_old_name(tmp_p
 
 def test_committed_table_covers_every_report_template():
     table = template_media._fingerprints()
-    assert set(table) == {"ag/Report1.docx", "ag/Report2.docx", "scl/Report3.docx",
-                          "scl/Report4.docx", "scl/Report5.docx"}
+    assert set(table) == {
+        "ag/Report1.docx",
+        "ag/Report2.docx",
+        "scl/Report3.docx",
+        "scl/Report4.docx",
+        "scl/Report5.docx",
+    }
     for slots in table.values():
         assert len(set(slots.values())) == len(slots)  # one picture per slot

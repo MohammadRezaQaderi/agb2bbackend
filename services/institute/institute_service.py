@@ -15,14 +15,14 @@ from helper.db.sqlalchemy.queries.dashboard import (
     list_notifications_for_user,
     list_quiz_attempts_for_scope,
 )
-from helper.db.sqlalchemy.queries.reports import list_quiz_attempts_for_users
 from helper.db.sqlalchemy.queries.institutes import (
     get_institute_profile,
     update_institute_profile,
     verify_institute,
 )
-from helper.db.sqlalchemy.queries.students import list_students_without_package_access, update_student_profile_for_owner
+from helper.db.sqlalchemy.queries.reports import list_quiz_attempts_for_users
 from helper.db.sqlalchemy.queries.settings import upsert_setting
+from helper.db.sqlalchemy.queries.students import list_students_without_package_access, update_student_profile_for_owner
 from helper.image_storage import save_base64_image
 from helper.quiz_metadata import get_quiz_name
 from helper.response import (

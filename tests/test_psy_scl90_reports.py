@@ -25,7 +25,8 @@ def test_area_levels_and_global_indices(answer_id, level):
     labels, answers = _answered(answer_id)
     scores = scl90.score(labels, answers)
     assert {code: value for code, value in scores.level.items() if code != "ADD"} == dict.fromkeys(
-        [code for code in scl90.AREAS if code != "ADD"], level)
+        [code for code in scl90.AREAS if code != "ADD"], level
+    )
     # Questions 15 and 59 are answered above «خیلی کم» whenever answer_id > 1, which forces ADD4.
     assert scores.level["ADD"] == (4 if answer_id > 1 else 1)
     assert scores.gsi == pytest.approx(answer_id - 1)
@@ -49,15 +50,20 @@ def test_death_thoughts_force_add4(question):
 
 
 def _context(labels, answers):
-    return PsyReportContext("PSY_SCL90", PsyStudent("دانش‌آموز آزمون", "دهم", "موسسهٔ آزمون"),
-                            PsyAttempt(labels, datetime(2026, 11, 20), answers))
+    return PsyReportContext(
+        "PSY_SCL90",
+        PsyStudent("دانش‌آموز آزمون", "دهم", "موسسهٔ آزمون"),
+        PsyAttempt(labels, datetime(2026, 11, 20), answers),
+    )
 
 
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
 @pytest.mark.parametrize("answer_id", [1, 3, 5])

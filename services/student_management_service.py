@@ -8,6 +8,7 @@ from helper.service_errors import service_exception_error_logging
 from helper.tracking import get_tracking_code
 from services.student.student_service import load_student_dashboard_data
 
+
 def _scope_for_role(role):
     if role in {"ins", "sch"}:
         return "owner"

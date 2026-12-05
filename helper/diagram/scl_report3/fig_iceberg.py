@@ -3,10 +3,13 @@
 اجرا: python fig_iceberg.py out
 """
 try:  # Package import in the SCL renderer; standalone compatibility for source users.
-    from .svgkit import PALETTE as P, svg_doc, text, save, fa
+    from .svgkit import PALETTE as P
+    from .svgkit import fa, save, svg_doc, text
 except ImportError:  # pragma: no cover - standalone script invocation
-    from svgkit import PALETTE as P, svg_doc, text, save, fa
-import os, sys
+    from svgkit import PALETTE as P
+    from svgkit import fa, save, svg_doc, text
+import os
+import sys
 
 W, H, WATER = 180, 120, 36
 

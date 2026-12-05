@@ -11,7 +11,6 @@ from helper.db.sqlalchemy.queries.report_downloads import get_report_download_st
 from helper.quiz.quiz_data_extractor import get_package_quiz_counts
 from helper.service_errors import exception_error_logging
 
-
 router = APIRouter()
 
 

@@ -53,7 +53,9 @@ def test_live_migration_dry_run_plans_one_of_each_psy_package_for_ins_and_ocon(c
     assert f"insert {len(PACKAGE_NAMES)} missing rows" in output
     assert f"write {2 * len(PACKAGE_NAMES)} capacity audit logs" in output
     assert all(
-        not any(token in statement.upper() for token in ("INSERT INTO", "UPDATE ", "DELETE ", "CREATE TABLE", "ALTER TABLE"))
+        not any(
+            token in statement.upper() for token in ("INSERT INTO", "UPDATE ", "DELETE ", "CREATE TABLE", "ALTER TABLE")
+        )
         for statement, _ in cursor.statements
     )
     assert any("u.[role] IN (?, ?)" in statement for statement, _ in cursor.statements)
@@ -67,6 +69,8 @@ def test_live_migration_stops_before_writes_when_psy_package_rows_are_duplicated
         migration_grant_psy_capacity_to_ins_ocon(None, cursor, dry_run=True)
 
     assert all(
-        not any(token in statement.upper() for token in ("INSERT INTO", "UPDATE ", "DELETE ", "CREATE TABLE", "ALTER TABLE"))
+        not any(
+            token in statement.upper() for token in ("INSERT INTO", "UPDATE ", "DELETE ", "CREATE TABLE", "ALTER TABLE")
+        )
         for statement, _ in cursor.statements
     )

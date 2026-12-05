@@ -3,56 +3,99 @@
 `db_creator.py` defines the target schema for a new, empty database. Runtime
 SQLAlchemy models map to that schema; they do not create or migrate tables.
 
-For a copy of an existing AGB2B database:
+Do not use the historical `AGB2B_COPY` as a rehearsal target. Provision a new,
+disposable SQL Server database from a verified legacy backup as described
+below. The older `copy_agb2b.py` and `copy_db.sql` workflows are outside this
+procedure; `copy_db.sql` contains destructive replacement SQL. Do not use
+`--migrate-password-hash` or `--drop-legacy-old-tables` for a normal upgrade.
 
-1. Prefer `python helper/db/copy_agb2b.py --dry-run`, inspect the plan, then run
-   `python helper/db/copy_agb2b.py` to create `AGB2B_COPY`. The script makes a
-   checksummed copy-only backup, verifies it, and refuses to overwrite an
-   existing target unless `--replace-existing` is explicitly supplied. SQL
-   Server writes the backup to its configured default backup directory. Use
-   `--backup-directory D:\ExistingSqlBackupFolder` or set
-   `AG_DB_BACKUP_DIRECTORY` when an explicit server-side path is required. The
-   directory must already exist on the SQL Server host and be writable by the
-   SQL Server service account. `copy_db.sql` is the older manual alternative
-   and contains a destructive target replacement.
-2. Set `AG_DB_DATABASE=AGB2B_COPY` and the other `AG_DB_*` connection variables
-   for the shell running Python. Check this setting before every migration;
-   the scripts use the configured database, which defaults to `AGB2B_COPY`.
-3. Run `python helper/db/architecture_migration.py --dry-run`, review its
-   output, then run `python helper/db/architecture_migration.py`. This is the
-   one-time conversion of a legacy copy. It also adds `ocon.logo` when absent.
-   It assigns legacy quiz settings to `AG` because the old API had no package
-   identifier, and assigns `legacy-v1` definition/scoring versions to existing
-   quiz attempts. If duplicate settings prevent creation of
-   `ux_setting_user_package_quiz`, the migration warns and leaves those rows for
-   manual review.
-   Do not use `--migrate-password-hash` with the current reversible-password
-   application flow. `--drop-legacy-old-tables` is an explicit data deletion
-   option and is not part of the normal upgrade.
-4. Run `python helper/db/live_migration.py --dry-run`, then
-   `python helper/db/live_migration.py` for incremental changes. Applied steps
-   are recorded in `dbo.schema_migrations`.
+The student education migration assigns students with Persian birth year
+`1390` or earlier to the second period, and later birth years to the first
+period. Set `AG_STUDENT_SECOND_PERIOD_MAX_BIRTH_YEAR` before migration when the
+school-year boundary differs. Existing `education_field` values remain NULL
+because birth year does not identify a student's رشته.
 
-The student education migration assigns existing students with Persian birth
-year `1390` or earlier to the second period, and later birth years to the first
-period. Override the cutoff before running the migration with
-`AG_STUDENT_SECOND_PERIOD_MAX_BIRTH_YEAR` if the school-year boundary differs.
-Existing `education_field` values remain NULL because birth year does not
-identify a student's رشته; the edit form asks for it when a second-period
-student is next updated.
+## Reproducible legacy rebuild
 
-For a new empty database, use `python helper/db/db_creator.py`. It creates
-missing tables only; it does not upgrade existing tables. Future schema changes
-should update this target schema and add an idempotent step to
-`live_migration.py`. Existing databases must not be upgraded by rerunning
-`db_creator.py` alone.
+The guarded runner accepts only the explicitly named rehearsal database
+`AGB2B_REHEARSAL_COPY` and checks that `AG_DB_DATABASE` and the connected SQL
+Server instance match. Never point it at `AGB2B` or `AGB2B_COPY`.
+
+```text
+set AG_DB_DATABASE=AGB2B_REHEARSAL_COPY
+python helper/db/rebuild_database.py --dry-run --target-database AGB2B_REHEARSAL_COPY --expected-server "ACTUAL_SERVER_NAME"
+```
+
+Review the printed duplicate inventory and `QUIZ_PLAN` counts. Dry-run performs
+source inspection and Architecture dry-run checks only; it does not claim that
+later schema stages already exist. For apply, pass those exact reviewed counts
+and explicitly confirm offline writers and a verified backup:
+
+```text
+python helper/db/rebuild_database.py --apply --target-database AGB2B_REHEARSAL_COPY --expected-server "ACTUAL_SERVER_NAME" --confirm-offline-and-verified-backup --expected-attempts N --expected-answers N --expected-skipped N --expected-duplicates N
+```
+
+The runner applies Architecture, Live grants, reviewed capacity duplicate
+repair, purchase schema and the batched quiz backfill. Each stage stops the
+sequence on failure. Durable markers and final row, reference and balance
+checks are verified. A partial failed run is not automatically replayed;
+inspect markers, committed quiz batches and the independent rehearsal backup
+before recovery.
+
+Live migration markers remain stable in `dbo.schema_migrations`; the purchaser
+grants for `ins`/`ocon` and `sch` have separate markers so reruns cannot grant
+the same initial capacity twice. The reviewed repair and purchase schema each
+use their own transactional marker; no markers are cleared by the runner. The
+repair script accepts only the previously audited duplicate mapping and
+`preserve_sum` policy. It verifies exact row identities, balances, references,
+logs, constraints and absence of unexpected duplicate groups before removing
+the known extra rows. Any changed or new duplicate group stops for manual
+review. Unknown duplicate records are never deleted automatically. The
+purchase migration independently refuses remaining duplicate package keys.
+
+`migrate_quiz_answers.py` is additive, batched and repeatable. It checks the
+source inventory and timestamps before writes, rejects conflicting duplicate
+snapshots and existing target differences, inserts in bounded transactions,
+and verifies final counts and references. It keeps `quiz_answer` and history
+in place and only permits the explicitly named rehearsal database.
+
+## Fresh empty database
+
+Run `python helper/db/db_creator.py` only for an empty database. It creates
+legacy payment and payment log tables, product and quiz label tables, and then
+the purchase tables with their indexes, constraints and immutable-order
+triggers from the same SQL source used by the rebuild workflow. It creates
+missing tables only; it is not an upgrade tool for partially populated
+databases. Future schema changes should update this target schema and add an
+idempotent step to `live_migration.py`.
 
 `migration.py` is a historical rebuild script that drops current tables and
 depends on `*_old` tables. Direct execution is disabled. `last_schema.py` is
-not present in this repository. `migrate_quiz_answers.py` is a separate data
-backfill, not the schema workflow.
+not present in this repository.
 
-Dynamic SQL identifiers in the active migration scripts are selected by code
-or read from SQL Server metadata and quoted before use. Runtime requests use
+## Fresh SQL Server rehearsal
+
+1. Restore a verified legacy backup to a **new** database named
+   `AGB2B_REHEARSAL_COPY`, using distinct data and log paths. Do not use
+   `WITH REPLACE` against `AGB2B` or `AGB2B_COPY`. Keep writers stopped and
+   `AG_MELLAT_ENABLED=false`.
+2. Set `AG_DB_DATABASE=AGB2B_REHEARSAL_COPY` and approved connection variables.
+   Confirm the SQL Server name and `DB_NAME()` in SSMS, then run the dry-run
+   command above. Review duplicate groups and dynamic quiz counts.
+3. If the duplicate inventory is the exact reviewed mapping, review the repair
+   preview and `preserve_sum` balance outcome. Any unexpected group, reference
+   or history stops the run and requires a separately reviewed repair plan.
+4. Take and verify an independent rehearsal backup. Run the apply command with
+   reviewed dynamic counts. Verify markers, quiz source-to-target counts,
+   capacity aggregates, one capacity row per user/package, and purchase
+   indexes, constraints and triggers.
+5. Run `python helper/db/sqlserver_purchase_smoke.py --expected-server "ACTUAL_SERVER_NAME"` on that target. It uses
+   mock payment evidence, covers `ins`, `sch` and `ocon`, and rolls its
+   transaction back. Then run the orchestrator with `--verify`, the same target
+   and server arguments. Capture SQL Server version, outputs and schema
+   inventory in the rehearsal record.
+
+Dynamic SQL identifiers in active migration scripts are selected by code or
+read from SQL Server metadata and quoted before use. Runtime requests use
 SQLAlchemy expressions with bound values. The legacy `migration.py` remains
 for reference only.

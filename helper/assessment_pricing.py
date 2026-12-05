@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from helper.constants import PACKAGES_DATA, PACKAGE_DISPLAY_NAMES
+from helper.constants import PACKAGE_DISPLAY_NAMES, PACKAGES_DATA
 
 PRICE_SCHEDULE_VERSION = "assessment-prices-phase1-2026"
 PRICE_CURRENCY = "IRT"

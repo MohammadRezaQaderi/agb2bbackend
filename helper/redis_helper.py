@@ -6,7 +6,6 @@ from walrus import Database
 
 from config import REDIS_DB, REDIS_HOST, REDIS_PASSWORD, REDIS_PORT
 
-
 logger = logging.getLogger(__name__)
 
 

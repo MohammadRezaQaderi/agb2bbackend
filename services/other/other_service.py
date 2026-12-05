@@ -22,7 +22,6 @@ from helper.service_errors import service_exception_error_logging
 from helper.tracking import get_tracking_code
 from services.report_catalog_service import load_student_report_catalog
 
-
 logger = logging.getLogger(__name__)
 
 

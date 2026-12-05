@@ -16,7 +16,6 @@ from helper.log_sanitizer import sanitize_log_data
 from helper.service_errors import service_exception_error_logging
 from helper.tracking import get_tracking_code
 
-
 logger = logging.getLogger(__name__)
 
 

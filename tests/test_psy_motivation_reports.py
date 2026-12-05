@@ -8,8 +8,16 @@ from helper.psy_reports import TEMPLATE_DIR, PsyAttempt, PsyReportContext, PsySt
 from helper.psy_reports.context import subscale_ranges
 
 RANGES = subscale_ranges("PSY_MOTIVATION")
-FAVOURABLE_HIGH = {"efficency.motive", "innerworth.motive", "cognetive.motive", "selfcontol.motive",
-                   "effort.motive", "emocollab.motive", "cogcollab.motive", "behcollab.motive"}
+FAVOURABLE_HIGH = {
+    "efficency.motive",
+    "innerworth.motive",
+    "cognetive.motive",
+    "selfcontol.motive",
+    "effort.motive",
+    "emocollab.motive",
+    "cogcollab.motive",
+    "behcollab.motive",
+}
 
 
 def _labels(good=1.0, **overrides):
@@ -18,7 +26,13 @@ def _labels(good=1.0, **overrides):
     for scale, (low, high) in RANGES.items():
         if scale in FAVOURABLE_HIGH:
             labels[scale] = low + (high - low) * good
-        elif scale.endswith(".motive") and scale.split(".")[0] in {"adhd", "emotionsign", "odd", "peersproblem", "socialbeh"}:
+        elif scale.endswith(".motive") and scale.split(".")[0] in {
+            "adhd",
+            "emotionsign",
+            "odd",
+            "peersproblem",
+            "socialbeh",
+        }:
             labels[scale] = low
         else:  # procrastination and exam anxiety: high is unfavourable
             labels[scale] = high - (high - low) * good
@@ -29,7 +43,8 @@ def _labels(good=1.0, **overrides):
 def test_best_student_is_level_one_everywhere():
     scores = motivation.score(_labels(1.0))
     assert {key: scores.level[key] for key in ("POST", "MSLQ", "SEFF", "SES", "SDQ", "REFER")} == dict.fromkeys(
-        ("POST", "MSLQ", "SEFF", "SES", "SDQ", "REFER"), 1)
+        ("POST", "MSLQ", "SEFF", "SES", "SDQ", "REFER"), 1
+    )
     assert set(scores.profile_level.values()) == {1}
     assert scores.std["MSLQ"] == pytest.approx(0)
 
@@ -66,8 +81,10 @@ def _context(labels, history=()):
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
 @pytest.mark.parametrize("good", [1.0, 0.55, 0.0])

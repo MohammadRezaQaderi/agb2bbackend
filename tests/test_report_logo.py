@@ -31,7 +31,8 @@ SLOT_PARTS = {
     "scl/Report6.docx": {"header1.xml"},
 }
 needs_templates = pytest.mark.skipif(
-    not all((TEMPLATES / key).is_file() for key in LOGO_SLOTS), reason="needs the report templates",
+    not all((TEMPLATES / key).is_file() for key in LOGO_SLOTS),
+    reason="needs the report templates",
 )
 
 
@@ -126,8 +127,11 @@ def test_logo_keeps_its_proportions_inside_the_slot(key, size, tmp_path):
         assert max(image.size) <= report_logo._MAX_CANVAS
         assert 0 <= left < right <= image.width and 0 <= top < bottom <= image.height
         part = folder / "word" / next(iter(SLOT_PARTS[key]))
-        relation = next(r.get("Id") for r in etree.parse(str(part.parent / "_rels" / f"{part.name}.rels")).getroot()
-                        if "organization_logo" in r.get("Target"))
+        relation = next(
+            r.get("Id")
+            for r in etree.parse(str(part.parent / "_rels" / f"{part.name}.rels")).getroot()
+            if "organization_logo" in r.get("Target")
+        )
         assert image.width / image.height == pytest.approx(report_logo._drawing_aspect(part, relation), rel=0.05)
 
 
@@ -159,7 +163,9 @@ def _unusable_logos(folder: Path) -> dict[str, object]:
     (folder / "vector.png").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
     _logo(folder / "line.png", (2000, 2))
     return {
-        "missing": folder / "nope.png", "directory": folder, "null byte": "a\0b.png",
+        "missing": folder / "nope.png",
+        "directory": folder,
+        "null byte": "a\0b.png",
         **{name: folder / f"{name}.png" for name in ("empty", "corrupt", "truncated", "vector", "line")},
     }
 
@@ -212,16 +218,37 @@ def test_template_logo_file_survives_when_another_picture_uses_it(tmp_path):
     folder = _unpack("scl/Report5.docx", tmp_path / "docx")
     rels = folder / "word" / "_rels" / "document.xml.rels"
     tree = etree.parse(str(rels))
-    etree.SubElement(tree.getroot(), f"{{{report_logo._PKG_REL}}}Relationship", Id="rIdOther",
-                     Type=f"{report_logo._REL}/image", Target="media/image20.png")
+    etree.SubElement(
+        tree.getroot(),
+        f"{{{report_logo._PKG_REL}}}Relationship",
+        Id="rIdOther",
+        Type=f"{report_logo._REL}/image",
+        Target="media/image20.png",
+    )
     tree.write(str(rels))
     assert replace_organization_logo(folder, "scl/Report5.docx", _logo(tmp_path / "logo.png"))
     assert file_md5(folder / "word" / "media" / "image20.png") == LOGO_SLOTS["scl/Report5.docx"].md5
     assert "document.xml" not in _logo_targets(folder)
 
 
-PREFIXES = ("addict", "body", "sleep", "future", "game", "study", "anx", "dep", "ocd", "motive",
-            "conf", "ptsd", "adhd", "family", "interp", "ideal")
+PREFIXES = (
+    "addict",
+    "body",
+    "sleep",
+    "future",
+    "game",
+    "study",
+    "anx",
+    "dep",
+    "ocd",
+    "motive",
+    "conf",
+    "ptsd",
+    "adhd",
+    "family",
+    "interp",
+    "ideal",
+)
 
 
 def _generate(report: int, folder: Path, logo, monkeypatch) -> Path:
@@ -244,8 +271,12 @@ def _generate(report: int, folder: Path, logo, monkeypatch) -> Path:
 @needs_templates
 @pytest.mark.parametrize("report", [5, 6])
 def test_logos_do_not_leak_between_organizations(report, tmp_path, monkeypatch):
-    logos = {"a": _logo(tmp_path / "a.png", color=RED), "b": _logo(tmp_path / "b.png", color=BLUE),
-             "none": None, "broken": tmp_path / "nope.png"}
+    logos = {
+        "a": _logo(tmp_path / "a.png", color=RED),
+        "b": _logo(tmp_path / "b.png", color=BLUE),
+        "none": None,
+        "broken": tmp_path / "nope.png",
+    }
     seen = {}
     for name, logo in logos.items():
         with zipfile.ZipFile(_generate(report, tmp_path / name, logo, monkeypatch)) as archive:
@@ -266,8 +297,11 @@ def test_ag_generators_separate_the_logo_from_the_charts():
 def test_scl_renderers_hand_over_the_organization_logo(tmp_path, monkeypatch):
     passed = {}
     for name in ("third", "forth", "fifth", "sixth"):
-        monkeypatch.setattr(scl_reports, f"generate_{name}_report_documents",
-                            lambda name=name, **kwargs: passed.__setitem__(name, kwargs["logo_path"]))
+        monkeypatch.setattr(
+            scl_reports,
+            f"generate_{name}_report_documents",
+            lambda name=name, **kwargs: passed.__setitem__(name, kwargs["logo_path"]),
+        )
     monkeypatch.setattr(scl_reports, "render_r5_scores_chart", lambda *args: tmp_path / "chart.png")
     monkeypatch.setattr(scl_reports, "SCL_REPORT3_IMAGE_MAP", {})
     visuals = {key: tmp_path / key for key in ("image5.png", "roadmap_surface", "roadmap_psych", "roadmap_root")}
@@ -280,13 +314,16 @@ def test_scl_renderers_hand_over_the_organization_logo(tmp_path, monkeypatch):
     assert passed == dict.fromkeys(("third", "forth", "fifth", "sixth"), "org-logo.png")
 
 
-@pytest.mark.parametrize("role, logos, expected", [
-    ("ins", {"institute_logo": "ins.png", "ocon_logo": "other.png"}, "ins.png"),
-    ("sch", {"school_logo": "sch.png", "ocon_logo": "other.png"}, "sch.png"),
-    ("ocon", {"ocon_logo": "ocon.png", "institute_logo": "other.png"}, "ocon.png"),
-    ("ins", {"institute_logo": None, "ocon_logo": "other.png"}, None),
-    ("ocon", {"ocon_logo": None, "institute_logo": "other.png"}, None),
-])
+@pytest.mark.parametrize(
+    "role, logos, expected",
+    [
+        ("ins", {"institute_logo": "ins.png", "ocon_logo": "other.png"}, "ins.png"),
+        ("sch", {"school_logo": "sch.png", "ocon_logo": "other.png"}, "sch.png"),
+        ("ocon", {"ocon_logo": "ocon.png", "institute_logo": "other.png"}, "ocon.png"),
+        ("ins", {"institute_logo": None, "ocon_logo": "other.png"}, None),
+        ("ocon", {"ocon_logo": None, "institute_logo": "other.png"}, None),
+    ],
+)
 def test_scheduler_uses_only_the_owners_own_logo(role, logos, expected, monkeypatch):
     import scheduler.scheduler as scheduler_module
 
@@ -305,13 +342,18 @@ def test_student_context_query_reads_every_owner_logo():
     scheduler_reports.get_scheduler_student_context(session, 1)
     columns = session.execute.call_args.args[0].selected_columns
     assert {name: columns[name].element.table.name for name in ("institute_logo", "school_logo", "ocon_logo")} == {
-        "institute_logo": "ins", "school_logo": "sch", "ocon_logo": "ocon",
+        "institute_logo": "ins",
+        "school_logo": "sch",
+        "ocon_logo": "ocon",
     }
 
 
 def _soffice() -> str | None:
-    for candidate in (os.environ.get("AG_LIBREOFFICE_PATH"), shutil.which("soffice"),
-                      "/opt/libreoffice26.8/program/soffice"):
+    for candidate in (
+        os.environ.get("AG_LIBREOFFICE_PATH"),
+        shutil.which("soffice"),
+        "/opt/libreoffice26.8/program/soffice",
+    ):
         if candidate and Path(candidate).is_file():
             return candidate
     return None
@@ -325,11 +367,37 @@ def test_logo_is_visible_at_the_top_left_of_the_pdf(key, tmp_path):
     replace_organization_logo(folder, key, _logo(tmp_path / "logo.png", color=RED))
     docx = tmp_path / "Report.docx"
     word_helper.zip_word_folder(folder, docx)
-    subprocess.run([_soffice(), f"-env:UserInstallation={(tmp_path / 'profile').as_uri()}", "--headless",
-                    "--convert-to", "pdf", "--outdir", str(tmp_path), str(docx)],
-                   check=True, capture_output=True, timeout=240)
-    subprocess.run(["pdftoppm", "-r", "50", "-f", "2", "-l", "2", "-png", "-singlefile",
-                    str(tmp_path / "Report.pdf"), str(tmp_path / "page")], check=True)
+    subprocess.run(
+        [
+            _soffice(),
+            f"-env:UserInstallation={(tmp_path / 'profile').as_uri()}",
+            "--headless",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            str(tmp_path),
+            str(docx),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=240,
+    )
+    subprocess.run(
+        [
+            "pdftoppm",
+            "-r",
+            "50",
+            "-f",
+            "2",
+            "-l",
+            "2",
+            "-png",
+            "-singlefile",
+            str(tmp_path / "Report.pdf"),
+            str(tmp_path / "page"),
+        ],
+        check=True,
+    )
     page = Image.open(tmp_path / "page.png")
     page.crop((0, 0, page.width // 4, page.height // 10)).save(tmp_path / "corner.png")
     left, top, right, bottom = _ink_box(tmp_path / "corner.png", RED)

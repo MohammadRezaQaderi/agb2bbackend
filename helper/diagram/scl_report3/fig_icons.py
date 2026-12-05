@@ -3,10 +3,13 @@
 اجرا:  python fig_icons.py  ->  خروجی در پوشه out/icons
 """
 try:  # Package import in the SCL renderer; standalone compatibility for source users.
-    from .svgkit import PALETTE as P, svg_doc, save
+    from .svgkit import PALETTE as P
+    from .svgkit import save, svg_doc
 except ImportError:  # pragma: no cover - standalone script invocation
-    from svgkit import PALETTE as P, svg_doc, save
-import os, sys
+    from svgkit import PALETTE as P
+    from svgkit import save, svg_doc
+import os
+import sys
 
 S = 'fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"'
 F = 'fill="#fff"'

@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, true
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -30,6 +30,11 @@ from helper.db.sqlalchemy.models import (
     School,
 )
 from services.payment_foundation import OrderState, VerifiedPayment
+
+
+def verified_payment_predicate():
+    """Use equality for SQL Server BIT (IS TRUE compiles to invalid IS 1)."""
+    return PaymentVerification.verified == true()
 
 
 class OrderConflictError(ValueError):
@@ -530,7 +535,7 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
                     PaymentVerification.payment_attempt_id == attempt.id,
                     PaymentVerification.provider == evidence.provider,
                     PaymentVerification.provider_reference == payment.provider_reference,
-                    PaymentVerification.verified.is_(True),
+                    verified_payment_predicate(),
                 )
             )
             .scalars()

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-import re
 import ctypes
 import ctypes.util
+import re
+from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
 
@@ -14,10 +14,10 @@ from bidi.algorithm import get_display
 from lxml import etree
 from PIL import Image, ImageStat
 
-from . import chart_overview, fig_iceberg, fig_roadmap
-from .svgkit import fa, text
 from quiz_packages.scl.legacy_v1.report_bookmarks import CALC_DATA
 
+from . import chart_overview, fig_iceberg, fig_roadmap
+from .svgkit import fa, text
 
 # R3 chart aliases are deliberately distinct from the SCL and R5 factor keys.
 R3_FACTOR_KEY_MAP: Mapping[str, tuple[str, str]] = MappingProxyType({

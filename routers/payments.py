@@ -12,7 +12,6 @@ import config
 import helper.api_metrics as api_metrics
 from services.purchase_gateway import process_mellat_callback
 
-
 logger = logging.getLogger(__name__)
 router = APIRouter()
 

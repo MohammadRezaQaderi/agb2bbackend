@@ -5,15 +5,17 @@ Usage:
     python helper/db/db_creator.py
 """
 from __future__ import annotations
+
 import argparse
 import os
 import sys
 from typing import Iterable, Sequence
+
 import pyodbc
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from config import DB_TRUST_CERT, DB_PWD, DB_UID, DB_SERVER, DB_DATABASE, DB_DRIVER
+from config import DB_DATABASE, DB_DRIVER, DB_PWD, DB_SERVER, DB_TRUST_CERT, DB_UID
 
 TABLE_DEFINITIONS = {
     "users": """
@@ -124,7 +126,7 @@ TABLE_DEFINITIONS = {
     "capacity": """
         CREATE TABLE capacity (
             capacity_id INT IDENTITY(1, 1) PRIMARY KEY,
-            user_id INT UNIQUE,
+            user_id INT,
             created_time DATETIME DEFAULT GETDATE(),
             edited_time DATETIME DEFAULT GETDATE(),
             CONSTRAINT fk_capacity_user FOREIGN KEY (user_id) REFERENCES users(user_id)
@@ -141,7 +143,6 @@ TABLE_DEFINITIONS = {
             used INT DEFAULT 0,
             created_time DATETIME DEFAULT GETDATE(),
             edited_time DATETIME DEFAULT GETDATE(),
-            CONSTRAINT uq_capacity_package_user_package UNIQUE (user_id, package_name),
             CONSTRAINT fk_capacity_package_user FOREIGN KEY (user_id) REFERENCES users(user_id),
             CONSTRAINT ck_capacity_package_counts CHECK (
                 ISNULL(total_allowed, 0) >= 0 AND ISNULL(allowed, 0) >= 0 AND ISNULL(used, 0) >= 0
@@ -317,6 +318,17 @@ TABLE_DEFINITIONS = {
             edited_time DATETIME DEFAULT GETDATE()
         )
     """,
+    "product": """
+        CREATE TABLE product (
+            product_id INT IDENTITY(1, 1) PRIMARY KEY,
+            name NVARCHAR(100),
+            price INT,
+            status NVARCHAR(100),
+            image VARCHAR(MAX),
+            created_time DATETIME DEFAULT GETDATE(),
+            edited_time DATETIME DEFAULT GETDATE()
+        )
+    """,
     "payment_log": """
         CREATE TABLE payment_log (
             id INT IDENTITY(1, 1) PRIMARY KEY,
@@ -482,9 +494,9 @@ TABLE_DEFINITIONS = {
 DEFAULT_TABLES: Sequence[str] = (
     'users', 'ins', 'sch', 'ocon', 'con', 'stu', 'setting', 'capacity', 'capacity_package',
     'student_package_access', 'capacity_logs',
-    'quiz_attempt', 'quiz_question_answer', 'scores', 'scl_scores', 'result_state', 'hedayat_fields', 'notifications',
+    'quiz_attempt', 'quiz_question_answer', 'quiz_labels', 'scores', 'scl_scores', 'result_state', 'hedayat_fields', 'notifications',
     'notification_reads', 'payment',
-    'payment_log', 'discounts', 'using_discount', 'tokens', 'comments', 'otp_logs', 'redis_logs', 'quiz_missing_answers',
+    'payment_log', 'product', 'discounts', 'using_discount', 'tokens', 'comments', 'otp_logs', 'redis_logs', 'quiz_missing_answers',
     'api_logs', 'admins', 'admin_logs'
 )
 
@@ -507,6 +519,34 @@ def create_tables(conn: pyodbc.Connection, cursor: pyodbc.Cursor, tables: Iterab
         cursor.execute(ddl)
         conn.commit()
         print(f"[OK] '{table}' table created.")
+
+
+def create_purchase_schema(conn: pyodbc.Connection, cursor: pyodbc.Cursor) -> None:
+    """Install the same constrained purchase schema used by live migrations."""
+    from pathlib import Path
+
+    if _table_exists(cursor, "purchase_order"):
+        required = ("purchase_order_item", "payment_attempt", "payment_verification", "capacity_allocation")
+        missing = [name for name in required if not _table_exists(cursor, name)]
+        if missing:
+            raise RuntimeError(f"Partial purchase schema detected; refusing to alter it: {', '.join(missing)}")
+        print("[SKIP] Purchase schema already exists.")
+        return
+    cursor.execute(
+        """
+        IF NOT EXISTS (
+            SELECT 1 FROM sys.indexes
+            WHERE object_id = OBJECT_ID(N'dbo.capacity') AND name = N'ux_capacity_user_id'
+        )
+            CREATE UNIQUE INDEX [ux_capacity_user_id]
+            ON [dbo].[capacity] ([user_id]) WHERE [user_id] IS NOT NULL
+        """
+    )
+    conn.commit()
+    sql_path = Path(__file__).with_name("migrations") / "2026_12_02_purchase_orders.sql"
+    cursor.execute(sql_path.read_text(encoding="utf-8"))
+    conn.commit()
+    print("[OK] Purchase schema, indexes, constraints and immutable-order triggers created.")
 
 
 def drop_tables(conn: pyodbc.Connection, cursor: pyodbc.Cursor, tables: Iterable[str]) -> None:
@@ -554,10 +594,13 @@ def main() -> None:
     args = parse_args()
     conn = build_connection()
     cursor = conn.cursor()
-    create_tables(conn, cursor, args.tables)
-
-    cursor.close()
-    conn.close()
+    try:
+        create_tables(conn, cursor, args.tables)
+        if {"users", "capacity", "capacity_package"} <= set(args.tables):
+            create_purchase_schema(conn, cursor)
+    finally:
+        cursor.close()
+        conn.close()
 
 
 if __name__ == "__main__":

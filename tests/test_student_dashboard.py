@@ -24,8 +24,7 @@ def test_student_dashboard_includes_scl_scores(monkeypatch):
         student_service,
         "list_quiz_attempts_for_users",
         lambda **_kwargs: [
-            {"user_id": 9324, "quiz_kind": "SCL", "quiz_id": quiz_id, "state": 2}
-            for quiz_id in range(1, 5)
+            {"user_id": 9324, "quiz_kind": "SCL", "quiz_id": quiz_id, "state": 2} for quiz_id in range(1, 5)
         ],
     )
     monkeypatch.setattr(

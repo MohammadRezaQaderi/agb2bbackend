@@ -6,7 +6,6 @@ from typing import Any
 from helper.constants import PACKAGE_DISPLAY_NAMES, PSY_PACKAGE_TITLES
 from helper.psy_reports import REPORT_FILES as PSY_REPORT_FILES
 
-
 REPORT_STATUS_MESSAGES = {
     "ready": "کارنامه آماده دریافت است.",
     "access_denied": "شما به این محصول دسترسی ندارید.",

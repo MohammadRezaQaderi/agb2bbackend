@@ -1,222 +1,291 @@
-"""
-Migrate legacy quiz_answer rows into quiz_attempt and quiz_question_answer.
-
-This script is additive and idempotent:
-- creates the new quiz tables if they do not exist,
-- reads legacy quiz_answer.answers JSON blobs,
-- upserts one quiz_attempt per user/kind/quiz,
-- upserts one quiz_question_answer per attempt/question.
-
-It intentionally keeps the legacy quiz_answer table in place.
-
-Usage:
-    python3 helper/db/migrate_quiz_answers.py --dry-run
-    python3 helper/db/migrate_quiz_answers.py
+"""Guarded, batched legacy quiz backfill for AGB2B_REHEARSAL_COPY only.
+Run from the repository root as helper/db/migrate_quiz_answers.py. Requires already-migrated schema and an offline test app.
+No legacy rows are changed. Existing target rows are verified, never overwritten.
 """
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
-from typing import Any
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import json
+from datetime import datetime
+from itertools import groupby
 
-import pyodbc
+SOURCE_SQL = """
+SELECT user_id, quiz_id, quiz_kind, answers, state, ins_id, con_id,
+       created_time, edited_time
+FROM dbo.quiz_answer
+ORDER BY user_id, UPPER(COALESCE(NULLIF(quiz_kind,''),'AG')), quiz_id
+"""
 
-from config import DB_CONN_STRING
-from helper.db.architecture_migration import (
-    ensure_quiz_attempt_tables,
-    ensure_quiz_package_versioning,
-    table_exists,
-)
+BATCH_SQL = """
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+DECLARE @a TABLE (
+ user_id int NOT NULL, quiz_kind varchar(25) NOT NULL, quiz_id int NOT NULL,
+ state int NOT NULL, owner_user_id int NULL, consultant_user_id int NULL,
+ created_time datetime NULL, edited_time datetime NULL,
+ PRIMARY KEY(user_id,quiz_kind,quiz_id)
+);
+DECLARE @q TABLE (
+ user_id int NOT NULL, quiz_kind varchar(25) NOT NULL, quiz_id int NOT NULL,
+ question_id int NOT NULL, answer_value nvarchar(max) NOT NULL,
+ PRIMARY KEY(user_id,quiz_kind,quiz_id,question_id)
+);
+INSERT INTO @a
+SELECT user_id,quiz_kind,quiz_id,state,owner_user_id,consultant_user_id,
+       CONVERT(datetime, CONVERT(datetime2(6), created_time, 126)),
+       CONVERT(datetime, CONVERT(datetime2(6), edited_time, 126))
+FROM OPENJSON(CAST(? AS nvarchar(max))) WITH (
+ user_id int, quiz_kind varchar(25), quiz_id int, state int,
+ owner_user_id int, consultant_user_id int,
+ created_time nvarchar(40), edited_time nvarchar(40)
+);
+INSERT INTO @q
+SELECT user_id,quiz_kind,quiz_id,question_id,answer_value
+FROM OPENJSON(CAST(? AS nvarchar(max))) WITH (
+ user_id int, quiz_kind varchar(25), quiz_id int, question_id int, answer_value nvarchar(max)
+);
+-- Reject a pre-existing attempt with different metadata or non-legacy version.
+IF EXISTS (
+ SELECT a.user_id,a.quiz_kind,a.quiz_id,a.state,a.owner_user_id,a.consultant_user_id,
+        a.created_time,a.edited_time,'legacy-v1','legacy-v1'
+ FROM @a a JOIN dbo.quiz_attempt t WITH (UPDLOCK,HOLDLOCK)
+ ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
+ EXCEPT
+ SELECT t.user_id,t.quiz_kind,t.quiz_id,t.state,t.owner_user_id,t.consultant_user_id,
+        t.created_time,t.edited_time,t.definition_version,t.scoring_version
+ FROM dbo.quiz_attempt t JOIN @a a
+ ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
+) THROW 51020, 'Existing quiz attempt differs from legacy snapshot.', 1;
+INSERT INTO dbo.quiz_attempt
+ (user_id,quiz_kind,quiz_id,definition_version,scoring_version,state,
+  owner_user_id,consultant_user_id,created_time,edited_time)
+SELECT a.user_id,a.quiz_kind,a.quiz_id,'legacy-v1','legacy-v1',a.state,
+       a.owner_user_id,a.consultant_user_id,a.created_time,a.edited_time
+FROM @a a
+WHERE NOT EXISTS (SELECT 1 FROM dbo.quiz_attempt t WITH (UPDLOCK,HOLDLOCK)
+ WHERE t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id);
+-- Reject conflicting or extra answers rather than overwriting them.
+IF EXISTS (
+ SELECT t.user_id,t.quiz_kind,t.quiz_id,r.question_id,
+        CONVERT(varbinary(max),r.answer_value),r.user_id,r.quiz_kind,r.quiz_id,
+        r.created_time,r.edited_time
+ FROM @a a JOIN dbo.quiz_attempt t
+ ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
+ JOIN dbo.quiz_question_answer r WITH (UPDLOCK,HOLDLOCK) ON r.attempt_id=t.id
+ EXCEPT
+ SELECT q.user_id,q.quiz_kind,q.quiz_id,q.question_id,
+        CONVERT(varbinary(max),q.answer_value),q.user_id,q.quiz_kind,q.quiz_id,
+        a.created_time,a.edited_time
+ FROM @q q JOIN @a a
+ ON a.user_id=q.user_id AND a.quiz_kind=q.quiz_kind AND a.quiz_id=q.quiz_id
+) THROW 51021, 'Existing quiz answer differs from legacy snapshot.', 1;
+INSERT INTO dbo.quiz_question_answer
+ (attempt_id,user_id,quiz_kind,quiz_id,question_id,answer_value,created_time,edited_time)
+SELECT t.id,q.user_id,q.quiz_kind,q.quiz_id,q.question_id,q.answer_value,
+       a.created_time,a.edited_time
+FROM @q q JOIN @a a
+ ON a.user_id=q.user_id AND a.quiz_kind=q.quiz_kind AND a.quiz_id=q.quiz_id
+ JOIN dbo.quiz_attempt t
+ ON t.user_id=q.user_id AND t.quiz_kind=q.quiz_kind AND t.quiz_id=q.quiz_id
+WHERE NOT EXISTS (SELECT 1 FROM dbo.quiz_question_answer r WITH (UPDLOCK,HOLDLOCK)
+ WHERE r.attempt_id=t.id AND r.question_id=q.question_id);
+IF (SELECT COUNT_BIG(*) FROM @a) <> (
+ SELECT COUNT_BIG(*) FROM @a a JOIN dbo.quiz_attempt t
+ ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
+) THROW 51022, 'Batch attempt count mismatch.', 1;
+IF (SELECT COUNT_BIG(*) FROM @q) <> (
+ SELECT COUNT_BIG(*) FROM @a a JOIN dbo.quiz_attempt t
+ ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
+ JOIN dbo.quiz_question_answer r ON r.attempt_id=t.id
+) THROW 51023, 'Batch answer count mismatch.', 1;
+"""
 
 
-def normalize_quiz_kind(value: Any) -> str:
-    return str(value or "AG").upper()
+# Validate the JSON-to-SQL date path on the real server even during dry-run.
+# SQL datetime accepts only millisecond precision directly; datetime2 accepts
+# six fractional digits, then conversion to datetime rounds to the target type.
+DATE_CHECK_SQL = """
+SELECT COUNT_BIG(*),
+       COALESCE(SUM(CONVERT(bigint, CASE WHEN
+         (created_time IS NOT NULL AND TRY_CONVERT(datetime, TRY_CONVERT(datetime2(6), created_time, 126)) IS NULL)
+         OR (edited_time IS NOT NULL AND TRY_CONVERT(datetime, TRY_CONVERT(datetime2(6), edited_time, 126)) IS NULL)
+         THEN 1 ELSE 0 END)), 0)
+FROM OPENJSON(CAST(? AS nvarchar(max))) WITH (
+ created_time nvarchar(40), edited_time nvarchar(40)
+);
+"""
 
 
-def encode_answer_value(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
-def parse_answers(raw: Any) -> dict[int, Any]:
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw) if isinstance(raw, str) else raw
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    if not isinstance(parsed, dict):
-        return {}
-
-    answers: dict[int, Any] = {}
-    for question_id, answer_value in parsed.items():
-        try:
-            answers[int(question_id)] = answer_value
-        except (TypeError, ValueError):
-            continue
-    return answers
-
-
-def get_or_create_attempt(cursor, row, dry_run: bool) -> int | None:
-    if dry_run:
+def encode_datetime(value):
+    if value is None:
         return None
-
-    quiz_kind = normalize_quiz_kind(row.quiz_kind)
-    cursor.execute(
-        """
-        SELECT id
-        FROM quiz_attempt
-        WHERE user_id = ? AND quiz_kind = ? AND quiz_id = ?
-        """,
-        row.user_id,
-        quiz_kind,
-        row.quiz_id,
-    )
-    existing = cursor.fetchone()
-    if existing:
-        if not dry_run:
-            cursor.execute(
-                """
-                UPDATE quiz_attempt
-                SET state = ?, owner_user_id = ?, consultant_user_id = ?, edited_time = ?
-                WHERE id = ?
-                """,
-                row.state,
-                row.ins_id,
-                row.con_id,
-                row.edited_time,
-                existing.id,
-            )
-        return existing.id
-
-    cursor.execute(
-        """
-        INSERT INTO quiz_attempt
-            ([user_id], [quiz_kind], [quiz_id], [definition_version], [scoring_version], [state], [owner_user_id], [consultant_user_id], [created_time], [edited_time])
-        OUTPUT INSERTED.id
-        VALUES (?, ?, ?, 'legacy-v1', 'legacy-v1', ?, ?, ?, ?, ?)
-        """,
-        row.user_id,
-        quiz_kind,
-        row.quiz_id,
-        row.state,
-        row.ins_id,
-        row.con_id,
-        row.created_time,
-        row.edited_time,
-    )
-    return cursor.fetchone()[0]
+    if not isinstance(value, datetime) or value.tzinfo is not None:
+        raise ValueError('Expected a naive SQL datetime or NULL.')
+    return value.isoformat(timespec='microseconds')
 
 
-def upsert_question_answer(cursor, attempt_id: int, row, question_id: int, answer_value: Any, dry_run: bool) -> None:
-    if dry_run:
-        return
-
-    quiz_kind = normalize_quiz_kind(row.quiz_kind)
-    stored_value = encode_answer_value(answer_value)
-    cursor.execute(
-        """
-        SELECT id
-        FROM quiz_question_answer
-        WHERE attempt_id = ? AND question_id = ?
-        """,
-        attempt_id,
-        question_id,
-    )
-    existing = cursor.fetchone()
-    if existing:
-        cursor.execute(
-            """
-            UPDATE quiz_question_answer
-            SET answer_value = ?, edited_time = ?
-            WHERE id = ?
-            """,
-            stored_value,
-            row.edited_time,
-            existing.id,
-        )
-        return
-
-    cursor.execute(
-        """
-        INSERT INTO quiz_question_answer
-            ([attempt_id], [user_id], [quiz_kind], [quiz_id], [question_id], [answer_value], [created_time], [edited_time])
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        attempt_id,
-        row.user_id,
-        quiz_kind,
-        row.quiz_id,
-        question_id,
-        stored_value,
-        row.created_time,
-        row.edited_time,
-    )
+def validate_dates(cur, rows):
+    # Read-only validation, before any destination data can be committed.
+    checked = 0
+    for start in range(0, len(rows), 1000):
+        chunk = rows[start:start+1000]
+        data = [dict(created_time=encode_datetime(r.created_time),
+                     edited_time=encode_datetime(r.edited_time)) for r in chunk]
+        count, invalid = cur.execute(DATE_CHECK_SQL, json.dumps(data)).fetchone()
+        if count != len(chunk) or invalid:
+            raise RuntimeError(f'Date conversion check failed at source offset {start}: rows={count}, invalid={invalid}')
+        checked += count
+    print(f'DATE_CONVERSION_CHECK_OK rows={checked}', flush=True)
 
 
-def migrate(dry_run: bool) -> None:
-    conn = pyodbc.connect(DB_CONN_STRING)
-    cursor = conn.cursor()
+def key(row):
+    if row.user_id is None or row.quiz_id is None or row.state is None:
+        raise ValueError('Null required legacy key/state.')
+    kind = str(row.quiz_kind or 'AG').upper()
+    if len(kind) > 25 or not kind.isascii():
+        raise ValueError('Unsupported quiz kind.')
+    return row.user_id, kind, row.quiz_id
+
+
+def parse(raw):
+    if raw is None or raw == '':
+        return {}
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError('Unexpected non-object legacy answers.')
+    result = {}
+    for k, v in value.items():
+        q = int(k)
+        if q in result or not -(2**31) <= q < 2**31:
+            raise ValueError('Duplicate normalized or out-of-range question ID.')
+        result[q] = json.dumps(v, ensure_ascii=False, allow_nan=False)
+    return result
+
+
+def scan(rows):
+    """Select only identical duplicate snapshots, fail before any write otherwise."""
+    seen = set()
+    for k, group in groupby(rows, key):
+        if k in seen:
+            raise ValueError('Source ordering differs from normalized keys.')
+        seen.add(k)
+        group = list(group)
+        r = group[0]
+        a = parse(r.answers)
+        meta = (r.state,r.ins_id,r.con_id,r.created_time,r.edited_time)
+        for other in group[1:]:
+            if (other.state,other.ins_id,other.con_id,other.created_time,other.edited_time) != meta or parse(other.answers) != a:
+                raise ValueError('Non-identical duplicate quiz snapshots; no automatic resolution.')
+        yield k, r, a, len(group)
+
+
+def payload(groups):
+    attempts, answers = [], []
+    for (uid,kind,qid),r,values,_ in groups:
+        base = dict(user_id=uid,quiz_kind=kind,quiz_id=qid)
+        attempts.append(dict(base,state=r.state,owner_user_id=r.ins_id,
+            consultant_user_id=r.con_id,created_time=encode_datetime(r.created_time),edited_time=encode_datetime(r.edited_time)))
+        answers.extend(dict(base,question_id=q,answer_value=v) for q,v in values.items())
+    return (json.dumps(attempts, ensure_ascii=False, allow_nan=False),
+            json.dumps(answers, ensure_ascii=False, allow_nan=False))
+
+
+def target_counts(cur):
+    return tuple(int(v) for v in cur.execute('SELECT (SELECT COUNT_BIG(*) FROM dbo.quiz_attempt), (SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer)').fetchone())
+
+
+def run(args):
+    import pyodbc
+
+    from config import DB_CONN_STRING
+    conn = pyodbc.connect(DB_CONN_STRING, autocommit=False)
+    cur = conn.cursor()
     try:
-        if not table_exists(cursor, "quiz_answer"):
-            print("SKIP: legacy quiz_answer table does not exist")
+        target = os.environ.get('AG_DB_DATABASE', '')
+        if target != 'AGB2B_REHEARSAL_COPY' or cur.execute('SELECT DB_NAME()').fetchone()[0] != target:
+            raise RuntimeError('STOP: explicitly configured AGB2B_REHEARSAL_COPY target required.')
+        if cur.execute('SELECT compatibility_level FROM sys.databases WHERE database_id=DB_ID()').fetchone()[0] < 130:
+            raise RuntimeError('OPENJSON requires compatibility level >= 130.')
+        for table,index in [('quiz_attempt','ux_quiz_attempt_user_kind_quiz'),('quiz_question_answer','ux_quiz_question_answer_attempt_question')]:
+            if not cur.execute('SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(?) AND name=? AND is_unique=1 AND is_disabled=0', 'dbo.'+table,index).fetchone():
+                raise RuntimeError('Required unique index missing: '+index)
+        if cur.execute('SELECT COUNT_BIG(*) FROM dbo.quiz_answer q LEFT JOIN dbo.users u ON u.user_id=q.user_id WHERE u.user_id IS NULL').fetchone()[0]:
+            raise RuntimeError('Legacy user reference missing.')
+        before=target_counts(cur)
+        print('target_before=',before,flush=True)
+        # Same bounded-by-source read as original migration; do not retain parsed
+        # answer maps for the entire database at once.
+        rows=cur.execute(SOURCE_SQL).fetchall()
+        conn.rollback()
+        source=attempts=questions=skipped=duplicates=0
+        for k,r,a,n in scan(rows):
+            source+=n; duplicates+=n-1
+            if not a:
+                skipped+=n; continue
+            attempts+=1; questions+=len(a)
+        print(f'source={source} duplicate_excess={duplicates} skipped={skipped} expected_attempts={attempts} expected_answers={questions}',flush=True)
+        if args.expected_attempts is not None and (attempts,questions)!=(args.expected_attempts,args.expected_answers):
+            raise RuntimeError('Source counts differ from approved preflight.')
+        if args.expected_skipped is not None and (skipped!=args.expected_skipped or duplicates!=args.expected_duplicates):
+            raise RuntimeError('Source skip/duplicate counts differ from approved preflight.')
+        if before[0]>attempts or before[1]>questions:
+            raise RuntimeError('Target already exceeds approved source counts.')
+        validate_dates(cur, rows)
+        conn.rollback()
+        if args.dry_run:
+            print('DRY_RUN_COMPLETE; no data written',flush=True)
             return
-
-        ensure_quiz_attempt_tables(conn, cursor, dry_run)
-        ensure_quiz_package_versioning(conn, cursor, dry_run)
-        if dry_run:
-            print("DRY RUN: table creation checked; no quiz data will be written")
-
-        cursor.execute(
-            """
-            SELECT user_id, quiz_id, quiz_kind, answers, state, ins_id, con_id, created_time, edited_time
-            FROM quiz_answer
-            WHERE user_id IS NOT NULL AND quiz_id IS NOT NULL
-            ORDER BY user_id, quiz_kind, quiz_id
-            """
-        )
-        rows = cursor.fetchall()
-
-        attempts = 0
-        question_answers = 0
-        for row in rows:
-            answers = parse_answers(row.answers)
-            if not answers:
-                continue
-
-            attempt_id = get_or_create_attempt(cursor, row, dry_run)
-            attempts += 1
-            if attempt_id is None:
-                question_answers += len(answers)
-                continue
-
-            for question_id, answer_value in answers.items():
-                upsert_question_answer(cursor, attempt_id, row, question_id, answer_value, dry_run)
-                question_answers += 1
-
-        if dry_run:
-            conn.rollback()
-            print(f"DRY RUN: would migrate attempts={attempts}, question_answers={question_answers}")
-        else:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE')
+        batch=[]; done_a=done_q=0
+        def flush():
+            nonlocal done_a,done_q
+            if not batch: return
+            cur.execute(BATCH_SQL,*payload(batch))
+            while cur.nextset():
+                pass
             conn.commit()
-            print(f"APPLIED: migrated attempts={attempts}, question_answers={question_answers}")
-    except Exception:
+            done_a+=len(batch); done_q+=sum(len(g[2]) for g in batch)
+            batch.clear()
+            print(f'COMMITTED attempts={done_a}/{attempts} answers={done_q}/{questions}',flush=True)
+        for group in scan(rows):
+            if not group[2]: continue
+            batch.append(group)
+            if len(batch)>=args.batch_size: flush()
+        flush()
+        after=target_counts(cur)
+        if after!=(attempts,questions):
+            raise RuntimeError(f'Final target count mismatch: {after}')
+        print(f'BACKFILL_COMPLETE attempts={after[0]} answers={after[1]}',flush=True)
+    except BaseException:
         conn.rollback()
         raise
     finally:
-        cursor.close()
+        conn.rollback()
+        cur.close()
         conn.close()
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Migrate quiz_answer blobs to quiz_attempt/question rows.")
-    parser.add_argument("--dry-run", action="store_true", help="Print intended actions without writing quiz data.")
-    return parser.parse_args()
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    mode=p.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--dry-run',action='store_true')
+    mode.add_argument('--apply',action='store_true')
+    p.add_argument('--expected-attempts',type=int)
+    p.add_argument('--expected-answers',type=int)
+    p.add_argument('--expected-skipped',type=int)
+    p.add_argument('--expected-duplicates',type=int)
+    p.add_argument('--batch-size',type=int,default=100)
+    args=p.parse_args()
+    expected = (args.expected_attempts,args.expected_answers,args.expected_skipped,args.expected_duplicates)
+    if (args.apply or any(v is not None for v in expected)) and any(v is None or v < 0 for v in expected):
+        p.error('Apply requires all four nonnegative counts from reviewed dry-run.')
+    if not 1<=args.batch_size<=500: p.error('batch size must be 1..500')
+    run(args)
 
-
-if __name__ == "__main__":
-    args = parse_args()
-    migrate(dry_run=args.dry_run)
+if __name__=='__main__':
+    main()

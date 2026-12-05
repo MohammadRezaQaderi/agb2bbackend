@@ -15,20 +15,39 @@ from helper.office.word_helper import load_xml_file, remove_labeled_texts, repai
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 TEMPLATES = Path(__file__).resolve().parents[1] / "report_templates" / "scl"
-ADVICE = ("addictionadvice", "bodyadvice", "Sleepadvice", "Wagefutureadvice", "Mobileadvice", "studyadvice",
-          "Anxadvice", "Depadvice", "Ocdadvice", "Motadvice", "Confadvice", "Trumaadvice", "Adhdadvice",
-          "Familyadvice", "Interadvice", "Idealadvice")
+ADVICE = (
+    "addictionadvice",
+    "bodyadvice",
+    "Sleepadvice",
+    "Wagefutureadvice",
+    "Mobileadvice",
+    "studyadvice",
+    "Anxadvice",
+    "Depadvice",
+    "Ocdadvice",
+    "Motadvice",
+    "Confadvice",
+    "Trumaadvice",
+    "Adhdadvice",
+    "Familyadvice",
+    "Interadvice",
+    "Idealadvice",
+)
 OUTLINE = ("top", "left", "bottom")
 LIGHT, STRIPE_SIZE = "E5E7EB", 24
 
 needs_templates = pytest.mark.skipif(
-    not all((TEMPLATES / f"Report{n}.docx").is_file() for n in (3, 4)), reason="needs the SCL templates",
+    not all((TEMPLATES / f"Report{n}.docx").is_file() for n in (3, 4)),
+    reason="needs the SCL templates",
 )
 
 
 def _soffice() -> str | None:
-    for candidate in (os.environ.get("AG_LIBREOFFICE_PATH"), shutil.which("soffice"),
-                      "/opt/libreoffice26.8/program/soffice"):
+    for candidate in (
+        os.environ.get("AG_LIBREOFFICE_PATH"),
+        shutil.which("soffice"),
+        "/opt/libreoffice26.8/program/soffice",
+    ):
         if candidate and Path(candidate).is_file():
             return candidate
     return None
@@ -72,15 +91,15 @@ def _borders(cell) -> dict[str, tuple[int, str]]:
 def _content_boxes(tree) -> list:
     """Cells with a thin light outline and a thick coloured stripe (stored as ``right`` in these RTL tables)."""
     return [
-        cell for cell in tree.getroot().iter(f"{W}tc")
+        cell
+        for cell in tree.getroot().iter(f"{W}tc")
         if all(_borders(cell).get(edge) == (6, LIGHT) for edge in OUTLINE)
         and _borders(cell).get("right", (0, ""))[0] >= STRIPE_SIZE
     ]
 
 
 def _cells_with_blocks_missing(tree) -> list:
-    return [cell for cell in tree.getroot().iter(f"{W}tc")
-            if not _blocks(cell) or _blocks(cell)[-1].tag != f"{W}p"]
+    return [cell for cell in tree.getroot().iter(f"{W}tc") if not _blocks(cell) or _blocks(cell)[-1].tag != f"{W}p"]
 
 
 @needs_templates
@@ -110,8 +129,11 @@ def test_filtered_boxes_keep_borders_and_content(report, boxes, level, tmp_path)
 @needs_templates
 def test_tables_outside_the_boxes_are_untouched(tmp_path):
     tree = _filter(3, _template(3, tmp_path), 3)
-    tables = [t for t in tree.getroot().find(f"{W}body").iterchildren(f"{W}tbl")
-              if not any(_blocks(c) == [] or _blocks(c)[-1].tag != f"{W}p" for c in t.iter(f"{W}tc"))]
+    tables = [
+        t
+        for t in tree.getroot().find(f"{W}body").iterchildren(f"{W}tbl")
+        if not any(_blocks(c) == [] or _blocks(c)[-1].tag != f"{W}p" for c in t.iter(f"{W}tc"))
+    ]
     before = [etree.tostring(table) for table in tables]
     assert len(before) > 50
     repair_level_callouts(tree)
@@ -119,15 +141,30 @@ def test_tables_outside_the_boxes_are_untouched(tmp_path):
 
 
 def _convert(docx: Path, kind: str) -> Path:
-    subprocess.run([_soffice(), f"-env:UserInstallation={(docx.parent / 'profile').as_uri()}", "--headless",
-                    "--convert-to", kind, "--outdir", str(docx.parent), str(docx)],
-                   check=True, capture_output=True, timeout=240)
+    subprocess.run(
+        [
+            _soffice(),
+            f"-env:UserInstallation={(docx.parent / 'profile').as_uri()}",
+            "--headless",
+            "--convert-to",
+            kind,
+            "--outdir",
+            str(docx.parent),
+            str(docx),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=240,
+    )
     return docx.with_suffix(f".{kind}")
 
 
 def _lost_boxes(tree, docx: Path) -> list[str]:
     """Boxes whose text is not in a cell with the box's stripe colour after LibreOffice's import."""
-    style, text = "{urn:oasis:names:tc:opendocument:xmlns:style:1.0}", "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+    style, text = (
+        "{urn:oasis:names:tc:opendocument:xmlns:style:1.0}",
+        "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}",
+    )
     table = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
     with zipfile.ZipFile(_convert(docx, "odt")) as odt:
         content = etree.fromstring(odt.read("content.xml"))
@@ -170,7 +207,12 @@ def test_report3_generator_repairs_its_boxes(tmp_path, monkeypatch):
     monkeypatch.setattr(word_helper, "convert_docx_to_pdf", lambda docx, pdf: shutil.copyfile(docx, output))
     (tmp_path / "work").mkdir()
     word_helper.generate_third_report_documents(
-        tmp_path / "work", {}, "0", [], [], dict.fromkeys(tokens, "نمونه"),
+        tmp_path / "work",
+        {},
+        "0",
+        [],
+        [],
+        dict.fromkeys(tokens, "نمونه"),
         needed=sorted(label for label in labels if label.endswith("3")),
         unneeded=sorted(label for label in labels if not label.endswith("3")),
         roadmap_images=dict.fromkeys(("surface", "psych", "root"), roadmap),
@@ -185,11 +227,18 @@ def test_report4_generator_repairs_its_boxes(tmp_path, monkeypatch):
     counts = scl_psshi.bookmark_scl_object
     order = list(scl_psshi.PSYCH_FACTOR_TO_CHALLENGE)
     scl_psshi.generate_study_skills_report_documents(
-        template_path=TEMPLATES / "Report4.docx", user_directory=tmp_path / "work", student_name="نمونه",
-        consultant_name="نمونه", institute_name="نمونه", phone="0", logo_path=None,
+        template_path=TEMPLATES / "Report4.docx",
+        user_directory=tmp_path / "work",
+        student_name="نمونه",
+        consultant_name="نمونه",
+        institute_name="نمونه",
+        phone="0",
+        logo_path=None,
         labels={skill: counts[skill]["count"] * 1.5 for skill in scl_psshi.PSSHI_SKILLS},
-        psychological_order=order, psychological_scores={name: 3 - i / 2 for i, name in enumerate(order)},
-        output_docx_name="Report4.docx", output_pdf_name="Report4.pdf",
+        psychological_order=order,
+        psychological_scores={name: 3 - i / 2 for i, name in enumerate(order)},
+        output_docx_name="Report4.docx",
+        output_pdf_name="Report4.pdf",
     )
     _assert_valid_boxes(output, 8)
 
@@ -204,13 +253,17 @@ def _assert_valid_boxes(docx: Path, count: int) -> None:
 def _box(paragraphs: int, color: str) -> str:
     """A fabricated box as filtering leaves it: hollow callouts around bulleted text."""
     border = "".join(f'<w:{edge} w:val="single" w:sz="6" w:space="0" w:color="{LIGHT}"/>' for edge in OUTLINE)
-    hollow = ('<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>'
-              '<w:tr><w:tc><w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr></w:tc></w:tr></w:tbl>')
+    hollow = (
+        '<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>'
+        '<w:tr><w:tc><w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr></w:tc></w:tr></w:tbl>'
+    )
     text = "".join(f"<w:p><w:r><w:t>• مورد نمونه {index}</w:t></w:r></w:p>" for index in range(paragraphs))
-    return ('<w:tbl><w:tblPr><w:bidiVisual/><w:tblW w:w="10200" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
-            '<w:tblGrid><w:gridCol w:w="10200"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="10200" w:type="dxa"/>'
-            f'<w:tcBorders>{border}<w:right w:val="single" w:sz="36" w:space="0" w:color="{color}"/></w:tcBorders></w:tcPr>'
-            f"{hollow}{text}{hollow}</w:tc></w:tr></w:tbl><w:p/>")
+    return (
+        '<w:tbl><w:tblPr><w:bidiVisual/><w:tblW w:w="10200" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+        '<w:tblGrid><w:gridCol w:w="10200"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="10200" w:type="dxa"/>'
+        f'<w:tcBorders>{border}<w:right w:val="single" w:sz="36" w:space="0" w:color="{color}"/></w:tcBorders></w:tcPr>'
+        f"{hollow}{text}{hollow}</w:tc></w:tr></w:tbl><w:p/>"
+    )
 
 
 @needs_templates
@@ -236,7 +289,9 @@ def test_stripe_is_drawn_for_short_and_page_spanning_boxes(paragraphs, pages, tm
     for path in sorted(tmp_path.glob("page*.png")):
         red, green, blue = Image.open(path).convert("RGB").split()
         mask = ImageChops.multiply(red.point(lambda v: 255 * (v > 200)), green.point(lambda v: 255 * (v < 90)))
-        box = ImageChops.multiply(mask, blue.point(lambda v: 255 * (v < 90))).crop((0, 70, red.width // 4, 780)).getbbox()
+        box = (
+            ImageChops.multiply(mask, blue.point(lambda v: 255 * (v < 90))).crop((0, 70, red.width // 4, 780)).getbbox()
+        )
         if box:
             stripes.append(box)
     assert len(stripes) >= pages

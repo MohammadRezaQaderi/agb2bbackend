@@ -7,7 +7,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from helper.db.sqlalchemy.engine import get_engine
 
-
 SessionLocal = sessionmaker(
     autoflush=False,
     autocommit=False,

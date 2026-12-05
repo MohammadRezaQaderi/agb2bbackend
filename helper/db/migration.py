@@ -9,20 +9,21 @@ if __name__ == "__main__":
         "Legacy rebuild migration is disabled. See helper/db/README.md for the supported workflow."
     )
 
-import pyodbc
 import json
 import os
-from cryptography.fernet import Fernet, InvalidToken
 from typing import Optional, Sequence
+
+import pyodbc
+from cryptography.fernet import Fernet, InvalidToken
 
 try:
     from config import (
-        DB_DRIVER,
-        DB_SERVER,
         DB_DATABASE,
-        DB_UID,
+        DB_DRIVER,
         DB_PWD,
+        DB_SERVER,
         DB_TRUST_CERT,
+        DB_UID,
         PASSWORD_SECRET_KEY,
     )
 except ImportError:
