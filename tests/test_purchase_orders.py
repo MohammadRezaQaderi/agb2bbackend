@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.dialects import mssql
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
@@ -13,7 +14,6 @@ from helper.db.sqlalchemy.models import (
     CapacityPackage,
     Institute,
     OwnerConsultant,
-    PaymentAttempt,
     PaymentVerification,
     PurchaseOrder,
     PurchaseOrderItem,
@@ -620,6 +620,13 @@ def test_unverified_failure_is_not_persisted(session):
         purchase_orders.record_verified_payment_failure(session, failed_evidence(order, attempt, verified=False))
     assert attempt.state == "initialized"
     assert session.execute(select(func.count()).select_from(PaymentVerification)).scalar_one() == 0
+
+
+def test_verified_payment_predicate_compiles_for_sqlserver_bit():
+    statement = select(PaymentVerification.id).where(purchase_orders.verified_payment_predicate())
+    sql = str(statement.compile(dialect=mssql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "payment_verification.verified = 1" in sql
+    assert " IS 1" not in sql.upper()
 
 
 def test_duplicate_verified_callback_is_idempotent_and_cannot_double_allocate(session):
