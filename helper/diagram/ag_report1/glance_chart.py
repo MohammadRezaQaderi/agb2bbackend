@@ -20,6 +20,7 @@
 """
 import math
 from html import escape
+
 from .neo_overall_chart import NEO_FACTOR_COLORS
 
 INK, MUTED, LINE = "#1F2340", "#6B7096", "#E4E6F0"

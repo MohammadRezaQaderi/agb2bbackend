@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
-import re
 from typing import Any, Callable, Mapping
 
 import arabic_reshaper
@@ -17,7 +17,6 @@ from .glance_chart import render_glance_chart
 from .holland_chart import render_holland_chart
 from .neo_overall_chart import render_neo_overall_chart
 from .test_tube_chart import GARDNER_COLORS, render_test_tube_chart
-
 
 GARDNER_SCALES = (
     ("Visual_spatial", "تصویری-فضایی"),

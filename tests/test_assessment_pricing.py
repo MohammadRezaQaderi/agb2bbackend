@@ -25,7 +25,6 @@ from services.payment_foundation import (
     transition_order,
 )
 
-
 EXPECTED = {
     "نمای هوش": {10: 260000, 20: 220000, 50: 180000, 100: 160000},
     "نمای اضطراب": {10: 250000, 20: 210000, 50: 170000, 100: 140000},
@@ -82,23 +81,34 @@ def test_catalog_exposes_approved_iq_mapping_and_unavailable_parent_prices():
 def test_catalog_exposes_server_owned_legacy_ag_scl_price_tiers():
     catalog = public_price_catalog()
     assert catalog["legacy_packages"]["AG"]["prices_toman"] == {
-        10: 1600000, 20: 2900000, 50: 5800000, 100: 9600000,
+        10: 1600000,
+        20: 2900000,
+        50: 5800000,
+        100: 9600000,
     }
     assert catalog["legacy_packages"]["SCL"]["prices_toman"] == catalog["legacy_packages"]["AG"]["prices_toman"]
 
 
 def test_purchase_cart_quote_combines_legacy_and_psy_server_prices():
-    quote = quote_purchase_cart([
-        {"category": "AG", "product_id": "AG", "quantity": 20},
-        {"category": "SCL", "product_id": "SCL", "quantity": 10},
-        {"category": "PSY", "product_id": "PSY_ANX", "quantity": 50},
-        {"category": "PSY", "product_id": "PSY_EQ_IQ", "quantity": 10},
-    ])
+    quote = quote_purchase_cart(
+        [
+            {"category": "AG", "product_id": "AG", "quantity": 20},
+            {"category": "SCL", "product_id": "SCL", "quantity": 10},
+            {"category": "PSY", "product_id": "PSY_ANX", "quantity": 50},
+            {"category": "PSY", "product_id": "PSY_EQ_IQ", "quantity": 10},
+        ]
+    )
     assert [line["key"] for line in quote["items"]] == [
-        "AG", "SCL", "PSY:PSY_ANX", "PSY:PSY_EQ_IQ",
+        "AG",
+        "SCL",
+        "PSY:PSY_ANX",
+        "PSY:PSY_EQ_IQ",
     ]
     assert [line["line_total_toman"] for line in quote["items"]] == [
-        2900000, 1600000, 8500000, 2600000,
+        2900000,
+        1600000,
+        8500000,
+        2600000,
     ]
     assert quote["total_amount_toman"] == 15600000
     assert quote["currency"] == "IRT"
@@ -106,29 +116,36 @@ def test_purchase_cart_quote_combines_legacy_and_psy_server_prices():
 
 
 def test_owner_screenshot_example_matches_backend_catalog_and_mixed_quote():
-    quote = quote_purchase_cart([
-        {"category": "PSY", "product_id": "PSY_EQ_IQ", "quantity": 50},
-        {"category": "AG", "product_id": "AG", "quantity": 20},
-        {"category": "PSY", "product_id": "PSY_GARDNER", "quantity": 10},
-    ])
+    quote = quote_purchase_cart(
+        [
+            {"category": "PSY", "product_id": "PSY_EQ_IQ", "quantity": 50},
+            {"category": "AG", "product_id": "AG", "quantity": 20},
+            {"category": "PSY", "product_id": "PSY_GARDNER", "quantity": 10},
+        ]
+    )
     assert [line["line_total_toman"] for line in quote["items"]] == [
-        9000000, 2900000, 2800000,
+        9000000,
+        2900000,
+        2800000,
     ]
     assert quote["total_amount_toman"] == 14700000
     assert quote["currency"] == "IRT"
     assert quote["payment_enabled"] is False
 
 
-@pytest.mark.parametrize("items", [
-    [],
-    [{"category": "AG", "product_id": "SCL", "quantity": 10}],
-    [{"category": "AG", "product_id": "AG", "quantity": 101}],
+@pytest.mark.parametrize(
+    "items",
     [
-        {"category": "PSY", "product_id": "PSY_ANX", "quantity": 10},
-        {"category": "PSY", "product_id": "PSY_ANX", "quantity": 20},
+        [],
+        [{"category": "AG", "product_id": "SCL", "quantity": 10}],
+        [{"category": "AG", "product_id": "AG", "quantity": 101}],
+        [
+            {"category": "PSY", "product_id": "PSY_ANX", "quantity": 10},
+            {"category": "PSY", "product_id": "PSY_ANX", "quantity": 20},
+        ],
+        [{"category": "PSY", "product_id": None, "assessment_name": "نمای رابطه با والدین", "quantity": 10}],
     ],
-    [{"category": "PSY", "product_id": None, "assessment_name": "نمای رابطه با والدین", "quantity": 10}],
-])
+)
 def test_purchase_cart_rejects_invalid_duplicate_or_unavailable_lines(items):
     with pytest.raises((ValueError, ProductUnavailableError)):
         quote_purchase_cart(items)
@@ -229,7 +246,9 @@ def test_cart_quote_action_is_registered_as_authenticated_select(monkeypatch):
     payload = response.json()
     quote = payload["response"]["data"]
     assert [line["line_total_toman"] for line in quote["items"]] == [
-        9000000, 2900000, 2800000,
+        9000000,
+        2900000,
+        2800000,
     ]
     assert quote["total_amount_toman"] == 14700000
     assert quote["currency"] == "IRT"

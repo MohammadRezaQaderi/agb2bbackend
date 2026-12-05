@@ -14,8 +14,8 @@ from typing import Mapping
 from lxml import etree
 from PIL import Image
 
-from helper.diagram.scl_report4 import chart_radar
 from helper.diagram.scl_report3.report import _register_bundled_iran_font, _shape_svg_text
+from helper.diagram.scl_report4 import chart_radar
 from helper.office.report_logo import replace_organization_logo
 from helper.office.template_media import TemplateMedia
 from helper.office.word_helper import (
@@ -27,7 +27,6 @@ from helper.office.word_helper import (
     zip_word_folder,
 )
 from quiz_packages.scl.legacy_v1.scoring import bookmark_scl_object
-
 
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"

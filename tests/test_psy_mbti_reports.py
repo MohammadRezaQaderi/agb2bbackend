@@ -28,20 +28,26 @@ def test_exact_ties_go_to_i_n_f_p():
 
 
 def _context(labels):
-    return PsyReportContext("PSY_MBTI", PsyStudent("دانش‌آموز آزمون", "دهم"),
-                            PsyAttempt(labels, datetime(2026, 11, 20)))
+    return PsyReportContext("PSY_MBTI", PsyStudent("دانش‌آموز آزمون", "دهم"), PsyAttempt(labels, datetime(2026, 11, 20)))
 
 
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
-@pytest.mark.parametrize("labels", [
-    _labels(), _labels(e=5, i=30, s=25, n=2, t=25, f=3, j=28, p=2), _labels(e=17, i=17, s=14, n=14),
-])
+@pytest.mark.parametrize(
+    "labels",
+    [
+        _labels(),
+        _labels(e=5, i=30, s=25, n=2, t=25, f=3, j=28, p=2),
+        _labels(e=17, i=17, s=14, n=14),
+    ],
+)
 def test_templates_fill_with_one_type_and_four_preferences(tmp_path, labels):
     scores = mbti.score(labels)
     for plan in mbti.build_plans(_context(labels)):

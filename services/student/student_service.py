@@ -26,6 +26,7 @@ from helper.db.sqlalchemy.queries.students import (
     update_user_password,
 )
 from helper.password_helper import encrypt_password
+from helper.psy_catalog import build_psy_catalog
 from helper.quiz import answer_store
 from helper.quiz.quiz_data_extractor import (
     get_last_question_id,
@@ -34,7 +35,6 @@ from helper.quiz.quiz_data_extractor import (
     get_quiz_table_info,
 )
 from helper.quiz_metadata import get_quiz_name
-from helper.psy_catalog import build_psy_catalog
 from helper.report_catalog import build_student_report_catalog
 from helper.service_errors import service_exception_error_logging
 from helper.tracking import get_tracking_code

@@ -1,26 +1,29 @@
-import os
-import time
-import redis
+import io
 import json
 import logging
+import os
 import sys
-import io
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import List, Tuple, Dict, Any
+from typing import Any, Dict, List, Tuple
+
+import redis
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from helper.diagram import bar, bidirection, gauge, bidirection_two_side, horizontal, scatter, tube
-from helper.diagram.ag_report1 import build_chart_data, render_report_media
-from helper.diagram.ag_report2 import render_report_media as render_report2_media
-from helper.diagram.ag_report2.report import MEDIA_TARGETS as REPORT2_MEDIA_TARGETS
-from helper.diagram.ag_report2.report import BRANCHES as REPORT2_BRANCHES
-from helper.diagram.ag_report2.report import BRANCH_COLORS as REPORT2_BRANCH_COLORS
-from helper.diagram.ag_report2.report import branch_id_for as report2_branch_id
-from helper.diagram.ag_report2.report import persianize_text as persianize_report2_text
+from config import (
+    DEFAULT_REPORT_LOGO_PATH,
+    INS_PIC_DIR,
+    REDIS_DB,
+    REDIS_HOST,
+    REDIS_PASSWORD,
+    REDIS_PORT,
+    REDIS_QUEUE_NAME,
+    REPORTS_DIR,
+)
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.quiz import list_attempts_for_user_kind
 from helper.db.sqlalchemy.queries.quiz_labels import get_quiz_labels, upsert_quiz_labels
@@ -33,17 +36,16 @@ from helper.db.sqlalchemy.queries.scheduler_reports import (
     upsert_scl_score,
     upsert_score,
 )
-from helper.quiz.runtime_provider import resolve_attempt_runtime
+from helper.diagram import bar, bidirection, bidirection_two_side, gauge, horizontal, scatter, tube
+from helper.diagram.ag_report1 import build_chart_data, render_report_media
+from helper.diagram.ag_report2 import render_report_media as render_report2_media
+from helper.diagram.ag_report2.report import BRANCH_COLORS as REPORT2_BRANCH_COLORS
+from helper.diagram.ag_report2.report import BRANCHES as REPORT2_BRANCHES
+from helper.diagram.ag_report2.report import MEDIA_TARGETS as REPORT2_MEDIA_TARGETS
+from helper.diagram.ag_report2.report import branch_id_for as report2_branch_id
+from helper.diagram.ag_report2.report import persianize_text as persianize_report2_text
+from helper.diagram.scl_report3.report import order_r3_layer_factor_ids
 from helper.office.excel_helper import compute_brain_info
-from quiz_packages.ag.legacy_v1.reports import *
-from quiz_packages.scl.legacy_v1.report_bookmarks import CALC_DATA, COLOR_TAGS, USER_TAGS_INFO
-from quiz_packages.scl.legacy_v1.reports import get_interfast_value, get_report_text
-from quiz_packages.scl.legacy_v1.scoring import bookmark_scl_object
-from helper.office.word_helper import (
-    generate_first_report_documents,
-    generate_second_report_documents,
-    require_libreoffice,
-)
 from helper.office.scl_reports import (
     SCL_REPORT3_HIDDEN_MARKER_REPLACEMENTS,
     make_scl_report_context,
@@ -52,17 +54,16 @@ from helper.office.scl_reports import (
     select_scl_report3_media,
     select_scl_score_image_name,
 )
-from helper.diagram.scl_report3.report import order_r3_layer_factor_ids
-from config import (
-    DEFAULT_REPORT_LOGO_PATH,
-    REPORTS_DIR,
-    INS_PIC_DIR,
-    REDIS_QUEUE_NAME,
-    REDIS_HOST,
-    REDIS_PORT,
-    REDIS_PASSWORD,
-    REDIS_DB,
+from helper.office.word_helper import (
+    generate_first_report_documents,
+    generate_second_report_documents,
+    require_libreoffice,
 )
+from helper.quiz.runtime_provider import resolve_attempt_runtime
+from quiz_packages.ag.legacy_v1.reports import *
+from quiz_packages.scl.legacy_v1.report_bookmarks import CALC_DATA, COLOR_TAGS, USER_TAGS_INFO
+from quiz_packages.scl.legacy_v1.reports import get_interfast_value, get_report_text
+from quiz_packages.scl.legacy_v1.scoring import bookmark_scl_object
 
 # Logging configuration
 utf8_stream = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace", line_buffering=True)
@@ -1170,7 +1171,6 @@ class AGReportScheduler:
 
     def _handle_psy_labels(self, user_id: str, runtime_provider=None) -> None:
         """Compute and persist PSY labels, then render the package reports if it has any."""
-        from helper.quiz import answer_store
         from helper.psy_reports import (
             PsyAttempt,
             PsyReportContext,
@@ -1180,6 +1180,7 @@ class AGReportScheduler:
             history_attempts,
             render_psy_reports,
         )
+        from helper.quiz import answer_store
 
         if runtime_provider is None:
             raise ValueError("PSY runtime provider is required")

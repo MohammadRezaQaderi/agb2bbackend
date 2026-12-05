@@ -57,8 +57,10 @@ def _context(raw, history=()):
 def _paragraph_texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
 @pytest.mark.parametrize("raw", [_raw(16, 0, 30, 45, 30), _raw(60, 28, 95, 140, 70), _raw(80, 37, 150, 225, 150)])

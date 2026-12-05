@@ -1,11 +1,10 @@
 """Provider for versioned quiz definitions stored in Python modules."""
 
-from copy import deepcopy
 from collections.abc import Sequence
+from copy import deepcopy
 from typing import Any
 
 from helper.quiz_engine.registry import normalize_package_name
-
 
 QuizData = dict[str, Any]
 PRIVATE_QUESTION_FIELDS = frozenset({"question_answer"})

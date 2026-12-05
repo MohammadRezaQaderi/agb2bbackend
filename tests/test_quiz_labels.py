@@ -131,13 +131,18 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
         scoring_version="v1",
     )
     runtime.score_user.return_value = ({"pen.worry": 10}, [3, 4])
-    report_scheduler = scheduler_module.AGReportScheduler.__new__(
-        scheduler_module.AGReportScheduler
-    )
+    report_scheduler = scheduler_module.AGReportScheduler.__new__(scheduler_module.AGReportScheduler)
     report_scheduler._log_error = Mock()
-    report_scheduler._get_student_info = Mock(return_value=(
-        {"education_level": "دهم", "education_field": "ریاضی"}, "دانش‌آموز", "0912", "", "", None,
-    ))
+    report_scheduler._get_student_info = Mock(
+        return_value=(
+            {"education_level": "دهم", "education_field": "ریاضی"},
+            "دانش‌آموز",
+            "0912",
+            "",
+            "",
+            None,
+        )
+    )
     report_scheduler._create_report_directory = Mock(return_value="/tmp/reports/0912")
 
     report_scheduler._handle_psy_labels("10", runtime)

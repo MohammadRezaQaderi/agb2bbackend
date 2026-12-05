@@ -32,7 +32,6 @@ from services.purchase_orders import (
     verified_payment_predicate,
 )
 
-
 MELLAT_REDIRECT_HOSTS = {"mellat": {"bpm.shaparak.ir"}}
 
 

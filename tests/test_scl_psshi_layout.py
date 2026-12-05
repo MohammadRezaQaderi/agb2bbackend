@@ -11,7 +11,6 @@ from helper.office.scl_psshi import (
 )
 from helper.office.word_helper import stabilize_tables_after_page_breaks
 
-
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 
@@ -45,9 +44,9 @@ def test_psshi_banner_table_precedes_separator_and_content_table():
     assert len(tables) == 14
     assert ["".join(node.itertext()) for node in tree.iter(f"{{{W}}}t")] == original_text
     for index, title in enumerate(PSSHI_SECTION_TITLES):
-        lead, content = tables[index * 2:index * 2 + 2]
+        lead, content = tables[index * 2 : index * 2 + 2]
         assert lead.tag == content.tag == f"{{{W}}}tbl"
-        separator_nodes = children[children.index(lead) + 1:children.index(content)]
+        separator_nodes = children[children.index(lead) + 1 : children.index(content)]
         assert separator_nodes and all(node.tag == f"{{{W}}}p" for node in separator_nodes)
         assert "".join(lead.itertext()) == title + "two-column introduction"
         assert "".join(content.itertext()) == "selected advice"
@@ -193,7 +192,7 @@ def test_psshi_windows_template_picture_legend_is_verified_and_preserved(tmp_pat
     tree.getroot().append(body)
 
     assert not tree.getroot().xpath(
-        './/mc:AlternateContent',
+        ".//mc:AlternateContent",
         namespaces={"mc": "http://schemas.openxmlformats.org/markup-compatibility/2006"},
     )
     original = etree.tostring(tree)

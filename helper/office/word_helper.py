@@ -11,12 +11,10 @@ import zipfile
 from pathlib import Path
 from typing import Iterable, List, Mapping, Sequence, Tuple
 
-import config
 from lxml import etree
 from PIL import Image, ImageOps
 
-from helper.office.report_logo import replace_organization_logo
-from helper.office.template_media import TemplateMedia
+import config
 from config import (
     REPORT1_TEMPLATE_PATH,
     REPORT2_TEMPLATE_PATH,
@@ -24,6 +22,8 @@ from config import (
     REPORT5_TEMPLATE_PATH,
     REPORT6_TEMPLATE_PATH,
 )
+from helper.office.report_logo import replace_organization_logo
+from helper.office.template_media import TemplateMedia
 
 # Template locations (config-driven)
 REPORT1_TEMPLATE = Path(REPORT1_TEMPLATE_PATH)
@@ -1553,9 +1553,8 @@ def generate_forth_report_documents(
     """Generate official SCL Report4: the PSSHI study-skills DOCX and PDF."""
     try:
         # Import locally because the focused PSSHI adapter reuses these Word helpers.
-        from helper.office.scl_psshi import generate_study_skills_report_documents
-
         import config
+        from helper.office.scl_psshi import generate_study_skills_report_documents
 
         identity = {
             "#name": user_report_info.get("#name", user_report_info.get("studentname", "")),

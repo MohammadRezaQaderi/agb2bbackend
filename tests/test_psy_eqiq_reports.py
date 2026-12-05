@@ -11,8 +11,11 @@ from quiz_packages.psy.scoring import score_answers
 
 RANGES = subscale_ranges("PSY_EQ_IQ")
 PACKAGE = load_packages().PACKAGES["PSY_EQ_IQ"]
-RAVEN_IDS = [q["question_id"] for q in PACKAGE["scoring_questions"]
-             if any(s == "raven.eqiq" for c in q["answers"].values() for s, _ in c)]
+RAVEN_IDS = [
+    q["question_id"]
+    for q in PACKAGE["scoring_questions"]
+    if any(s == "raven.eqiq" for c in q["answers"].values() for s, _ in c)
+]
 
 
 def _labels(eq_share=0.5, correct=36):
@@ -21,9 +24,21 @@ def _labels(eq_share=0.5, correct=36):
     return labels
 
 
-@pytest.mark.parametrize("correct, iq, level", [(36, 100, 3), (30, 90, 3), (29, 88, 2), (24, 80, 2),
-                                                 (23, 78, 1), (42, 110, 4), (48, 120, 4), (54, 130, 5),
-                                                 (0, 40, 1), (60, 140, 5)])
+@pytest.mark.parametrize(
+    "correct, iq, level",
+    [
+        (36, 100, 3),
+        (30, 90, 3),
+        (29, 88, 2),
+        (24, 80, 2),
+        (23, 78, 1),
+        (42, 110, 4),
+        (48, 120, 4),
+        (54, 130, 5),
+        (0, 40, 1),
+        (60, 140, 5),
+    ],
+)
 def test_provisional_iq_and_levels(correct, iq, level):
     scores = eqiq.score(_labels(correct=correct))
     assert (scores.iq, scores.raven_level) == (iq, level)
@@ -50,14 +65,18 @@ def test_wrong_and_unanswered_come_from_raven_answers():
 
 
 def _context(labels, answers=None):
-    return PsyReportContext("PSY_EQ_IQ", PsyStudent("دانش‌آموز آزمون"), PsyAttempt(labels, datetime(2026, 11, 20), answers))
+    return PsyReportContext(
+        "PSY_EQ_IQ", PsyStudent("دانش‌آموز آزمون"), PsyAttempt(labels, datetime(2026, 11, 20), answers)
+    )
 
 
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
 @pytest.mark.parametrize("share, correct", [(0.1, 10), (0.6, 36), (0.95, 58)])
