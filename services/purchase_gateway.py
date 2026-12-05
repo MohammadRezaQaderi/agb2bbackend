@@ -29,6 +29,7 @@ from services.purchase_orders import (
     finalize_verified_payment_with_retry,
     get_purchase_order,
     record_payment_initialization,
+    verified_payment_predicate,
 )
 
 
@@ -169,7 +170,7 @@ def process_mellat_callback(
                     PaymentVerification.provider == "mellat",
                     PaymentVerification.provider_reference == str(sale_reference_id or ""),
                     PaymentVerification.outcome == "succeeded",
-                    PaymentVerification.verified.is_(True),
+                    verified_payment_predicate(),
                 )
             ).scalars().first()
             return {
