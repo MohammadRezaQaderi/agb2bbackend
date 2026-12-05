@@ -17,7 +17,6 @@ from helper.office.word_helper import (
     repair_level_callouts,
 )
 
-
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 NS = f'xmlns:w="{W}"'
 MARKER = "در صورت مشاهده نشانه‌های خطر فوری"
