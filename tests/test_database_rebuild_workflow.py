@@ -124,6 +124,14 @@ def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exce
     }
 
 
+def test_sqlserver_max_column_signatures_match_declared_schema():
+    manifest = rebuild_database.fresh_schema_column_manifest()
+    assert manifest["stu"]["access"] == ("nvarchar", "max", True)
+    assert rebuild_database.physical_column_signature("nvarchar", -1, 0, 0, True) == manifest["stu"]["access"]
+    assert rebuild_database.physical_column_signature("varchar", -1, 0, 0, True) == ("varchar", "max", True)
+    assert rebuild_database.physical_column_signature("nvarchar", 100, 0, 0, False) == ("nvarchar", "50", False)
+
+
 def test_grant_audit_verifier_requires_exactly_one_increment_per_purchaser_package():
     before = {(7, "PSY_ANX", 1): 2, (7, "PSY_DEP", None): 1}
     after = dict(before)
