@@ -54,6 +54,154 @@ def column_exists(cursor: Any, table_name: str, column_name: str) -> bool:
     return cursor.fetchone() is not None
 
 
+def validate_required_value_preflight(
+    table_name: str,
+    column_name: str,
+    null_count: int,
+    recoverable_null_count: int = 0,
+    source_conflict_count: int = 0,
+) -> int:
+    """Return unresolved NULL rows, rejecting values without a reviewed source."""
+    if source_conflict_count:
+        raise RuntimeError(
+            f"STOP: dbo.{table_name}.{column_name} has {int(source_conflict_count)} user(s) with conflicting "
+            "legacy mirror values; stop for manual review."
+        )
+    unresolved = max(0, int(null_count) - int(recoverable_null_count))
+    if unresolved:
+        raise RuntimeError(
+            f"STOP: dbo.{table_name}.{column_name} has {unresolved} NULL row(s) without a safe legacy value; "
+            "stop for manual review."
+        )
+    return unresolved
+
+
+def validate_existing_package_name_values(null_count: int, blank_count: int) -> None:
+    invalid_count = int(null_count) + int(blank_count)
+    if invalid_count:
+        raise RuntimeError(
+            f"STOP: dbo.setting.package_name has {invalid_count} pre-existing NULL or blank value(s); "
+            "the package cannot be inferred safely. Stop for manual review."
+        )
+
+
+def preflight_required_values(cursor: Any) -> None:
+    """Check required columns before migration writes, allowing only known role-mirror recovery."""
+    if table_exists(cursor, "users"):
+        target_bytes = {"phone": 24, "password": 510}
+        for column_name in ("phone", "password"):
+            if not column_exists(cursor, "users", column_name):
+                continue
+            null_count = scalar(cursor, f"SELECT COUNT_BIG(*) FROM dbo.users WHERE {quote_name(column_name)} IS NULL")
+            oversized_count = scalar(
+                cursor,
+                f"SELECT COUNT_BIG(*) FROM dbo.users WHERE {quote_name(column_name)} IS NOT NULL "
+                f"AND DATALENGTH(CONVERT(nvarchar(max), {quote_name(column_name)})) > {target_bytes[column_name]}",
+            )
+            if oversized_count:
+                raise RuntimeError(
+                    f"STOP: dbo.users.{column_name} has {oversized_count} value(s) that exceed the canonical "
+                    "column width; stop for manual review before normalization."
+                )
+            recoverable_sources = []
+            union_sources = []
+            oversized_source_count = 0
+            for role_table in ("ins", "sch", "ocon", "wCon", "con", "stu"):
+                if (
+                    not table_exists(cursor, role_table)
+                    or not column_exists(cursor, role_table, "user_id")
+                    or not column_exists(cursor, role_table, column_name)
+                ):
+                    continue
+                recoverable_sources.append(
+                    f"EXISTS (SELECT 1 FROM dbo.{quote_name(role_table)} r "
+                    f"WHERE r.user_id=u.user_id AND r.{quote_name(column_name)} IS NOT NULL "
+                    f"AND LTRIM(RTRIM(r.{quote_name(column_name)})) <> N'' "
+                    f"AND DATALENGTH(CONVERT(nvarchar(max),r.{quote_name(column_name)})) <= "
+                    f"{target_bytes[column_name]})"
+                )
+                union_sources.append(
+                    f"SELECT r.user_id, CONVERT(varbinary(1024), CONVERT(nvarchar(512),r.{quote_name(column_name)})) AS source_value "
+                    f"FROM dbo.{quote_name(role_table)} r WHERE r.{quote_name(column_name)} IS NOT NULL "
+                    f"AND LTRIM(RTRIM(r.{quote_name(column_name)})) <> N'' "
+                    f"AND DATALENGTH(CONVERT(nvarchar(max),r.{quote_name(column_name)})) <= "
+                    f"{target_bytes[column_name]}"
+                )
+                oversized_source_count += scalar(
+                    cursor,
+                    f"""SELECT COUNT_BIG(*) FROM dbo.users u
+                        JOIN dbo.{quote_name(role_table)} r ON r.user_id=u.user_id
+                        WHERE (u.{quote_name(column_name)} IS NULL OR LTRIM(RTRIM(u.{quote_name(column_name)}))=N'')
+                          AND r.{quote_name(column_name)} IS NOT NULL
+                          AND LTRIM(RTRIM(r.{quote_name(column_name)})) <> N''
+                          AND DATALENGTH(CONVERT(nvarchar(max),r.{quote_name(column_name)})) > {target_bytes[column_name]}""",
+                )
+            if oversized_source_count:
+                raise RuntimeError(
+                    f"STOP: dbo.users.{column_name} has {oversized_source_count} oversized legacy mirror "
+                    "value(s); stop for manual review before copying."
+                )
+            recoverable_predicate = " OR ".join(recoverable_sources) or "1=0"
+            recoverable_count = scalar(
+                cursor,
+                f"SELECT COUNT_BIG(*) FROM dbo.users u WHERE u.{quote_name(column_name)} IS NULL "
+                f"AND ({recoverable_predicate})",
+            )
+            conflicts = 0
+            if union_sources:
+                conflicts = scalar(
+                    cursor,
+                    f"""SELECT COUNT_BIG(*) FROM (
+                           SELECT u.user_id FROM dbo.users u
+                           JOIN ({" UNION ALL ".join(union_sources)}) source_values ON source_values.user_id=u.user_id
+                           WHERE (u.{quote_name(column_name)} IS NULL OR LTRIM(RTRIM(u.{quote_name(column_name)}))=N'')
+                           GROUP BY u.user_id HAVING COUNT(DISTINCT source_values.source_value)>1
+                       ) conflicts""",
+                )
+            validate_required_value_preflight("users", column_name, null_count, recoverable_count, conflicts)
+
+    if table_exists(cursor, "setting") and column_exists(cursor, "setting", "package_name"):
+        null_count = scalar(cursor, "SELECT COUNT_BIG(*) FROM dbo.setting WHERE package_name IS NULL")
+        blank_count = scalar(
+            cursor,
+            "SELECT COUNT_BIG(*) FROM dbo.setting WHERE package_name IS NOT NULL AND LTRIM(RTRIM(package_name)) = ''",
+        )
+        validate_existing_package_name_values(null_count, blank_count)
+        lossy_count = scalar(
+            cursor,
+            """SELECT COUNT_BIG(*) FROM dbo.setting
+               WHERE package_name IS NOT NULL AND (
+                   DATALENGTH(CONVERT(varchar(max), package_name)) > 25
+                   OR CONVERT(nvarchar(max), CONVERT(varchar(25), package_name)) <> CONVERT(nvarchar(max), package_name)
+               )""",
+        )
+        if lossy_count:
+            raise RuntimeError(
+                f"STOP: dbo.setting.package_name has {lossy_count} value(s) that cannot be represented by "
+                "the canonical VARCHAR(25) column without loss. Stop for manual review."
+            )
+
+
+def normalize_required_column(
+    conn: Any, cursor: Any, table_name: str, column_name: str, definition: str, dry_run: bool
+) -> None:
+    if not table_exists(cursor, table_name) or not column_exists(cursor, table_name, column_name):
+        return
+    if not dry_run:
+        null_count = scalar(
+            cursor,
+            f"SELECT COUNT_BIG(*) FROM dbo.{quote_name(table_name)} WHERE {quote_name(column_name)} IS NULL",
+        )
+        validate_required_value_preflight(table_name, column_name, null_count)
+    run_sql(
+        conn,
+        cursor,
+        f"ALTER TABLE {quote_name(table_name)} ALTER COLUMN {quote_name(column_name)} {definition}",
+        dry_run,
+        f"normalize {table_name}.{column_name} nullability",
+    )
+
+
 def object_exists(cursor: Any, object_name: str) -> bool:
     cursor.execute("SELECT 1 FROM sys.objects WHERE name = ?", object_name)
     return cursor.fetchone() is not None
@@ -276,6 +424,9 @@ def remove_role_identity_mirrors(conn: Any, cursor: Any, dry_run: bool) -> None:
                 dry_run,
                 f"backfill users.password from {table_name}.password where missing",
             )
+
+    normalize_required_column(conn, cursor, "users", "phone", "NVARCHAR(12) NOT NULL", dry_run)
+    normalize_required_column(conn, cursor, "users", "password", "NVARCHAR(255) NOT NULL", dry_run)
 
     for table_name in role_tables:
         drop_column_if_exists(conn, cursor, table_name, "password", dry_run)
@@ -608,17 +759,30 @@ def ensure_quiz_package_versioning(conn: Any, cursor: Any, dry_run: bool) -> Non
     if table_exists(cursor, "setting"):
         setting_had_package_name = column_exists(cursor, "setting", "package_name")
         ensure_column(conn, cursor, "setting", "package_name", "VARCHAR(25) NULL", dry_run)
-        run_sql(
-            conn,
-            cursor,
-            """
-            UPDATE setting
-            SET package_name = 'AG', edited_time = GETDATE()
-            WHERE package_name IS NULL OR LTRIM(RTRIM(package_name)) = ''
-            """,
-            dry_run,
-            "backfill setting.package_name as AG",
-        )
+        if not setting_had_package_name:
+            run_sql(
+                conn,
+                cursor,
+                """
+                UPDATE setting
+                SET package_name = 'AG', edited_time = GETDATE()
+                WHERE package_name IS NULL OR LTRIM(RTRIM(package_name)) = ''
+                """,
+                dry_run,
+                "backfill new setting.package_name as AG",
+            )
+        if setting_had_package_name:
+            normalize_required_column(conn, cursor, "setting", "package_name", "VARCHAR(25) NOT NULL", dry_run)
+        elif dry_run:
+            run_sql(
+                conn,
+                cursor,
+                "ALTER TABLE [setting] ALTER COLUMN [package_name] VARCHAR(25) NOT NULL",
+                True,
+                "normalize setting.package_name nullability after safe legacy backfill",
+            )
+        else:
+            normalize_required_column(conn, cursor, "setting", "package_name", "VARCHAR(25) NOT NULL", dry_run)
 
         duplicate_sql = (
             """
@@ -876,6 +1040,7 @@ def run_migration(
         from helper.db.rebuild_guards import verify_rebuild_connection
 
         verify_rebuild_connection(conn)
+        preflight_required_values(cursor)
         rename_table_if_needed(conn, cursor, "wCon", "ocon", dry_run)
         rename_table_if_needed(conn, cursor, "redis_log", "redis_logs", dry_run)
         rename_table_if_needed(conn, cursor, "discount", "discounts", dry_run)

@@ -5,7 +5,9 @@ import re
 from pathlib import Path
 
 import pytest
+from sqlalchemy import UnicodeText
 
+from helper.db import architecture_migration
 from helper.db import rebuild_database
 from helper.db.capacity_repair import (
     PACKAGE_REPAIR_MAP,
@@ -18,7 +20,7 @@ from helper.db.capacity_repair import (
 from helper.db.db_creator import DEFAULT_TABLES, TABLE_DEFINITIONS
 from helper.db.live_migration import MIGRATIONS
 from helper.db.rebuild_guards import verify_rebuild_connection
-from helper.db.sqlalchemy.models import Base
+from helper.db.sqlalchemy.models import Base, Student
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,6 +31,9 @@ def test_rebuild_order_and_purchase_schema_marker_are_stable():
         "2026_12_05_grant_psy_capacity_to_sch"
     )
     assert len(migration_names) == len(set(migration_names))
+    rebuild_source = (ROOT / "helper/db/rebuild_database.py").read_text(encoding="utf-8")
+    assert "ensure_product_schema(conn)\n        purchase_schema(conn)" in rebuild_source
+    assert rebuild_database.PRODUCT in rebuild_source
 
 
 def test_rebuild_requires_exact_nonproduction_target():
@@ -114,8 +119,8 @@ def test_purchase_schema_manifest_captures_types_and_nullability_from_canonical_
 def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exceptions():
     manifest = rebuild_database.fresh_schema_column_manifest()
     assert set(manifest) == set(DEFAULT_TABLES)
-    assert manifest["stu"]["is_archived"] == ("bit", None, False)
-    assert manifest["payment"]["price"] == ("int", None, True)
+    assert manifest["stu"]["is_archived"] == ("bit", None, False, False)
+    assert manifest["payment"]["price"] == ("int", None, True, False)
     assert rebuild_database.LEGACY_SCHEMA_EXCEPTIONS == {
         "quiz_answer",
         "capacity_old",
@@ -126,10 +131,86 @@ def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exce
 
 def test_sqlserver_max_column_signatures_match_declared_schema():
     manifest = rebuild_database.fresh_schema_column_manifest()
-    assert manifest["stu"]["access"] == ("varchar", "max", True)
-    assert rebuild_database.physical_column_signature("varchar", -1, 0, 0, True) == manifest["stu"]["access"]
+    assert manifest["stu"]["access"] == ("nvarchar", "max", True, False)
+    assert rebuild_database.physical_column_signature("nvarchar", -1, 0, 0, True) == manifest["stu"]["access"][:3]
     assert rebuild_database.physical_column_signature("nvarchar", -1, 0, 0, True) == ("nvarchar", "max", True)
     assert rebuild_database.physical_column_signature("nvarchar", 100, 0, 0, False) == ("nvarchar", "50", False)
+    assert isinstance(Student.__table__.c.access.type, UnicodeText)
+
+
+def test_fresh_identity_columns_match_the_supplied_sqlserver_catalog():
+    manifest = rebuild_database.fresh_schema_column_manifest()
+    physical_identity_columns = {
+        ("ins", "ins_id"),
+        ("sch", "sch_id"),
+        ("ocon", "ocon_id"),
+        ("con", "con_id"),
+        ("stu", "stu_id"),
+        ("result_state", "result_state_id"),
+    }
+    for table, column in physical_identity_columns:
+        # Catalog evidence reports int, is_nullable=0, is_identity=1.
+        assert manifest[table][column] == ("int", None, False, True)
+        assert (
+            rebuild_database.physical_creator_column_signature("int", 4, 10, 0, False, True) == manifest[table][column]
+        )
+        assert (
+            rebuild_database.physical_creator_column_signature("int", 4, 10, 0, False, False) != manifest[table][column]
+        )
+        assert not Base.metadata.tables[table].c[column].nullable
+        assert Base.metadata.tables[table].c[column].identity is not None
+
+
+def test_product_schema_uses_canonical_empty_table_ddl_and_preserves_existing_rows():
+    from helper.db.db_creator import TABLE_DEFINITIONS
+
+    ddl = rebuild_database.product_table_ddl()
+    assert (
+        ddl.replace("CREATE TABLE [dbo].[product]", "CREATE TABLE product", 1) == TABLE_DEFINITIONS["product"].strip()
+    )
+    assert "INSERT" not in ddl.upper()
+    assert "product_id INT IDENTITY(1, 1) PRIMARY KEY" in ddl
+
+
+def test_required_user_nulls_are_recoverable_only_from_nonempty_legacy_mirrors():
+    assert architecture_migration.validate_required_value_preflight("users", "phone", 2, 2) == 0
+    assert architecture_migration.validate_required_value_preflight("users", "password", 1, 1) == 0
+    with pytest.raises(RuntimeError, match="without a safe legacy value"):
+        architecture_migration.validate_required_value_preflight("users", "password", 2, 1)
+    with pytest.raises(RuntimeError, match="conflicting legacy mirror values"):
+        architecture_migration.validate_required_value_preflight("users", "phone", 1, 1, 1)
+
+
+def test_existing_setting_null_or_blank_package_names_stop_without_defaulting():
+    architecture_migration.validate_existing_package_name_values(0, 0)
+    with pytest.raises(RuntimeError, match="cannot be inferred safely"):
+        architecture_migration.validate_existing_package_name_values(1, 0)
+    with pytest.raises(RuntimeError, match="cannot be inferred safely"):
+        architecture_migration.validate_existing_package_name_values(0, 2)
+
+
+def test_required_fields_retain_nonnull_creator_contract():
+    manifest = rebuild_database.fresh_schema_column_manifest()
+    assert manifest["users"]["phone"] == ("nvarchar", "12", False, False)
+    assert manifest["users"]["password"] == ("nvarchar", "255", False, False)
+    assert manifest["setting"]["package_name"] == ("varchar", "25", False, False)
+
+
+def test_phone_and_setting_uniqueness_gaps_remain_fail_closed():
+    assert not rebuild_database.validate_index_definition(None, keys=("phone",), filter_expression="phone IS NOT NULL")
+    assert not rebuild_database.validate_index_definition(
+        None, keys=("user_id", "package_name", "quiz_id"), filter_expression=""
+    )
+    assert rebuild_database.validate_index_definition(
+        {
+            "unique": True,
+            "enabled": True,
+            "filter": "phoneisnotnull",
+            "keys": ((1, "phone"),),
+        },
+        keys=("phone",),
+        filter_expression="phone IS NOT NULL",
+    )
 
 
 def test_grant_audit_verifier_requires_exactly_one_increment_per_purchaser_package():

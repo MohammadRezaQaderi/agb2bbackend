@@ -31,7 +31,7 @@ TABLE_DEFINITIONS = {
     """,
     "ins": """
         CREATE TABLE ins (
-            ins_id INT IDENTITY(1, 1),
+            ins_id INT IDENTITY(1, 1) NOT NULL,
             user_id INT PRIMARY KEY,
             name NVARCHAR(100),
             logo VARCHAR(MAX),
@@ -43,7 +43,7 @@ TABLE_DEFINITIONS = {
     """,
     "sch": """
         CREATE TABLE sch (
-            sch_id INT IDENTITY(1, 1),
+            sch_id INT IDENTITY(1, 1) NOT NULL,
             user_id INT PRIMARY KEY,
             name NVARCHAR(100),
             logo VARCHAR(MAX),
@@ -55,7 +55,7 @@ TABLE_DEFINITIONS = {
     """,
     "ocon": """
         CREATE TABLE ocon (
-            ocon_id INT IDENTITY(1, 1),
+            ocon_id INT IDENTITY(1, 1) NOT NULL,
             user_id INT PRIMARY KEY,
             first_name NVARCHAR(50),
             last_name NVARCHAR(50),
@@ -69,7 +69,7 @@ TABLE_DEFINITIONS = {
     """,
     "con": """
         CREATE TABLE con (
-            con_id INT IDENTITY(1, 1),
+            con_id INT IDENTITY(1, 1) NOT NULL,
             user_id INT PRIMARY KEY,
             first_name NVARCHAR(50),
             last_name NVARCHAR(50),
@@ -84,13 +84,13 @@ TABLE_DEFINITIONS = {
     """,
     "stu": """
         CREATE TABLE stu (
-            stu_id INT IDENTITY(1, 1),
+            stu_id INT IDENTITY(1, 1) NOT NULL,
             user_id INT PRIMARY KEY,
             first_name NVARCHAR(50),
             last_name NVARCHAR(50),
             sex INT,
             city NVARCHAR(100),
-            access VARCHAR(MAX) DEFAULT '{}',
+            access NVARCHAR(MAX) DEFAULT '{}',
             comment NVARCHAR(MAX),
             birth_date NVARCHAR(4),
             education_level NVARCHAR(10),
@@ -246,7 +246,7 @@ TABLE_DEFINITIONS = {
     """,
     "result_state": """
         CREATE TABLE result_state (
-            result_state_id INT IDENTITY(1, 1),
+            result_state_id INT IDENTITY(1, 1) NOT NULL,
             user_id INT PRIMARY KEY,
             t_state NVARCHAR(100),
             r_state NVARCHAR(100),

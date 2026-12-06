@@ -46,6 +46,7 @@ LIVE_MARKERS = (
 GRANTS = ("2026_12_04_grant_psy_capacity_to_ins_ocon", "2026_12_05_grant_psy_capacity_to_sch")
 REPAIR = "2026_12_05_repair_reviewed_capacity_duplicates"
 PAYMENT = "2026_12_05_create_purchase_order_schema"
+PRODUCT = "2026_12_06_create_legacy_product_table"
 COMPLETE = "2026_12_05_rehearsal_rebuild_complete"
 STARTED = "2026_12_06_rehearsal_rebuild_started"
 CAPACITY_EVIDENCE_TABLE = "rebuild_capacity_evidence"
@@ -258,6 +259,69 @@ def purchase_schema(conn):
     execute_batch(conn, add_marker_before_commit(sql, PAYMENT))
 
 
+def product_table_ddl():
+    from helper.db.db_creator import TABLE_DEFINITIONS
+
+    ddl = TABLE_DEFINITIONS["product"].strip()
+    require(
+        re.match(r"CREATE\s+TABLE\s+product\s*\(", ddl, re.I) is not None,
+        "Canonical product table DDL has an unexpected form.",
+    )
+    return re.sub(r"CREATE\s+TABLE\s+product\b", "CREATE TABLE [dbo].[product]", ddl, count=1, flags=re.I)
+
+
+def verify_product_schema(cur):
+    require(exists(cur, "product"), "Canonical dbo.product table is missing.")
+    expected = fresh_schema_column_manifest()["product"]
+    rows = cur.execute(
+        """SELECT c.name,TYPE_NAME(c.user_type_id),c.max_length,c.precision,c.scale,c.is_nullable,c.is_identity
+           FROM sys.columns c WHERE c.object_id=OBJECT_ID(N'dbo.product')"""
+    ).fetchall()
+    actual = {
+        str(name).casefold(): physical_creator_column_signature(
+            type_name, max_length, precision, scale, nullable, identity
+        )
+        for name, type_name, max_length, precision, scale, nullable, identity in rows
+    }
+    require(actual == expected, f"dbo.product differs from canonical db_creator schema: {actual}")
+    primary_key = cur.execute(
+        """SELECT c.name,i.is_disabled FROM sys.key_constraints k
+           JOIN sys.index_columns ic ON ic.object_id=k.parent_object_id AND ic.index_id=k.unique_index_id
+           JOIN sys.indexes i ON i.object_id=k.parent_object_id AND i.index_id=k.unique_index_id
+           JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
+           WHERE k.parent_object_id=OBJECT_ID(N'dbo.product') AND k.type='PK' AND ic.key_ordinal>0
+           ORDER BY ic.key_ordinal"""
+    ).fetchall()
+    require(
+        tuple(str(row[0]).casefold() for row in primary_key) == ("product_id",)
+        and not any(bool(row[1]) for row in primary_key),
+        "dbo.product primary key differs from the canonical db_creator schema.",
+    )
+
+
+def ensure_product_schema(conn):
+    cur = conn.cursor()
+    applied = PRODUCT in markers(cur)
+    product_exists = exists(cur, "product")
+    if applied:
+        require(product_exists, "Product migration marker exists but dbo.product is missing.")
+        verify_product_schema(cur)
+        return
+    if product_exists:
+        # Preserve populated historical product data; only accept canonical structure.
+        verify_product_schema(cur)
+        execute_batch(
+            conn,
+            f"BEGIN TRANSACTION; INSERT INTO dbo.schema_migrations(name) VALUES (N'{PRODUCT}'); COMMIT TRANSACTION;",
+        )
+        return
+    ddl = product_table_ddl()
+    execute_batch(
+        conn,
+        f"BEGIN TRANSACTION; {ddl}; INSERT INTO dbo.schema_migrations(name) VALUES (N'{PRODUCT}'); COMMIT TRANSACTION;",
+    )
+
+
 def balance_snapshot(cur):
     # Preserve aggregate allowed/used for all existing packages, including
     # duplicates. Do not assume their previous total_allowed was correct.
@@ -360,7 +424,11 @@ def purchase_column_manifest(sql):
                 col, type_name, size, nullability = match.groups()
                 if type_name.casefold() == "datetime2" and size is None:
                     size = "7"
-                columns[col.casefold()] = (type_name.casefold(), normalize_declared_size(size), nullability.casefold() == "null")
+                columns[col.casefold()] = (
+                    type_name.casefold(),
+                    normalize_declared_size(size),
+                    nullability.casefold() == "null",
+                )
         manifest[table.casefold()] = columns
     return manifest
 
@@ -489,10 +557,16 @@ def fresh_schema_column_manifest():
                 continue
             name, bare_name, type_name, size = parsed.groups()
             column_name = name or bare_name
-            nullable = not bool(re.search(r"\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b", line, re.I))
+            is_identity = bool(re.search(r"\bIDENTITY\s*\(", line, re.I))
+            nullable = not bool(re.search(r"\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b", line, re.I) or is_identity)
             if type_name.casefold() == "datetime2" and size is None:
                 size = "7"
-            columns[column_name.casefold()] = (type_name.casefold(), normalize_declared_size(size), nullable)
+            columns[column_name.casefold()] = (
+                type_name.casefold(),
+                normalize_declared_size(size),
+                nullable,
+                is_identity,
+            )
         require(columns, f"Fresh schema DDL for {table} has no parsed columns.")
         manifest[table.casefold()] = columns
     return manifest
@@ -517,6 +591,10 @@ def physical_column_signature(type_name, max_length, precision, scale, nullable)
     return type_name, size, bool(nullable)
 
 
+def physical_creator_column_signature(type_name, max_length, precision, scale, nullable, is_identity):
+    return (*physical_column_signature(type_name, max_length, precision, scale, nullable), bool(is_identity))
+
+
 def verify_fresh_schema_parity(cur):
     manifest = fresh_schema_column_manifest()
     actual_tables = {
@@ -534,13 +612,16 @@ def verify_fresh_schema_parity(cur):
     require(not extras, f"Unexpected migrated tables outside documented legacy exceptions: {sorted(extras)}")
     for table, expected_columns in manifest.items():
         rows = cur.execute(
-            """SELECT c.name, TYPE_NAME(c.user_type_id), c.max_length, c.precision, c.scale, c.is_nullable
+            """SELECT c.name, TYPE_NAME(c.user_type_id), c.max_length, c.precision, c.scale, c.is_nullable,
+                      c.is_identity
                FROM sys.columns c WHERE c.object_id=OBJECT_ID(?)""",
             "dbo." + table,
         ).fetchall()
         actual_columns = {
-            str(name).casefold(): physical_column_signature(type_name, max_length, precision, scale, nullable)
-            for name, type_name, max_length, precision, scale, nullable in rows
+            str(name).casefold(): physical_creator_column_signature(
+                type_name, max_length, precision, scale, nullable, identity
+            )
+            for name, type_name, max_length, precision, scale, nullable, identity in rows
         }
         unexpected_columns = set(actual_columns) - set(expected_columns)
         if table not in LEGACY_SCHEMA_EXCEPTIONS:
@@ -728,7 +809,7 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
     cur = conn.cursor()
     if require_capacity_evidence is None:
         require_capacity_evidence = require_complete
-    expected_markers = set(LIVE_MARKERS + GRANTS + (REPAIR, PAYMENT, STARTED))
+    expected_markers = set(LIVE_MARKERS + GRANTS + (REPAIR, PRODUCT, PAYMENT, STARTED))
     if require_complete:
         expected_markers.add(COMPLETE)
     require(markers(cur) == expected_markers, "Migration markers differ from the exact completed rebuild set.")
@@ -788,6 +869,22 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
             filter_expression="user_id IS NOT NULL AND package_name IS NOT NULL",
         ),
         "Capacity package index definition differs from the required filtered unique key.",
+    )
+    require(
+        validate_index_definition(
+            index_definition(cur, "users", "ux_users_phone"),
+            keys=("phone",),
+            filter_expression="phone IS NOT NULL",
+        ),
+        "Users phone uniqueness is missing; review duplicate phones before completing the rebuild.",
+    )
+    require(
+        validate_index_definition(
+            index_definition(cur, "setting", "ux_setting_user_package_quiz"),
+            keys=("user_id", "package_name", "quiz_id"),
+            filter_expression="",
+        ),
+        "Setting uniqueness is missing; review duplicate settings before completing the rebuild.",
     )
     expected_triggers = {
         "trg_purchase_order_item_immutable": "purchase_order_item",
@@ -919,6 +1016,7 @@ def main():
             and all(v == (0, 0) for k, v in observed.items() if k not in expected),
             "Capacity aggregate changed beyond the approved grants; stop.",
         )
+        ensure_product_schema(conn)
         purchase_schema(conn)
         conn.close()
         run_script(args.expected_server, "migrate_quiz_answers.py", "--dry-run", *options(counts))

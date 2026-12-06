@@ -36,11 +36,24 @@ python helper/db/rebuild_database.py --apply --target-database AGB2B_REHEARSAL_C
 ```
 
 The runner applies Architecture, Live grants, reviewed capacity duplicate
-repair, purchase schema and the batched quiz backfill. Each stage stops the
+repair, canonical empty `dbo.product` creation, purchase schema and the batched quiz backfill. Product DDL is taken from `db_creator.py`; when the table is absent it is created empty in a transaction with its own migration marker. An existing product table is preserved and must match the canonical schema. No product rows are invented and historical payment rows are untouched. Each stage stops the
 sequence on failure. Durable markers and final row, reference and balance
 checks are verified. A partial failed run is not automatically replayed;
 inspect markers, committed quiz batches and the independent rehearsal backup
 before recovery.
+
+Architecture preflight checks nullable legacy credentials before writes. A
+NULL `users.phone` or `users.password` is recoverable only when a nonempty
+value within the canonical width exists in that user's legacy role mirror,
+and the mirrors do not disagree; the migration copies that value and then
+enforces `NOT NULL`. An unrecoverable or conflicting NULL stops for manual
+review without inventing credentials. If `setting.package_name` already
+exists, any NULL or blank value stops for review; the migration only assigns
+`AG` when adding that package column to an older schema that did not have it.
+It then enforces `NOT NULL`. Duplicate phone or setting keys are not deleted
+or rewritten. Architecture skips the corresponding unique index when legacy
+duplicates exist, and final verification fails until those duplicates are
+reviewed and the expected index can be created.
 
 Live migration markers remain stable in `dbo.schema_migrations`; the purchaser
 grants for `ins`/`ocon` and `sch` have separate markers so reruns cannot grant
