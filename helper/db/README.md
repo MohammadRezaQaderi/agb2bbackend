@@ -81,13 +81,14 @@ proposal requires explicit owner approval because profile names differ. Five
 accounts have separate retirement decisions: archive school profile and
 settings for 11589 while preserving institute 11561 unchanged; retire 3897,
 3898, 3899, and 1685 only if each is still profile-less `ocon`, has no
-unexpected references, and has only structural zero capacity rows. These four
+unexpected references, and has no capacity parent, packages, or audit rows. These four
 are not merged into 3896 or 1684. Any unreviewed capacity difference blocks
 apply; no entitlement is transferred or silently discarded. The reviewed capacity
-inventory permits only 11589's unused AG=1 and SCL=1 allowances plus zero
-balances on the four `ocon` accounts. Every listed capacity package and parent
-requires explicit preview-bound `archive_remove` approval. Retirement archives
-preserve the complete capacity rows; capacity audit history remains untouched.
+inventory permits only school parent 2341 and 16 packages: unused AG=1 and SCL=1
+allowances plus structural-zero PSY package IDs 22717–22730. Every school
+capacity package and its parent requires explicit preview-bound `archive_remove`
+approval. Retirement archives preserve the complete capacity rows; capacity
+audit history remains untouched.
 Protected unresolved groups are
 `9241/11468` and `5901/11926`; both accounts and relationships remain. The
 approved institute transfer counts are 3 students, 1 consultant, and 3 student

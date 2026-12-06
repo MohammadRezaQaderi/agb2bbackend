@@ -382,8 +382,8 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
     ]
     parent_by_user = {int(row["user_id"]): row for row in retirement_parents}
     require(
-        set(parent_by_user) == set(ACCOUNT_RETIREMENTS) and len(retirement_parents) == len(ACCOUNT_RETIREMENTS),
-        "Retirement capacity parent inventory differs from the five reviewed accounts.",
+        set(parent_by_user) == {11589} and len(retirement_parents) == 1,
+        "Retirement capacity parent inventory differs from the reviewed school-only parent.",
     )
     packages_by_user: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for row in retirement_packages:
@@ -397,37 +397,51 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         require(allowed >= 0 and used >= 0 and total == allowed + used, "Retirement capacity totals are inconsistent.")
     for user_id in (3897, 3898, 3899, 1685):
         require(
-            all(
-                int(row["allowed"]) == int(row["used"]) == int(row["total_allowed"]) == 0
-                for row in packages_by_user[user_id]
-            ),
-            f"Profile-less ocon {user_id} has a nonzero capacity balance; stop for explicit entitlement review.",
+            user_id not in parent_by_user and not packages_by_user[user_id],
+            f"Profile-less ocon {user_id} must have no capacity parent or package rows.",
         )
     school_packages = packages_by_user[11589]
     require(
-        {str(row["package_name"]).upper() for row in school_packages} == {"AG", "SCL"}
-        and len(school_packages) == 2
+        int(parent_by_user[11589]["capacity_id"]) == 2341
+        and len(school_packages) == 16
+        and {(int(row["capacity_package_id"]), str(row["package_name"]).upper()) for row in school_packages}
+        == {(2687, "AG"), (2688, "SCL"), *((package_id, "PSY") for package_id in range(22717, 22731))}
         and all(
             int(row["allowed"]) == 1 and int(row["used"]) == 0 and int(row["total_allowed"]) == 1
             for row in school_packages
+            if str(row["package_name"]).upper() in {"AG", "SCL"}
+        )
+        and all(
+            int(row["allowed"]) == int(row["used"]) == int(row["total_allowed"]) == 0
+            for row in school_packages
+            if str(row["package_name"]).upper() == "PSY"
         ),
-        "School 11589 capacity differs from the reviewed unused AG/SCL allowances.",
+        "School 11589 capacity differs from the exact reviewed parent and 16 package inventory.",
+    )
+    require(
+        not any(int(row["user_id"]) in ACCOUNT_RETIREMENTS for row in snapshot.get("capacity_audit_rows", [])),
+        "Retirement capacity audit inventory differs from the verified empty history.",
     )
     retirement_capacity_actions = []
-    for user_id, parent in sorted(parent_by_user.items()):
+    for user_id in ACCOUNT_RETIREMENTS:
         require(
             ref_counts.get((user_id, "users", "user_id")) == 1
-            and ref_counts.get((user_id, "capacity", "user_id")) == 1
+            and ref_counts.get((user_id, "capacity", "user_id"), 0) == (1 if user_id == 11589 else 0)
             and ref_counts.get((user_id, "capacity_package", "user_id"), 0) == len(packages_by_user[user_id]),
             f"Retirement SQL references for user {user_id}, capacity, and packages differ from the inspected inventory.",
         )
+    for user_id, parent in sorted(parent_by_user.items()):
         retirement_capacity_actions.append(
             {"key": f"capacity:{user_id}", "user_id": user_id, "action": "archive_remove", "classification": "parent"}
         )
     for row in sorted(retirement_packages, key=lambda item: int(item["capacity_package_id"])):
         allowed, used = int(row["allowed"]), int(row["used"])
         classification = (
-            "structural_zero" if allowed == used == 0 else "unused_entitlement" if used == 0 else "used_balance"
+            "structural_zero"
+            if allowed == used == 0
+            else "unused_entitlement"
+            if used == 0 and str(row["package_name"]).upper() in {"AG", "SCL"}
+            else "used_balance"
         )
         retirement_capacity_actions.append(
             {
