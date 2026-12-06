@@ -9,8 +9,6 @@ from helper.quiz import answer_store
 from quiz_packages.ag.legacy_v1.scoring import quiz_labels, quiz_questions_answer_schema
 from quiz_packages.scl.legacy_v1.scoring import (
     quiz_labels as scl_quiz_labels,
-)
-from quiz_packages.scl.legacy_v1.scoring import (
     quiz_questions_answer_schema as scl_quiz_questions_answer_schema,
 )
 

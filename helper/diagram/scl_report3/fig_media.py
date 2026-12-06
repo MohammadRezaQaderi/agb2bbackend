@@ -3,14 +3,10 @@
 اجرا: python fig_media.py out
 """
 try:  # Package import in the SCL renderer; standalone compatibility for source users.
-    from .svgkit import PALETTE as P
-    from .svgkit import save, svg_doc, text
+    from .svgkit import PALETTE as P, svg_doc, text, save
 except ImportError:  # pragma: no cover - standalone script invocation
-    from svgkit import PALETTE as P
-    from svgkit import save, svg_doc, text
-import os
-import sys
-
+    from svgkit import PALETTE as P, svg_doc, text, save
+import os, sys
 
 def card(kind, title, cat, w=30, h=42):
     c, cd = P[cat], P[cat + "_d"]

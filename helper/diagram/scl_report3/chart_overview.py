@@ -19,14 +19,10 @@
 در قالب ODT این تصویر با نام overview_chart (Pictures/overview_chart.svg) قرار دارد.
 """
 try:  # Package import in the SCL renderer; standalone compatibility for source users.
-    from .svgkit import LEVELS, fa, save, svg_doc, text
-    from .svgkit import PALETTE as P
+    from .svgkit import PALETTE as P, LEVELS, svg_doc, text, save, fa
 except ImportError:  # pragma: no cover - standalone script invocation
-    from svgkit import LEVELS, fa, save, svg_doc, text
-    from svgkit import PALETTE as P
-import argparse
-import json
-import math
+    from svgkit import PALETTE as P, LEVELS, svg_doc, text, save, fa
+import json, argparse, math
 
 FACTORS = [
     ("surface", "عوامل سطحی", [("addict", "ضعف روانی"), ("body", "مشکلات جسمی"), ("sleep", "مشکلات خواب"),

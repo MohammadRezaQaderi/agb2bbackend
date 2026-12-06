@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from typing import BinaryIO
 
+
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 VOICE_EXTENSIONS = {".mp3", ".m4a", ".wav", ".ogg", ".webm", ".aac", ".mp4"}
 VOICE_CONTENT_TYPES = {

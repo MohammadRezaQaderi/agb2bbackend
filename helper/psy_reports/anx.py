@@ -7,7 +7,6 @@ Rules follow tag_subscale_mapping_final.xlsx (sheets «نگاشت تگ‌ها»,
 from __future__ import annotations
 
 from dataclasses import dataclass
-
 from helper.psy_reports.charts import profile_radar_chart, render_png, severity_bar_chart
 from helper.psy_reports.common import (
     header_variables,

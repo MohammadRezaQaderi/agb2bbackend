@@ -1,8 +1,3 @@
-import services.consultant.consultant_service as consultant_service
-import services.institute.institute_service as institute_service
-import services.owner_consultant.owner_consultant_service as owner_consultant_service
-import services.school.school_service as school_service
-import services.student.student_service as student_service
 from helper.constants import PACKAGES_DATA
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.accounts import create_signup_account
@@ -21,6 +16,11 @@ from helper.password_helper import encrypt_password, verify_password
 from helper.service_errors import service_exception_error_logging
 from helper.tracking import get_tracking_code
 from helper.validators import check_security_code, is_valid_mobile, password_format_check
+import services.consultant.consultant_service as consultant_service
+import services.institute.institute_service as institute_service
+import services.owner_consultant.owner_consultant_service as owner_consultant_service
+import services.school.school_service as school_service
+import services.student.student_service as student_service
 
 
 def _create_token(user_info):

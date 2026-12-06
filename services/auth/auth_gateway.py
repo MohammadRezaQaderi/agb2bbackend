@@ -1,5 +1,5 @@
-import services.auth.auth_service as auth_service
 from helper.request_validation import validate_request_data_fields
+import services.auth.auth_service as auth_service
 from services.gateway_helpers import service_response
 
 

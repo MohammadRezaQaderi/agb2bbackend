@@ -1,16 +1,16 @@
+from helper.account_passwords import update_user_and_role_password
+from helper.constants import PACKAGES_DATA
+from helper.request_validation import validate_request_data_fields
+from helper.psy_catalog import build_psy_catalog
+from helper.service_errors import not_method_access_return
+from helper.student_access import update_student_accesses_and_capacity
+from helper.validators import password_format_check
+from helper.student_education import EDUCATION_FIELD_IDS, EDUCATION_LEVEL_IDS
 import services.consultant.consultant_service as consultant_service
 import services.institute.institute_service as institute_service
 import services.owner_consultant.owner_consultant_service as owner_consultant_service
 import services.school.school_service as school_service
 import services.student_management_service as student_management_service
-from helper.account_passwords import update_user_and_role_password
-from helper.constants import PACKAGES_DATA
-from helper.psy_catalog import build_psy_catalog
-from helper.request_validation import validate_request_data_fields
-from helper.service_errors import not_method_access_return
-from helper.student_access import update_student_accesses_and_capacity
-from helper.student_education import EDUCATION_FIELD_IDS, EDUCATION_LEVEL_IDS
-from helper.validators import password_format_check
 from services.gateway_helpers import ACCESS_DENIED_MESSAGE, error_response, role_handler, service_response
 
 

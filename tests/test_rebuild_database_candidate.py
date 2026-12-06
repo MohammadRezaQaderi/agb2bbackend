@@ -2,6 +2,7 @@
 
 import importlib.util
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -87,6 +88,39 @@ class RebuildTests(unittest.TestCase):
         self.assertEqual(backfill.parse('{"1":"آزمون"}'), {1: '"آزمون"'})
         with self.assertRaises(ValueError):
             backfill.parse('{"1":2,"01":3}')
+
+    def test_quiz_read_only_integrity_scan_is_batched_and_never_targets_writes(self):
+        class Cursor:
+            calls = 0
+
+            def execute(self, sql, *params):
+                self.calls += 1
+                self.sql = sql
+                self.params = params
+                return self
+
+            def nextset(self):
+                return False
+
+        rows = [
+            SimpleNamespace(
+                user_id=1,
+                quiz_id=2,
+                quiz_kind="AG",
+                answers='{"1":"a","2":"b"}',
+                state=2,
+                ins_id=4,
+                con_id=None,
+                created_time=datetime(2024, 1, 1),
+                edited_time=datetime(2024, 1, 2),
+            )
+        ]
+        cursor = Cursor()
+        self.assertEqual(backfill.verify_existing(cursor, rows, batch_size=1), (1, 2))
+        self.assertEqual(cursor.calls, 1)
+        self.assertEqual(cursor.sql, backfill.VERIFY_BATCH_SQL)
+        self.assertNotRegex(cursor.sql, r"(?im)^\s*(?:UPDATE|DELETE)\s+dbo\.")
+        self.assertNotRegex(cursor.sql, r"(?im)^\s*INSERT\s+INTO\s+dbo\.")
 
 
 if __name__ == "__main__":

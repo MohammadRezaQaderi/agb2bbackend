@@ -34,8 +34,8 @@ def test_generated_psy_packages_are_complete_and_registered():
     assert LATEST_VERSION == "v1"
     assert PACKAGE_NAMES == EXPECTED_PACKAGES
     assert tuple(generated.PACKAGES) == EXPECTED_PACKAGES
-    assert sum(len(package["quizzes"]) for package in generated.PACKAGES.values()) == 40
-    assert sum(len(_questions(package)) for package in generated.PACKAGES.values()) == 1469
+    assert sum(len(package["quizzes"]) for package in generated.PACKAGES.values()) == 43
+    assert sum(len(_questions(package)) for package in generated.PACKAGES.values()) == 1526
 
     registered = quiz_package_registry.package_names()
     for package_name in EXPECTED_PACKAGES:

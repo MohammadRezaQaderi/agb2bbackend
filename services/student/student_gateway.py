@@ -1,7 +1,7 @@
-import services.student.student_service as student_service
 from helper.request_validation import validate_request_data_fields
 from helper.service_errors import not_method_access_return
 from helper.validators import password_format_check
+import services.student.student_service as student_service
 from services.gateway_helpers import error_response, service_response
 
 

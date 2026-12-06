@@ -15,8 +15,8 @@ from helper.diagram.scl_report3.report import render_r3_visuals
 from helper.diagram.scl_report5 import render_r5_scores_chart
 from helper.office.word_helper import (
     generate_fifth_report_documents,
-    generate_forth_report_documents,
     generate_sixth_report_documents,
+    generate_forth_report_documents,
     generate_third_report_documents,
 )
 from quiz_packages.scl.legacy_v1.scoring import bookmark_scl_object

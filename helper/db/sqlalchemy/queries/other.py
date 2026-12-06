@@ -20,8 +20,8 @@ from helper.db.sqlalchemy.models import (
     School,
     SclScore,
     Score,
-    User,
     UsingDiscount,
+    User,
 )
 
 

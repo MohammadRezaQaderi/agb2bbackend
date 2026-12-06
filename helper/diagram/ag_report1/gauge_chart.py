@@ -23,8 +23,8 @@
     show_value_suffix  پسوند عدد (مثلاً "٪")
 تبدیل به PNG (اختیاری):  pip install cairosvg  و سپس  svg_to_png(svg, "out.png")
 """
-import itertools
 import math
+import itertools
 from html import escape
 
 INK, MUTED, TRACK = "#1F2340", "#7A7FA3", "#EEF0F7"

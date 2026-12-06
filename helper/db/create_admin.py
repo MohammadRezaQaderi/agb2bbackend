@@ -19,7 +19,6 @@ if sys.path and sys.path[0] == SCRIPT_DIR:
 sys.path.insert(0, PROJECT_ROOT)
 
 from sqlalchemy import select
-
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.models import Admin
 

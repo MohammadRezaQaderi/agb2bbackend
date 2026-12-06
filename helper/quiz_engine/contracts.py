@@ -2,6 +2,7 @@
 
 from typing import Any, Protocol, Sequence
 
+
 QuizData = dict[str, Any]
 
 

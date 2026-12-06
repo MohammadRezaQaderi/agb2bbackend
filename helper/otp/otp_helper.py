@@ -1,12 +1,12 @@
 import json
 import logging
 from typing import Any, Optional
-
-from kavenegar import APIException, HTTPException, KavenegarAPI
+from kavenegar import KavenegarAPI, APIException, HTTPException
 
 from config import KAVENEGAR_API_KEY, KAVENEGAR_OTP_TEMPLATE
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.otp import create_otp_log
+
 
 logger = logging.getLogger(__name__)
 

@@ -5,7 +5,6 @@
     inkscape file.svg --export-type=png --export-dpi=200
 """
 import os
-
 FONT = "IRAN"
 
 PALETTE = {

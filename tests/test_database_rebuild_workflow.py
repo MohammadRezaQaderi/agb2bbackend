@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
 import pytest
 
 from helper.db import rebuild_database
+from helper.db.capacity_repair import (
+    PACKAGE_REPAIR_MAP,
+    PARENT_REPAIR_MAP,
+    PackageRow,
+    ParentRow,
+    expected_duplicate_groups,
+    validate_reviewed_snapshot,
+)
 from helper.db.db_creator import DEFAULT_TABLES, TABLE_DEFINITIONS
 from helper.db.live_migration import MIGRATIONS
+from helper.db.rebuild_guards import verify_rebuild_connection
 from helper.db.sqlalchemy.models import Base
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +38,103 @@ def test_rebuild_requires_exact_nonproduction_target():
             rebuild_database.validate_target(protected, protected)
     with pytest.raises(RuntimeError, match="AG_DB_DATABASE"):
         rebuild_database.validate_target("AGB2B_REHEARSAL_COPY", "AGB2B_COPY")
+
+
+def test_child_connection_guard_checks_actual_server_and_database(monkeypatch):
+    class FakeConnection:
+        def __init__(self, server, database):
+            self.server = server
+            self.database = database
+
+        def cursor(self):
+            return self
+
+        def execute(self, _sql):
+            return self
+
+        def fetchone(self):
+            return self.server, self.database
+
+    monkeypatch.setenv("AG_DB_DATABASE", "AGB2B_REHEARSAL_COPY")
+    monkeypatch.setenv("AG_REBUILD_EXPECTED_DATABASE", "AGB2B_REHEARSAL_COPY")
+    monkeypatch.setenv("AG_REBUILD_EXPECTED_SERVER", "sql-test-01")
+    verify_rebuild_connection(FakeConnection("SQL-TEST-01", "AGB2B_REHEARSAL_COPY"))
+    with pytest.raises(RuntimeError, match="actual SQL Server/database"):
+        verify_rebuild_connection(FakeConnection("sql-test-02", "AGB2B_REHEARSAL_COPY"))
+    with pytest.raises(RuntimeError, match="actual SQL Server/database"):
+        verify_rebuild_connection(FakeConnection("sql-test-01", "AGB2B_COPY"))
+
+
+def test_capacity_index_verifier_checks_key_order_filter_uniqueness_and_enabled_state():
+    expected = {
+        "unique": True,
+        "enabled": True,
+        "filter": "user_idisnotnullandpackage_nameisnotnull",
+        "keys": ((1, "user_id"), (2, "package_name")),
+    }
+    assert rebuild_database.validate_index_definition(
+        expected,
+        keys=("user_id", "package_name"),
+        filter_expression="user_id IS NOT NULL AND package_name IS NOT NULL",
+    )
+    for changed in (
+        {**expected, "keys": ((1, "package_name"), (2, "user_id"))},
+        {**expected, "filter": "user_idisnotnull"},
+        {**expected, "unique": False},
+        {**expected, "enabled": False},
+    ):
+        assert not rebuild_database.validate_index_definition(
+            changed,
+            keys=("user_id", "package_name"),
+            filter_expression="user_id IS NOT NULL AND package_name IS NOT NULL",
+        )
+
+
+def test_purchase_schema_manifest_captures_types_and_nullability_from_canonical_ddl():
+    sql = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
+    manifest = rebuild_database.purchase_column_manifest(sql)
+    assert set(manifest) == set(rebuild_database.TABLES)
+    assert manifest["payment_verification"]["verified"] == ("bit", None, False)
+    assert manifest["payment_attempt"]["provider"] == ("varchar", "50", True)
+    assert manifest["capacity_allocation"]["quantity"] == ("int", None, False)
+    constraints = rebuild_database.purchase_constraint_manifest(sql)
+    assert constraints["fk_payment_verification_attempt_order"] == (
+        "FOREIGN_KEY_CONSTRAINT",
+        ("order_id", "payment_attempt_id"),
+        "payment_attempt",
+        ("order_id", "id"),
+    )
+    assert constraints["uq_capacity_allocation_order_item"] == (
+        "UNIQUE_CONSTRAINT",
+        ("order_item_id",),
+    )
+    assert constraints["ck_capacity_allocation_quantity_positive"] == ("CHECK_CONSTRAINT", "quantity>0")
+
+
+def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exceptions():
+    manifest = rebuild_database.fresh_schema_column_manifest()
+    assert set(manifest) == set(DEFAULT_TABLES)
+    assert manifest["stu"]["is_archived"] == ("bit", None, False)
+    assert manifest["payment"]["price"] == ("int", None, True)
+    assert rebuild_database.LEGACY_SCHEMA_EXCEPTIONS == {"quiz_answer", "capacity_old", "schema_migrations"}
+
+
+def test_grant_audit_verifier_requires_exactly_one_increment_per_purchaser_package():
+    before = {(7, "PSY_ANX", 1): 2, (7, "PSY_DEP", None): 1}
+    after = dict(before)
+    for package in rebuild_database.PSY:
+        after[7, package, 1] = after.get((7, package, 1), 0) + 1
+    rebuild_database.verify_grant_audit_delta(before, after, {7})
+    after[7, "PSY_ANX", 1] = 4
+    with pytest.raises(RuntimeError, match="audit rows differ"):
+        rebuild_database.verify_grant_audit_delta(before, after, {7})
+
+
+def test_existing_grant_markers_exclude_users_from_regrant_plan():
+    roles = [(10, "ins"), (20, "wCon"), (30, "sch")]
+    assert rebuild_database.users_requiring_grants(roles, set()) == {10, 20, 30}
+    assert rebuild_database.users_requiring_grants(roles, {rebuild_database.GRANTS[0]}) == {30}
+    assert rebuild_database.users_requiring_grants(roles, set(rebuild_database.GRANTS)) == set()
 
 
 def test_purchase_migration_stops_on_duplicate_entitlements_without_deleting():
@@ -97,12 +204,95 @@ def test_pinned_sqlserver_payment_bit_predicate_is_equality():
 
 
 def test_rebuild_stages_repair_and_purchase_before_batched_quiz_backfill():
-    source = (ROOT / "helper/db/rebuild_database.py").read_text(encoding="utf-8")
-    assert (
-        source.index("run_script(args.expected_server,'architecture_migration.py')")
-        < source.index("run_script(args.expected_server,'live_migration.py')")
-        < source.rindex("repair(conn)")
-        < source.rindex("purchase_schema(conn)")
-        < source.index("run_script(args.expected_server,'migrate_quiz_answers.py','--apply'")
+    module = ast.parse((ROOT / "helper/db/rebuild_database.py").read_text(encoding="utf-8"))
+    main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    calls = sorted(ast.walk(main), key=lambda item: getattr(item, "lineno", 0))
+    apply_start = next(
+        node.lineno
+        for node in calls
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_script"
+        and len(node.args) > 1
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value == "architecture_migration.py"
     )
-    assert "require(not current and" in source
+    stages = []
+    for node in calls:
+        if getattr(node, "lineno", 0) < apply_start:
+            continue
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id == "run_script" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
+            stages.append(node.args[1].value)
+        elif node.func.id in {"repair", "purchase_schema"}:
+            stages.append(node.func.id)
+    positions = [
+        stages.index("architecture_migration.py"),
+        stages.index("live_migration.py"),
+        stages.index("repair"),
+        stages.index("purchase_schema"),
+        stages.index("migrate_quiz_answers.py"),
+    ]
+    assert positions == sorted(positions)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_reviewed_capacity_preflight_accepts_legacy_and_architecture_schema(legacy):
+    package_columns = {
+        "capacity_package_id",
+        "capacity_id",
+        "user_id",
+        "package_name",
+        "allowed",
+        "used",
+        "created_time",
+        "edited_time",
+    }
+    if not legacy:
+        package_columns.add("total_allowed")
+    parent_map = {old: user for user, old, keep in PARENT_REPAIR_MAP}
+    parent_map.update({keep: user for user, old, keep in PARENT_REPAIR_MAP})
+    parents = [ParentRow(row_id, user_id) for row_id, user_id in parent_map.items()]
+    package_map = {}
+    for user_id, old, keep, old_parent, keep_parent, package_name in PACKAGE_REPAIR_MAP:
+        allowed = int(package_name == "SCL")
+        for row_id, parent_id in ((old, old_parent), (keep, keep_parent)):
+            package_map[row_id] = PackageRow(
+                row_id,
+                parent_id,
+                user_id,
+                package_name,
+                allowed,
+                0,
+                "2024-01-01",
+                "2024-01-02",
+                allowed if not legacy else None,
+            )
+    result = validate_reviewed_snapshot(
+        columns={
+            "capacity": {"capacity_id", "user_id"},
+            "capacity_package": package_columns,
+            "users": {"user_id", "role"},
+            "capacity_logs": {"capacity_id", "capacity_package_id", "user_id", "package_name"},
+        },
+        parent_rows=parents,
+        package_rows=list(package_map.values()),
+        roles={1684: "wCon" if legacy else "ocon", 3896: "wCon" if legacy else "ocon"},
+        duplicate_groups=expected_duplicate_groups(),
+        relevant_logs=[],
+    )
+    assert result["scl_preserve_sum"] == {1684: 2, 3896: 4}
+    assert result["total_allowed_present"] is not legacy
+
+
+def test_reviewed_capacity_preflight_rejects_unmapped_or_logged_duplicates():
+    with pytest.raises(RuntimeError, match="Unreviewed capacity duplicate groups"):
+        validate_reviewed_snapshot(
+            columns={},
+            parent_rows=[],
+            package_rows=[],
+            roles={},
+            duplicate_groups=({(9001, 2)}, set()),
+            relevant_logs=[],
+        )

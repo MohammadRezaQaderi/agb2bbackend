@@ -16,6 +16,7 @@ from helper.db.sqlalchemy.queries.students import (
 from helper.service_errors import service_exception_error_logging
 from helper.tracking import get_tracking_code
 
+
 logger = logging.getLogger(__name__)
 
 

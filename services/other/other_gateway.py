@@ -1,7 +1,10 @@
 import logging
 
 import config
-import services.other.other_service as other_service
+from helper.db.sqlalchemy import session_scope
+from helper.db.sqlalchemy.queries.students import get_student_access_for_relation
+from helper.request_validation import validate_request_data_fields
+from helper.service_errors import not_method_access_return
 from helper.assessment_pricing import (
     PURCHASER_ROLES,
     ProductUnavailableError,
@@ -9,12 +12,10 @@ from helper.assessment_pricing import (
     quote_assessment,
     quote_purchase_cart,
 )
-from helper.db.sqlalchemy import session_scope
-from helper.db.sqlalchemy.queries.students import get_student_access_for_relation
-from helper.request_validation import validate_request_data_fields
-from helper.service_errors import not_method_access_return
 from helper.tracking import get_tracking_code
+import services.other.other_service as other_service
 from services.gateway_helpers import DEFAULT_SERVICE_ERROR, error_response, service_response
+
 
 logger = logging.getLogger(__name__)
 

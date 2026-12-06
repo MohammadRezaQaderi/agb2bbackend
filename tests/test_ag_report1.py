@@ -248,5 +248,7 @@ def test_first_report_generation_keeps_docx_and_requires_nonempty_pdf(tmp_path, 
     with zipfile.ZipFile(docx) as archive:
         assert archive.testzip() is None
         document = archive.read("word/document.xml").decode("utf-8")
-        assert "#" not in document
+        # The source template uses a valid VML shape type such as
+        # ``#_x0000_t202``; only report replacement tokens must be absent.
+        assert not any(token in document for token in replacements)
         assert "سلا" not in document

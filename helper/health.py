@@ -7,6 +7,7 @@ from sqlalchemy import text
 from config import REDIS_DB, REDIS_HOST, REDIS_PASSWORD, REDIS_PORT
 from helper.db.sqlalchemy import session_scope
 
+
 logger = logging.getLogger(__name__)
 
 

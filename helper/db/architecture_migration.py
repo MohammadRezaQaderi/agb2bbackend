@@ -11,6 +11,7 @@ Usage:
     python3 helper/db/architecture_migration.py --drop-legacy-old-tables
     python3 helper/db/architecture_migration.py
 """
+
 from __future__ import annotations
 
 import argparse
@@ -872,6 +873,9 @@ def run_migration(
     cursor = conn.cursor()
 
     try:
+        from helper.db.rebuild_guards import verify_rebuild_connection
+
+        verify_rebuild_connection(conn)
         rename_table_if_needed(conn, cursor, "wCon", "ocon", dry_run)
         rename_table_if_needed(conn, cursor, "redis_log", "redis_logs", dry_run)
         rename_table_if_needed(conn, cursor, "discount", "discounts", dry_run)

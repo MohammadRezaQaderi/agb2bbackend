@@ -3,14 +3,10 @@
 اجرا: python fig_levels.py out
 """
 try:  # Package import in the SCL renderer; standalone compatibility for source users.
-    from .svgkit import LEVELS, fa, save, svg_doc, text
-    from .svgkit import PALETTE as P
+    from .svgkit import PALETTE as P, LEVELS, svg_doc, text, save, fa
 except ImportError:  # pragma: no cover - standalone script invocation
-    from svgkit import LEVELS, fa, save, svg_doc, text
-    from svgkit import PALETTE as P
-import os
-import sys
-
+    from svgkit import PALETTE as P, LEVELS, svg_doc, text, save, fa
+import os, sys
 
 def level_scale(w=170, h=16):
     """نوار گرادیانی چهار سطح، از راست (نرمال) به چپ (شدید)."""

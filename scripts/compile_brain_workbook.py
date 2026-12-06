@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
 
 from helper.office.brain_formula_runtime import INPUT_CELLS, evaluate_cells  # noqa: E402
 
+
 DEFAULT_OUTPUT = ROOT / "quiz_packages" / "ag" / "legacy_v1" / "generated_brain.py"
 SUPPORTED_FUNCTIONS = {"AVERAGE", "CORREL", "IF", "IFS", "MAX", "MIN", "RANK", "REPT", "SUM"}
 PRECEDENCE = {"=": 1, "<>": 1, "<": 1, ">": 1, "<=": 1, ">=": 1, "&": 2, "+": 3, "-": 3, "*": 4, "/": 4, "^": 5}

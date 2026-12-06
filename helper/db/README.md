@@ -99,3 +99,97 @@ Dynamic SQL identifiers in active migration scripts are selected by code or
 read from SQL Server metadata and quoted before use. Runtime requests use
 SQLAlchemy expressions with bound values. The legacy `migration.py` remains
 for reference only.
+
+## Independent Windows SQL Server rehearsal commands
+
+The commands below are the approved sequence for a separately managed Windows
+rehearsal host. Replace the angle-bracketed paths, logical file names, server
+name, and the four count values with values recorded from that host. Do not
+run `RESTORE ... WITH REPLACE`. The database name must not already exist. Keep
+the SQL Server isolated from application writers throughout the rehearsal.
+
+In SSMS, first inspect the backup's logical files, then restore to a new name
+and new file paths. Use the actual logical names returned by `FILELISTONLY`:
+
+```sql
+RESTORE FILELISTONLY FROM DISK = N'<verified-backup-path>\\AGB2B_legacy.bak';
+GO
+
+IF DB_ID(N'AGB2B_REHEARSAL_COPY') IS NOT NULL
+    THROW 51000, 'AGB2B_REHEARSAL_COPY already exists; stop and inspect it. Never overwrite it.', 1;
+RESTORE DATABASE [AGB2B_REHEARSAL_COPY]
+FROM DISK = N'<verified-backup-path>\\AGB2B_legacy.bak'
+WITH
+    MOVE N'<logical-data-name-from-FILELISTONLY>' TO N'<new-data-path>\\AGB2B_REHEARSAL_COPY.mdf',
+    MOVE N'<logical-log-name-from-FILELISTONLY>' TO N'<new-log-path>\\AGB2B_REHEARSAL_COPY_log.ldf',
+    RECOVERY, STATS = 5;
+GO
+SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ServerName')) AS server_name,
+       DB_NAME() AS current_database;
+GO
+```
+
+Open a query window connected to `AGB2B_REHEARSAL_COPY` and run the final
+`SELECT` again. Confirm the instance name exactly matches the value used below.
+From Windows CMD, activate the repository's tested virtual environment and set
+the rehearsal-only connection variables. Use the approved account interactively
+so credentials are not embedded in commands or saved to the branch:
+
+```bat
+cd /d C:\work\agb2bbackend
+call .venv\Scripts\activate.bat
+set "AG_DB_DATABASE=AGB2B_REHEARSAL_COPY"
+set "AG_DB_SERVER=<exact-server-name-from-SSMS>"
+set "AG_DB_DRIVER=ODBC Driver 17 for SQL Server"
+set "AG_DB_TRUST_CERT=yes"
+set /p AG_DB_UID=SQL Server login:
+set /p AG_DB_PWD=SQL Server password:
+set "AG_MELLAT_ENABLED=false"
+python helper\db\rebuild_database.py --dry-run --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
+```
+
+Review the dry-run duplicate inventory and dynamically printed quiz counts.
+Stop if any duplicate group differs from the reviewed mapping or the schema
+preflight reports a changed row, balance, role, timestamp, or audit reference.
+After confirming no writers, verify the independent backup, and record those
+four printed counts, run:
+
+```bat
+python helper\db\rebuild_database.py --apply --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup --expected-attempts <N> --expected-answers <N> --expected-skipped <N> --expected-duplicates <N>
+python helper\db\rebuild_database.py --verify --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
+python helper\db\sqlserver_purchase_smoke.py --expected-server "%AG_DB_SERVER%"
+```
+
+The purchase smoke uses mock payment evidence and rolls its transaction back.
+Capture the server/version query, all command output, marker inventory, and
+schema inventory in the rehearsal record. A durable `rehearsal_rebuild_started`
+marker is committed before the first migration. If any stage fails after that
+marker, do not rerun apply or delete markers; stop application writers, inspect
+the failure and committed quiz batches, and restore the original verified
+backup to a new disposable target before another rehearsal. A completed rerun
+is verification-only and makes no schema or capacity writes.
+
+The final verifier compares every table and column produced by
+`db_creator.py` against the migrated database, including SQL type, length,
+nullability, and column set. Purchase columns are checked against the canonical
+purchase migration; its named foreign keys and ordered key columns, unique
+constraints, check definitions, capacity indexes, and trigger ownership/status
+are checked separately. The documented legacy exceptions are retained
+`dbo.quiz_answer`, optional `dbo.capacity_old`, the workflow table
+`dbo.schema_migrations`, and pre-existing archived tables whose names end in
+`_old`. Unknown additional tables or columns fail verification. A fresh empty
+database is created from the same `db_creator.py` and purchase DDL, so this
+manifest comparison checks the migrated target against that canonical fresh
+schema without modifying either database.
+
+## Report template CI assets
+
+Required report DOCX templates are ignored by Git (`*.docx`) and this repository
+has no CI provisioning step or authorized asset registry. The original
+templates exist in the local private `report_templates` directory; they are the
+source used by local rendering checks and Report 1 embeds 360 by 1050 media.
+The supplied rebuild ZIP does not contain report assets. CI therefore cannot
+reproduce the template-dependent tests from a clean checkout today. A repository
+owner must identify and authorize a private artifact source and configure a
+versioned, checksum-verified CI provisioning step. Do not fabricate templates,
+skip these tests, or commit private assets as part of this migration change.

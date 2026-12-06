@@ -9,6 +9,7 @@ Usage:
     python helper/db/live_migration.py
     python helper/db/live_migration.py --dry-run
 """
+
 from __future__ import annotations
 
 import argparse
@@ -254,9 +255,7 @@ def migration_psy_capacity_packages(conn: pyodbc.Connection, cursor: pyodbc.Curs
     """
 
     if dry_run:
-        print(
-            f"DRY RUN: add missing zero-capacity rows for {len(PSY_PACKAGE_NAMES)} PSY packages"
-        )
+        print(f"DRY RUN: add missing zero-capacity rows for {len(PSY_PACKAGE_NAMES)} PSY packages")
         return
 
     cursor.execute(sql, *PSY_PACKAGE_NAMES)
@@ -318,9 +317,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
         "change",
     )
     missing_log_columns = [
-        name
-        for name in required_log_columns
-        if not column_exists(cursor, logs_schema, "capacity_logs", name)
+        name for name in required_log_columns if not column_exists(cursor, logs_schema, "capacity_logs", name)
     ]
     if missing_log_columns:
         raise RuntimeError(
@@ -470,9 +467,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
     cursor.execute("SELECT COUNT_BIG(*) FROM #EligiblePsyUsers")
     prepared_users = int(cursor.fetchone()[0] or 0)
     if prepared_users != eligible_users:
-        raise RuntimeError(
-            f"Initial PSY capacity migration could not prepare every {role_label} account."
-        )
+        raise RuntimeError(f"Initial PSY capacity migration could not prepare every {role_label} account.")
 
     if has_total_allowed:
         update_existing_sql = f"""
@@ -503,10 +498,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
             "[capacity_id], [package_name], [user_id], [total_allowed], "
             "[allowed], [used], [created_time], [edited_time]"
         )
-        insert_values = (
-            "eu.[capacity_id], p.[package_name], eu.[user_id], "
-            "1, 1, 0, GETDATE(), GETDATE()"
-        )
+        insert_values = "eu.[capacity_id], p.[package_name], eu.[user_id], 1, 1, 0, GETDATE(), GETDATE()"
     else:
         update_existing_sql = f"""
             UPDATE cp
@@ -525,14 +517,8 @@ def migration_grant_psy_capacity_to_ins_ocon(
             INNER JOIN #ExistingPsyRows AS existing
                 ON existing.[capacity_package_id] = cp.[capacity_package_id]
         """
-        insert_columns = (
-            "[capacity_id], [package_name], [user_id], "
-            "[allowed], [used], [created_time], [edited_time]"
-        )
-        insert_values = (
-            "eu.[capacity_id], p.[package_name], eu.[user_id], "
-            "1, 0, GETDATE(), GETDATE()"
-        )
+        insert_columns = "[capacity_id], [package_name], [user_id], [allowed], [used], [created_time], [edited_time]"
+        insert_values = "eu.[capacity_id], p.[package_name], eu.[user_id], 1, 0, GETDATE(), GETDATE()"
 
     cursor.execute(update_existing_sql)
 
@@ -563,10 +549,8 @@ def migration_grant_psy_capacity_to_ins_ocon(
     expected_rows = eligible_users * len(PSY_PACKAGE_NAMES)
     if granted_rows != expected_rows:
         raise RuntimeError(
-            "Initial PSY capacity grant count mismatch: "
-            f"expected {expected_rows}, changed {granted_rows}."
+            f"Initial PSY capacity grant count mismatch: expected {expected_rows}, changed {granted_rows}."
         )
-
 
     final_package_check_sql = f"""
         SELECT TOP (1) eu.[user_id], p.[package_name], COUNT_BIG(cp.[capacity_package_id])
@@ -585,14 +569,8 @@ def migration_grant_psy_capacity_to_ins_ocon(
             "account must have exactly one row for each PSY package."
         )
 
-    log_columns = (
-        "[user_id], [capacity_id], [capacity_package_id], [package_name], "
-        "[allowed], [used], [change]"
-    )
-    log_values = (
-        "g.[user_id], g.[capacity_id], g.[capacity_package_id], "
-        "g.[package_name], g.[allowed], g.[used], 1"
-    )
+    log_columns = "[user_id], [capacity_id], [capacity_package_id], [package_name], [allowed], [used], [change]"
+    log_values = "g.[user_id], g.[capacity_id], g.[capacity_package_id], g.[package_name], g.[allowed], g.[used], 1"
     if column_exists(cursor, logs_schema, "capacity_logs", "created_time"):
         log_columns += ", [created_time]"
         log_values += ", GETDATE()"
@@ -625,7 +603,10 @@ def migration_grant_psy_capacity_to_sch(
 ) -> None:
     """One-time school grant; never regrant ins/ocon capacity."""
     migration_grant_psy_capacity_to_ins_ocon(
-        conn, cursor, dry_run, role_parameters=("sch",),
+        conn,
+        cursor,
+        dry_run,
+        role_parameters=("sch",),
     )
 
 
@@ -662,6 +643,9 @@ def run_migrations(dry_run: bool = False) -> None:
     conn = pyodbc.connect(DB_CONN_STRING)
     cursor = conn.cursor()
     try:
+        from helper.db.rebuild_guards import verify_rebuild_connection
+
+        verify_rebuild_connection(conn)
         ensure_migration_log_table(conn, cursor, dry_run)
         for migration in MIGRATIONS:
             if not dry_run and is_migration_applied(cursor, migration.name):

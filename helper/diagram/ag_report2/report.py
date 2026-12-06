@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import importlib.util
-import re
 from pathlib import Path
+import re
 from typing import Any, Mapping
+import importlib.util
 
 import arabic_reshaper
 from bidi.algorithm import get_display

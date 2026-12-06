@@ -5,8 +5,7 @@
 ورودی:  {"addict": {"score": 7.5, "level": 3}, ...}   level: ۱ نرمال، ۲ خفیف، ۳ متوسط، ۴ شدید
 Ported from the supplied r5/chart_scores.py; layout matches the template's image2.png frame.
 """
-from helper.diagram.scl_report3.svgkit import LEVELS, fa, svg_doc, text
-from helper.diagram.scl_report3.svgkit import PALETTE as P
+from helper.diagram.scl_report3.svgkit import LEVELS, PALETTE as P, fa, svg_doc, text
 
 NAMES = {
     "addict": "آمادگی برای اعتیاد", "body": "مشکلات جسمی", "sleep": "مشکلات خواب", "future": "ابهام در آینده",
