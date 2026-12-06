@@ -7,8 +7,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import UnicodeText
 
-from helper.db import architecture_migration
-from helper.db import rebuild_database
+from helper.db import architecture_migration, rebuild_database
 from helper.db.capacity_repair import (
     PACKAGE_REPAIR_MAP,
     PARENT_REPAIR_MAP,
