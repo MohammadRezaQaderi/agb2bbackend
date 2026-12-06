@@ -851,22 +851,40 @@ def _evidence_hashes(cursor):
 
 
 def _invalidate_phone_recovery_state(old_and_new_phones: set[str]) -> None:
-    """Clear phone-keyed OTP state; fail closed if the configured cache is unavailable."""
-    from config import REDIS_CACHE_OTP
-    from helper.redis_helper import redis_connection
+    """Clear only an explicitly isolated rehearsal Redis endpoint/database/cache."""
+    from config import REDIS_CACHE_OTP, REDIS_DB, REDIS_HOST, REDIS_PORT
+    from walrus import Database
 
-    import asyncio
-
-    async def clear() -> None:
-        cache_db = await redis_connection()
-        try:
-            cache = cache_db.cache(REDIS_CACHE_OTP)
-            for phone in sorted(old_and_new_phones):
-                cache.delete(phone)
-        finally:
-            cache_db.close()
-
-    asyncio.run(clear())
+    cache_name = os.environ.get("AG_REHEARSAL_OTP_CACHE", "").strip()
+    redis_host = os.environ.get("AG_REHEARSAL_REDIS_HOST", "").strip()
+    redis_port = os.environ.get("AG_REHEARSAL_REDIS_PORT", "").strip()
+    redis_db_index = os.environ.get("AG_REHEARSAL_REDIS_DB", "").strip()
+    require(
+        cache_name.startswith("AGB2B_REHEARSAL_") and cache_name != REDIS_CACHE_OTP,
+        "Set AG_REHEARSAL_OTP_CACHE to a dedicated AGB2B_REHEARSAL_* namespace distinct from the application OTP cache.",
+    )
+    require(
+        redis_host and redis_port.isdecimal() and redis_db_index.isdecimal(),
+        "Set explicit AG_REHEARSAL_REDIS_HOST, PORT and DB for the isolated rehearsal cache.",
+    )
+    isolated_endpoint = (redis_host.casefold(), int(redis_port), int(redis_db_index))
+    application_endpoint = (str(REDIS_HOST).casefold(), int(REDIS_PORT), int(REDIS_DB))
+    require(
+        isolated_endpoint != application_endpoint,
+        "The rehearsal Redis endpoint/database must differ from the application Redis endpoint/database.",
+    )
+    cache_db = Database(
+        host=redis_host,
+        port=int(redis_port),
+        db=int(redis_db_index),
+        password=os.environ.get("AG_REHEARSAL_REDIS_PASSWORD") or None,
+    )
+    try:
+        cache = cache_db.cache(cache_name)
+        for phone in sorted(old_and_new_phones):
+            cache.delete(phone)
+    finally:
+        cache_db.close()
 
 
 def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any]) -> None:
@@ -1641,6 +1659,8 @@ def cli() -> None:
             return
         require(args.confirm_account_reconciliation, "Explicit account reconciliation confirmation is required.")
         validate_approval_manifest(plan, manifest)
+        cursor.close()
+        conn.rollback()
         apply_sql_reconciliation(conn, plan, manifest)
         print("ACCOUNT_RECONCILIATION_APPLY_PASS", flush=True)
     finally:

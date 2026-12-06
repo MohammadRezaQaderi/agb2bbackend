@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+import pytest
+
+from helper.db import rebuild_database as rebuild
+
+
+class StrictCursor:
+    def __init__(self, connection):
+        self.connection = connection
+        self.closed = False
+        self.rows = []
+
+    def close(self):
+        self.closed = True
+
+    def execute(self, *_args, **_kwargs):
+        if self.connection.closed:
+            raise AssertionError("cursor access after connection close")
+        self.rows = []
+        return self
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class StrictConnection:
+    def __init__(self):
+        self.closed = False
+        self.cursors = []
+
+    def cursor(self):
+        if self.closed:
+            raise AssertionError("cursor access after connection close")
+        cursor = StrictCursor(self)
+        self.cursors.append(cursor)
+        return cursor
+
+    def close(self):
+        self.closed = True
+
+
+class SnapshotCursor:
+    def __init__(self, *, columns, settings, duplicate_groups):
+        self.columns = columns
+        self.settings = settings
+        self.duplicate_groups = duplicate_groups
+        self.rows = []
+        self.last_sql = ""
+        self.statements = []
+
+    def execute(self, sql, *params):
+        self.last_sql = sql
+        self.statements.append(sql)
+        normalized = " ".join(sql.casefold().split())
+        if normalized.startswith("select phone,user_id from dbo.users"):
+            self.rows = []
+        elif normalized.startswith("select user_id,phone,password,role from dbo.users"):
+            self.rows = []
+        elif "from sys.columns where object_id=object_id(n'dbo.setting')" in normalized:
+            self.rows = [(column,) for column in self.columns]
+        elif normalized.startswith("select setting_id,user_id,") and "from dbo.setting" in normalized:
+            self.rows = list(self.settings)
+        elif normalized.startswith("select user_id,") and "count_big(*) from dbo.setting" in normalized:
+            self.rows = list(self.duplicate_groups)
+        elif normalized.startswith("select setting_id from dbo.setting where user_id=?"):
+            user_id, package_name, quiz_id = params
+            self.rows = [
+                (row[0],) for row in self.settings if row[1] == user_id and row[2] == package_name and row[3] == quiz_id
+            ]
+        else:
+            raise AssertionError(f"Unexpected fake SQL: {sql}")
+        return self
+
+    def fetchall(self):
+        return list(self.rows)
+
+    def fetchmany(self, _size):
+        rows, self.rows = self.rows, []
+        return rows
+
+
+def test_legacy_snapshot_projects_ag_when_package_name_is_absent_and_handles_null_keys():
+    settings = [
+        (1072, 4768, "AG", 3, "same", "voice", 8, None, None),
+        (1073, 4768, "AG", 3, "same", "voice", 8, None, None),
+        (1074, None, "AG", None, "unrelated", "voice", None, None, None),
+    ]
+    cursor = SnapshotCursor(
+        columns={"setting_id", "user_id", "quiz_id", "description", "voice", "editor_id"},
+        settings=settings,
+        duplicate_groups=[(4768, "AG", 3, 2)],
+    )
+
+    snapshot = rebuild.legacy_duplicate_snapshot(cursor)
+
+    assert snapshot["setting_groups"] == {rebuild.EXPECTED_SETTING_GROUP}
+    assert rebuild.validate_setting_repair_snapshot(snapshot)[0] == 1
+    assert any("CAST('AG' AS varchar(25)) AS package_name" in sql for sql in cursor.statements)
+    assert any("GROUP BY user_id,quiz_id" in sql for sql in cursor.statements)
+    assert any(row[1] is None and row[3] is None for row in snapshot["setting_rows"])
+
+
+def test_legacy_snapshot_reports_duplicate_nullable_keys_without_crashing():
+    settings = [
+        (1, None, None, None, "a", "v", 1, None, None),
+        (2, None, None, None, "b", "v", 1, None, None),
+    ]
+    cursor = SnapshotCursor(
+        columns={"setting_id", "user_id", "package_name", "quiz_id", "description", "voice", "editor_id"},
+        settings=settings,
+        duplicate_groups=[(None, None, None, 2)],
+    )
+    snapshot = rebuild.legacy_duplicate_snapshot(cursor)
+    assert snapshot["setting_groups"] == {(None, None, None, (1, 2))}
+    with pytest.raises(RuntimeError, match="setting duplicate inventory"):
+        rebuild.validate_legacy_duplicate_inventory(
+            rebuild.EXPECTED_INITIAL_PHONE_GROUPS,
+            snapshot["setting_groups"],
+            compatibility_enabled=True,
+        )
+
+
+def test_prepare_command_passes_live_connection_through_to_preparation(monkeypatch):
+    first, second = StrictConnection(), StrictConnection()
+    applied = set()
+    connections = iter((first, second))
+    monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
+    monkeypatch.setattr(rebuild, "connect", lambda _server: next(connections))
+    monkeypatch.setattr(rebuild, "markers", lambda _cursor: set(applied))
+    monkeypatch.setattr(rebuild, "exists", lambda _cursor, table: table == "wCon")
+    monkeypatch.setattr(rebuild, "duplicate_groups", lambda _cursor: (set(), set()))
+    monkeypatch.setattr(rebuild, "approved_duplicates", lambda *_args: "clean")
+    monkeypatch.setattr(
+        rebuild, "legacy_duplicate_snapshot", lambda _cursor: {"phone_groups": set(), "setting_groups": set()}
+    )
+    monkeypatch.setattr(rebuild, "validate_legacy_duplicate_inventory", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(rebuild, "validate_setting_repair_snapshot", lambda _snapshot: None)
+    monkeypatch.setattr(rebuild, "repair", lambda _conn: applied.add(rebuild.REPAIR))
+
+    def apply_batch(_conn, sql):
+        if rebuild.STARTED in sql:
+            applied.add(rebuild.STARTED)
+        if rebuild.PREPARED in sql:
+            applied.add(rebuild.PREPARED)
+
+    def run_script(_server, name, *args):
+        if name == "live_migration.py" and "--stop-before-grants" in args:
+            applied.update(rebuild.LIVE_MARKERS)
+
+    monkeypatch.setattr(rebuild, "execute_batch", apply_batch)
+    monkeypatch.setattr(rebuild, "run_script", run_script)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "rebuild_database.py",
+            "--prepare-account-reconciliation",
+            "--legacy-rehearsal-compatibility",
+            "--target-database",
+            rebuild.TARGET,
+            "--expected-server",
+            "offline-fake",
+            "--confirm-offline-and-verified-backup",
+        ],
+    )
+
+    rebuild.main()
+
+    assert first.closed and second.closed
+    assert rebuild.PREPARED in applied
+
+
+def test_apply_command_passes_live_connection_to_continuation(monkeypatch):
+    conn = StrictConnection()
+    markers = set(
+        rebuild.LIVE_MARKERS + (rebuild.REPAIR, rebuild.STARTED, rebuild.PREPARED, rebuild.ACCOUNT_RECONCILIATION)
+    )
+    monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
+    monkeypatch.setattr(rebuild, "connect", lambda _server: conn)
+    monkeypatch.setattr(rebuild, "markers", lambda _cursor: markers)
+    monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor: None)
+    continuation_called = []
+
+    def continue_run(_args, connection):
+        connection.cursor()
+        continuation_called.append(True)
+
+    monkeypatch.setattr(rebuild, "continue_after_account_reconciliation", continue_run)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "rebuild_database.py",
+            "--apply",
+            "--target-database",
+            rebuild.TARGET,
+            "--expected-server",
+            "offline-fake",
+            "--confirm-offline-and-verified-backup",
+        ],
+    )
+
+    rebuild.main()
+
+    assert continuation_called == [True]
+    assert conn.closed
+
+
+def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(monkeypatch):
+    initial, after_grants, final = StrictConnection(), StrictConnection(), StrictConnection()
+    connections = iter((initial, after_grants, final))
+    pregrant = set(
+        rebuild.LIVE_MARKERS + (rebuild.REPAIR, rebuild.STARTED, rebuild.PREPARED, rebuild.ACCOUNT_RECONCILIATION)
+    )
+    grants_done = False
+    stages = []
+    snapshot = {
+        "phone_groups": rebuild.EXPECTED_PHONE_GROUPS,
+        "setting_groups": {rebuild.EXPECTED_SETTING_GROUP},
+        "setting_rows": [],
+    }
+    monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
+    monkeypatch.setattr(rebuild, "connect", lambda _server: next(connections))
+    monkeypatch.setattr(rebuild, "markers", lambda _cursor: pregrant | set(rebuild.GRANTS) if grants_done else pregrant)
+    monkeypatch.setattr(rebuild, "legacy_duplicate_snapshot", lambda _cursor: snapshot)
+    monkeypatch.setattr(rebuild, "validate_setting_repair_snapshot", lambda _snapshot: (1, "setting-hash"))
+    monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor: None)
+    monkeypatch.setattr(rebuild, "balance_snapshot", lambda _cursor: {})
+    monkeypatch.setattr(rebuild, "grant_audit_snapshot", lambda _cursor: [])
+    monkeypatch.setattr(rebuild, "users_requiring_grants", lambda _rows, _markers: [])
+    monkeypatch.setattr(rebuild, "verify_grant_audit_delta", lambda *_args: None)
+    monkeypatch.setattr(rebuild, "repair_reviewed_setting", lambda *_args: snapshot)
+    monkeypatch.setattr(rebuild, "expected_balances", lambda *_args: {})
+    monkeypatch.setattr(rebuild, "ensure_product_schema", lambda _conn: None)
+    monkeypatch.setattr(rebuild, "purchase_schema", lambda _conn: None)
+    monkeypatch.setattr(rebuild, "verify_fresh_schema_parity", lambda _cursor: None)
+    monkeypatch.setattr(rebuild, "quiz_plan", lambda _cursor: (0, 0, 0, 0))
+    monkeypatch.setattr(rebuild, "verify", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(rebuild, "save_capacity_evidence", lambda _conn: None)
+    monkeypatch.setattr(rebuild, "save_legacy_evidence", lambda *_args: None)
+    monkeypatch.setattr(rebuild, "execute_batch", lambda *_args: None)
+
+    def run_script(_server, name, *args):
+        nonlocal grants_done
+        stages.append((name, args))
+        if name == "live_migration.py":
+            grants_done = True
+
+    monkeypatch.setattr(rebuild, "run_script", run_script)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "rebuild_database.py",
+            "--apply",
+            "--legacy-rehearsal-compatibility",
+            "--target-database",
+            rebuild.TARGET,
+            "--expected-server",
+            "offline-fake",
+            "--confirm-offline-and-verified-backup",
+            "--expected-attempts",
+            "0",
+            "--expected-answers",
+            "0",
+            "--expected-skipped",
+            "0",
+            "--expected-duplicates",
+            "0",
+        ],
+    )
+
+    rebuild.main()
+
+    assert initial.closed and after_grants.closed and final.closed
+    migration_stages = [stage[0] for stage in stages]
+    assert migration_stages.index("live_migration.py") < migration_stages.index("migrate_quiz_answers.py")
+    assert [args[0] for name, args in stages if name == "migrate_quiz_answers.py"] == [
+        "--dry-run",
+        "--apply",
+        "--verify-only",
+    ]

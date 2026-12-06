@@ -234,7 +234,12 @@ set "AG_DB_SERVER=<exact-server-name-from-SSMS>"
 set "AG_DB_DRIVER=ODBC Driver 17 for SQL Server"
 set "AG_DB_TRUST_CERT=yes"
 set "AG_MELLAT_ENABLED=false"
+set "AG_REHEARSAL_OTP_CACHE=AGB2B_REHEARSAL_OTP"
+set "AG_REHEARSAL_REDIS_HOST=<isolated-cache-host>"
+set "AG_REHEARSAL_REDIS_PORT=<isolated-cache-port>"
+set "AG_REHEARSAL_REDIS_DB=<isolated-db-index-distinct-from-application>"
 rem Inject AG_DB_UID and AG_DB_PWD from the approved Windows secret store.
+rem Inject AG_REHEARSAL_REDIS_PASSWORD from the isolated cache secret store if required.
 python helper\db\rebuild_database.py --dry-run --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
 ```
 
@@ -268,9 +273,14 @@ python helper\db\account_reconciliation.py --preview --target-database AGB2B_REH
 
 After the owner signs off on the preview hash, fill every required approval
 field in `account-approval.json`. This file includes the exact phone values and
-profile identity hashes; keep it private. Apply once, then verify the durable
-marker and hashes. The tool clears OTP cache entries for both old and new
-phone values and deletes bearer tokens for removed or corrected accounts:
+profile identity hashes; keep it private. Configure the explicit rehearsal
+Redis host, port, database index, and cache namespace shown above. The endpoint
+and database must differ from the application Redis endpoint/database, and the
+cache name must begin `AGB2B_REHEARSAL_` and differ from `REDIS_CACHE_OTP`.
+The tool refuses to clear phone keys if any isolation setting is missing or
+matches the application target. Apply once, then verify the durable marker and
+hashes. It clears OTP entries only in that isolated cache and deletes bearer
+tokens for removed or corrected accounts:
 
 ```bat
 python helper\db\account_reconciliation.py --apply --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --runtime-manifest "%TEMP%\AGB2B-private\account-approval.json" --confirm-account-reconciliation

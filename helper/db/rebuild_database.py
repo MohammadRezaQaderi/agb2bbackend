@@ -767,22 +767,35 @@ def legacy_duplicate_snapshot(cur):
     ).fetchall()
     phone_groups, phone_digest = reviewed_phone_inventory(phone_rows)
     account_digest = digest_cursor(cur, "SELECT user_id,phone,password,role FROM dbo.users ORDER BY user_id")
+    setting_columns = {
+        str(row[0]).casefold()
+        for row in cur.execute(
+            "SELECT name FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.setting') ORDER BY column_id"
+        ).fetchall()
+    }
+    require(
+        {"setting_id", "user_id", "quiz_id", "description", "voice", "editor_id"} <= setting_columns,
+        "Legacy dbo.setting lacks columns required to inspect the reviewed duplicate.",
+    )
+    package_projection = "package_name" if "package_name" in setting_columns else "CAST('AG' AS varchar(25))"
+    package_group = "package_name," if "package_name" in setting_columns else ""
+    created_projection = "created_time" if "created_time" in setting_columns else "CAST(NULL AS datetime)"
+    edited_projection = "edited_time" if "edited_time" in setting_columns else "CAST(NULL AS datetime)"
     setting_rows = cur.execute(
-        "SELECT setting_id,user_id,package_name,quiz_id,description,voice,editor_id,created_time,edited_time "
+        "SELECT setting_id,user_id,"
+        f"{package_projection} AS package_name,quiz_id,description,voice,editor_id,"
+        f"{created_projection} AS created_time,{edited_projection} AS edited_time "
         "FROM dbo.setting ORDER BY setting_id"
     ).fetchall()
     dup_rows = cur.execute(
-        "SELECT user_id,package_name,quiz_id,COUNT_BIG(*) FROM dbo.setting "
-        "GROUP BY user_id,package_name,quiz_id HAVING COUNT_BIG(*)>1"
+        "SELECT user_id,"
+        f"{package_projection} AS package_name,quiz_id,COUNT_BIG(*) FROM dbo.setting "
+        f"GROUP BY user_id,{package_group}quiz_id HAVING COUNT_BIG(*)>1"
     ).fetchall()
     setting_groups = set()
     for uid, package, quiz, _ in dup_rows:
-        ids = tuple(
-            int(row[0])
-            for row in setting_rows
-            if int(row[1]) == int(uid) and str(row[2]) == str(package) and int(row[3]) == int(quiz)
-        )
-        setting_groups.add((int(uid), str(package), int(quiz), ids))
+        ids = tuple(int(row[0]) for row in setting_rows if row[1] == uid and row[2] == package and row[3] == quiz)
+        setting_groups.add((uid, package, quiz, ids))
     return {
         "phone_groups": phone_groups,
         "phone_inventory": phone_digest,
@@ -796,7 +809,7 @@ def legacy_duplicate_snapshot(cur):
 def validate_setting_repair_snapshot(snapshot):
     group = snapshot["setting_groups"]
     require(group == {EXPECTED_SETTING_GROUP}, "Reviewed setting key/IDs changed; stop for manual review.")
-    rows = [row for row in snapshot["setting_rows"] if int(row[1]) == 4768 and str(row[2]) == "AG" and int(row[3]) == 3]
+    rows = [row for row in snapshot["setting_rows"] if _is_reviewed_setting_row(row)]
     require(
         len(rows) == 2 and {int(row[0]) for row in rows} == {1072, 1073},
         "Reviewed setting pair is incomplete or has unexpected rows.",
@@ -820,8 +833,12 @@ def reviewed_setting_repair_plan(rows, dependencies=()):
 
 
 def reviewed_setting_source_digest(snapshot):
-    rows = [row for row in snapshot["setting_rows"] if int(row[1]) == 4768 and str(row[2]) == "AG" and int(row[3]) == 3]
+    rows = [row for row in snapshot["setting_rows"] if _is_reviewed_setting_row(row)]
     return digest_records(rows)
+
+
+def _is_reviewed_setting_row(row):
+    return len(row) >= 4 and row[1] == 4768 and row[2] == "AG" and row[3] == 3
 
 
 def setting_pair_after_snapshot(cur):
@@ -1492,7 +1509,6 @@ def main():
             )
             verify_sql_reconciliation(cur)
             require(args.confirm_offline_and_verified_backup, "Explicit offline/backup confirmation required.")
-            conn.close()
             continue_after_account_reconciliation(args, conn)
             return
         require(
@@ -1532,7 +1548,6 @@ def main():
             legacy_snapshot["setting_groups"],
             compatibility_enabled=args.legacy_rehearsal_compatibility,
         )
-        conn.close()
         prepare_account_reconciliation(conn, args.expected_server)
         print("ACCOUNT_RECONCILIATION_PREPARED; review the private reconciliation preview before grants.", flush=True)
         return

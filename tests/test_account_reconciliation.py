@@ -21,6 +21,7 @@ from helper.db.account_reconciliation import (
     validate_account_reconciliation_checkpoint,
     validate_phone_corrections,
     validate_reconciliation_target,
+    _invalidate_phone_recovery_state,
 )
 
 
@@ -247,6 +248,120 @@ def test_account_reconciliation_marker_prevents_a_second_apply_and_grants_are_to
         validate_account_reconciliation_checkpoint({PREPARED, ACCOUNT_RECONCILIATION})
     with pytest.raises(ReconciliationError, match="before PSY"):
         validate_account_reconciliation_checkpoint({PREPARED, GRANTS[0]})
+
+
+def test_otp_invalidation_requires_and_uses_an_isolated_rehearsal_cache(monkeypatch):
+    import config
+
+    deleted = []
+    database_arguments = []
+
+    class FakeCache:
+        def delete(self, key):
+            deleted.append(key)
+
+    class FakeDatabase:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            database_arguments.append(kwargs)
+
+        def cache(self, name):
+            assert name == "AGB2B_REHEARSAL_OTP"
+            return FakeCache()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("walrus.Database", FakeDatabase)
+    monkeypatch.setattr(config, "REDIS_CACHE_OTP", "verify_cache_AG")
+    monkeypatch.setenv("AG_REHEARSAL_OTP_CACHE", "AGB2B_REHEARSAL_OTP")
+    monkeypatch.setenv("AG_REHEARSAL_REDIS_HOST", "isolated-redis")
+    monkeypatch.setenv("AG_REHEARSAL_REDIS_PORT", "6380")
+    monkeypatch.setenv("AG_REHEARSAL_REDIS_DB", "7")
+    _invalidate_phone_recovery_state({"old-phone", "new-phone"})
+    assert deleted == ["new-phone", "old-phone"]
+    assert database_arguments == [{"host": "isolated-redis", "port": 6380, "db": 7, "password": None}]
+
+    monkeypatch.setenv("AG_REHEARSAL_OTP_CACHE", "verify_cache_AG")
+    with pytest.raises(ReconciliationError, match="dedicated"):
+        _invalidate_phone_recovery_state({"phone"})
+    monkeypatch.setenv("AG_REHEARSAL_OTP_CACHE", "AGB2B_REHEARSAL_OTP")
+    monkeypatch.setenv("AG_REHEARSAL_REDIS_HOST", config.REDIS_HOST)
+    monkeypatch.setenv("AG_REHEARSAL_REDIS_PORT", str(config.REDIS_PORT))
+    monkeypatch.setenv("AG_REHEARSAL_REDIS_DB", str(config.REDIS_DB))
+    with pytest.raises(ReconciliationError, match="must differ"):
+        _invalidate_phone_recovery_state({"phone"})
+
+
+def test_apply_cli_ends_read_snapshot_before_starting_approved_transaction(monkeypatch, tmp_path):
+    import json
+    import sys
+
+    from helper.db import account_reconciliation as reconciliation
+    from helper.db.rebuild_database import PREPARED
+
+    class Cursor:
+        closed = False
+
+        def execute(self, *_args, **_kwargs):
+            return self
+
+        def fetchall(self):
+            return [(PREPARED,)]
+
+        def close(self):
+            self.closed = True
+
+    class Connection:
+        def __init__(self):
+            self.rollbacks = 0
+            self.closed = False
+            self.current_cursor = Cursor()
+
+        def cursor(self):
+            return self.current_cursor
+
+        def rollback(self):
+            self.rollbacks += 1
+
+        def close(self):
+            self.closed = True
+
+    runtime_manifest = tmp_path / "private-approval.json"
+    runtime_manifest.write_text(json.dumps({"phone_corrections": {}}), encoding="utf-8")
+    conn = Connection()
+    monkeypatch.setenv("AG_DB_DATABASE", "AGB2B_REHEARSAL_COPY")
+    monkeypatch.setattr(reconciliation, "connect_expected", lambda _server: conn)
+    monkeypatch.setattr(reconciliation, "read_snapshot", lambda _cursor: {"snapshot": "only-for-test"})
+    monkeypatch.setattr(reconciliation, "build_preview", lambda *_args: {"preview_sha256": "preview-hash"})
+    monkeypatch.setattr(reconciliation, "validate_approval_manifest", lambda *_args: None)
+
+    def apply_after_rollback(connection, _plan, _manifest):
+        assert connection is conn
+        assert connection.rollbacks == 1
+        assert connection.current_cursor.closed
+
+    monkeypatch.setattr(reconciliation, "apply_sql_reconciliation", apply_after_rollback)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "account_reconciliation.py",
+            "--apply",
+            "--target-database",
+            "AGB2B_REHEARSAL_COPY",
+            "--expected-server",
+            "offline-fake",
+            "--runtime-manifest",
+            str(runtime_manifest),
+            "--confirm-account-reconciliation",
+        ],
+    )
+
+    reconciliation.cli()
+
+    assert conn.rollbacks == 2
+    assert conn.closed
 
 
 def test_cross_organization_profile_context_blocks_ownership_changes():
