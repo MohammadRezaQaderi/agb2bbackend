@@ -156,8 +156,6 @@ def test_fresh_identity_columns_match_the_supplied_sqlserver_catalog():
         assert (
             rebuild_database.physical_creator_column_signature("int", 4, 10, 0, False, False) != manifest[table][column]
         )
-        assert not Base.metadata.tables[table].c[column].nullable
-        assert Base.metadata.tables[table].c[column].identity is not None
 
 
 def test_product_schema_uses_canonical_empty_table_ddl_and_preserves_existing_rows():

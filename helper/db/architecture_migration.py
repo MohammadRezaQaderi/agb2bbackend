@@ -769,7 +769,7 @@ def ensure_quiz_package_versioning(conn: Any, cursor: Any, dry_run: bool) -> Non
                 WHERE package_name IS NULL OR LTRIM(RTRIM(package_name)) = ''
                 """,
                 dry_run,
-                "backfill new setting.package_name as AG",
+                "backfill setting.package_name as AG",
             )
         if setting_had_package_name:
             normalize_required_column(conn, cursor, "setting", "package_name", "VARCHAR(25) NOT NULL", dry_run)
