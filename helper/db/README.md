@@ -74,11 +74,16 @@ the other reviewed accounts are reconciled under the private approval manifest.
 The absent phone unique index is reported as a legacy schema exception. Such a
 run reports `REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS` and is not production-ready.
 
-The reviewed account plan removes 14 accounts: `6740->6739`, `11695->9247`,
-`6162->6163`, `12628->12626`, `6453->6456`, `8719->8720`,
-`3897/3898/3899->3896`, `3425->3393`, `5013->4840`, `1685->1684`,
-`11589->11561`, and proposed `5473->5472`. The last proposal requires explicit
-owner approval because profile names differ. Protected unresolved groups are
+The reviewed account plan removes 14 accounts. Nine same-role merges are
+`6740->6739`, `11695->9247`, `6162->6163`, `12628->12626`, `6453->6456`,
+`8719->8720`, `3425->3393`, `5013->4840`, and proposed `5473->5472`. The last
+proposal requires explicit owner approval because profile names differ. Five
+accounts have separate retirement decisions: archive school profile and
+settings for 11589 while preserving institute 11561 unchanged; retire 3897,
+3898, 3899, and 1685 only if each is still profile-less `ocon`, has no
+unexpected references, and has no capacity balance. These four are not merged
+into 3896 or 1684. Any capacity balance on any retirement account blocks apply
+for review; no entitlement is transferred or discarded. Protected unresolved groups are
 `9241/11468` and `5901/11926`; both accounts and relationships remain. The
 approved institute transfer counts are 3 students, 1 consultant, and 3 student
 access references from 11695; and 1 of each from 6740. Expected final student
@@ -93,11 +98,12 @@ The two consultant replacement numbers are supplied privately at runtime and
 must never be committed. The generated approval checklist is bound to the exact
 preview SHA-256 and covers removals, profile choices, ownership transfers,
 phone identities, capacity balances, settings and deletions. The 11589 setting
-must be explicitly archived or transferred. For capacity collisions, used
+must be archived; no cross-role transfer to institute 11561 is permitted. For capacity collisions, used
 history is preserved and summed; source allowance is retained only when the
 operator explicitly approves it as valid. No free grant is silently summed.
 The private approval JSON contains `format_version`, `preview_sha256`, exact
-`approved_account_removals` and `approved_merge_map`,
+`approved_account_removals`, `approved_merge_map`, and exact
+`approved_account_retirements`,
 `approved_unresolved_phone_groups`, `phone_corrections`,
 `phone_account_identity_approvals`, `profile_decisions` (including acknowledged
 differing fields), reference-inventory hashes, explicit ownership/capacity

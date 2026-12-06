@@ -9,6 +9,8 @@ from helper.db.account_reconciliation import (
     EXPECTED_LEGACY_PHONE_GROUPS,
     EXPECTED_OWNERSHIP_TRANSFERS,
     EXPECTED_USERS_AFTER,
+    ACCOUNT_RETIREMENTS,
+    REMOVED_ACCOUNT_IDS,
     PHONE_CORRECTION_IDS,
     UNRESOLVED_GROUPS,
     ReconciliationError,
@@ -33,7 +35,15 @@ def make_snapshot():
         phones_by_user.update({user_id: phone for user_id in group})
     users = []
     for user_id in range(1, 18851):
-        role = "con" if user_id in PHONE_CORRECTION_IDS else "ins"
+        role = (
+            "con"
+            if user_id in PHONE_CORRECTION_IDS
+            else "sch"
+            if user_id == 11589
+            else "ocon"
+            if user_id in {3896, 3897, 3898, 3899, 1684, 1685}
+            else "ins"
+        )
         users.append(
             {
                 "user_id": user_id,
@@ -44,7 +54,9 @@ def make_snapshot():
         )
     profiles = {table: [] for table in ("ins", "sch", "ocon", "con", "stu")}
     for user_id in sorted(set(ACCOUNT_MERGES) | set(ACCOUNT_MERGES.values())):
-        profiles["ins"].append({"user_id": user_id, "ins_id": user_id + 100000, "name": f"ins-{user_id}"})
+        role = next(user["role"] for user in users if user["user_id"] == user_id)
+        profiles[role].append({"user_id": user_id, f"{role}_id": user_id + 100000, "name": f"{role}-{user_id}"})
+    profiles["sch"].append({"user_id": 11589, "sch_id": 215589, "name": "school-11589"})
     for user_id in PHONE_CORRECTION_IDS:
         profiles["con"].append({"user_id": user_id, "con_id": user_id + 200000, "name": f"con-{user_id}"})
     references = [
@@ -105,6 +117,7 @@ def make_plan(snapshot=None, replacements=None):
 
 def approved_manifest(plan):
     manifest = approval_template(plan)
+    manifest["retirement_profile_decisions"] = {key: "archive" for key in plan["retirement_profile_actions_required"]}
     manifest["approve_ownership_transfers"] = True
     manifest["approve_capacity_history_preservation"] = True
     manifest["approve_capacity_transfers"] = True
@@ -133,12 +146,23 @@ def test_preview_and_approval_enforce_exact_inventory_and_expected_ownership():
     plan = make_plan()
     manifest = approved_manifest(plan)
     validate_approval_manifest(plan, manifest)
+    incorrect_retirement = copy.deepcopy(manifest)
+    incorrect_retirement["approved_account_retirements"][0]["action"] = "merge"
+    with pytest.raises(ReconciliationError, match="retirement inventory"):
+        validate_approval_manifest(plan, incorrect_retirement)
+    incorrect_school_archive = copy.deepcopy(manifest)
+    incorrect_school_archive["retirement_profile_decisions"]["sch:11589"] = "transfer"
+    with pytest.raises(ReconciliationError, match="school profile retirement"):
+        validate_approval_manifest(plan, incorrect_school_archive)
     assert plan["expected_user_count_after"] == EXPECTED_USERS_AFTER == 18836
     assert plan["account_merges"] == [
         {"loser_user_id": loser, "keeper_user_id": ACCOUNT_MERGES[loser], "action": "merge_then_remove"}
         for loser in sorted(ACCOUNT_MERGES)
     ]
     assert plan["ownership_transfer_counts"]["11695.stu.owner_user_id"] == 3
+    assert plan["account_retirements"] == [
+        {"user_id": user_id, "action": action} for user_id, action in sorted(ACCOUNT_RETIREMENTS.items())
+    ]
     assert plan["ownership_transfer_counts"]["6740.student_package_access.owner_user_id"] == 1
     assert plan["projected_student_owner_counts"] == {9247: 5, 6739: 49}
     assert plan["unresolved_phone_groups"] == [list(pair) for pair in UNRESOLVED_GROUPS]
@@ -161,8 +185,9 @@ def test_successful_synthetic_merge_preserves_ownership_capacity_history_and_set
     manifest = approved_manifest(plan)
     state = {
         "users": make_snapshot()["users"],
+        "profiles": make_snapshot()["profiles"],
         "ownership": [{"owner_user_id": 11695, "student_id": 10}, {"owner_user_id": 6740, "student_id": 11}],
-        "capacity": [{"user_id": 11589, "used": 2, "allowed": 5}],
+        "capacity": [],
         "capacity_history": [{"id": 1, "user_id": 11589, "actor_user_id": 13, "change": 1}],
         "settings": [{"setting_id": 11590, "user_id": 11589, "description": "reviewed"}],
     }
@@ -170,12 +195,48 @@ def test_successful_synthetic_merge_preserves_ownership_capacity_history_and_set
     users = {row["user_id"]: row for row in result["users"]}
     assert len(users) == 18836
     assert 6740 not in users and 11695 not in users and 5473 not in users
+    assert not (set(REMOVED_ACCOUNT_IDS) & users.keys())
+    assert users[11561] == next(user for user in make_snapshot()["users"] if user["user_id"] == 11561)
     assert users[11984]["phone"] == "09123456001"
     assert {row["owner_user_id"] for row in result["ownership"]} == {6739, 9247}
-    assert result["capacity"] == [{"user_id": 11561, "used": 2, "allowed": 5}]
+    assert result["capacity"] == []
     assert result["capacity_history"] == state["capacity_history"]
     assert result["setting_archive"] == [{"setting_id": 11590, "user_id": 11589, "description": "reviewed"}]
+    assert result["profile_archive"] == [{"user_id": 11589, "sch_id": 215589, "name": "school-11589"}]
+    assert result["profiles"]["sch"] == []
     assert state["users"][11588]["user_id"] == 11589  # input was not mutated
+
+
+def test_school_retirement_is_archived_not_cross_role_merged_and_ocon_retirements_need_clean_dependencies():
+    snapshot = make_snapshot()
+    plan = make_plan(snapshot)
+    manifest = approved_manifest(plan)
+    validate_approval_manifest(plan, manifest)
+    assert 11589 not in ACCOUNT_MERGES
+    assert {row["user_id"] for row in plan["profiles"]["sch"]} == {11589}
+    assert {user_id for user_id, _ in [(r["user_id"], r["action"]) for r in plan["account_retirements"]]} == set(
+        ACCOUNT_RETIREMENTS
+    )
+    assert plan["setting_decisions_required"] == [
+        {"setting_id": 11590, "loser": 11589, "keeper": None, "conflict": False, "decision_key": "11590"}
+    ]
+
+    blocked_capacity = make_snapshot()
+    blocked_capacity["capacity_rows"] = [
+        {"user_id": 3897, "capacity_package_id": 41, "package_name": "PSY", "allowed": 2, "used": 1}
+    ]
+    blocked_plan = make_plan(blocked_capacity)
+    blocked_manifest = approved_manifest(blocked_plan)
+    with pytest.raises(ReconciliationError, match="unresolved references or schema blockers"):
+        validate_approval_manifest(blocked_plan, blocked_manifest)
+
+    blocked_dependency = make_snapshot()
+    blocked_dependency["references"].append(
+        {"source_user_id": 3898, "table": "dbo.quiz_attempt", "column": "owner_user_id", "count": 1}
+    )
+    blocked_plan = make_plan(blocked_dependency)
+    with pytest.raises(ReconciliationError, match="unresolved references or schema blockers"):
+        validate_approval_manifest(blocked_plan, approved_manifest(blocked_plan))
 
 
 def test_unexpected_phone_group_or_incorrect_identity_inventory_stops_preview():

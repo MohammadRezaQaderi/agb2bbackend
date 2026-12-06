@@ -27,15 +27,20 @@ ACCOUNT_MERGES = {
     12628: 12626,
     6453: 6456,
     8719: 8720,
-    3897: 3896,
-    3898: 3896,
-    3899: 3896,
     3425: 3393,
     5013: 4840,
-    1685: 1684,
-    11589: 11561,
     5473: 5472,
 }
+# These accounts are retired under distinct, reviewed rules. They are never
+# represented as cross-role merges or capacity transfers.
+ACCOUNT_RETIREMENTS = {
+    11589: "archive_school_profile_and_settings",
+    3897: "retire_profileless_ocon_after_dependency_and_capacity_checks",
+    3898: "retire_profileless_ocon_after_dependency_and_capacity_checks",
+    3899: "retire_profileless_ocon_after_dependency_and_capacity_checks",
+    1685: "retire_profileless_ocon_after_dependency_and_capacity_checks",
+}
+REMOVED_ACCOUNT_IDS = set(ACCOUNT_MERGES) | set(ACCOUNT_RETIREMENTS)
 PHONE_CORRECTION_IDS = (11984, 12554)
 UNRESOLVED_GROUPS = ((9241, 11468), (5901, 11926))
 EXPECTED_LEGACY_PHONE_GROUPS = {
@@ -182,7 +187,7 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         "User count or user ID uniqueness differs from reviewed source evidence.",
     )
     require(
-        set(ACCOUNT_MERGES) <= ids and set(ACCOUNT_MERGES.values()) <= ids,
+        REMOVED_ACCOUNT_IDS <= ids and set(ACCOUNT_MERGES.values()) <= ids,
         "An approved source or keeper account is missing.",
     )
     corrections = validate_phone_corrections(users, phone_replacements)
@@ -205,6 +210,16 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
                 sum(int(row["user_id"]) == user_id for row in profiles.get(profile_table, [])) == 1,
                 f"Account {user_id} has no unique {profile_table} profile for reconciliation.",
             )
+    require(
+        role_by_id[11589] == "sch" and sum(int(row["user_id"]) == 11589 for row in profiles.get("sch", [])) == 1,
+        "Account 11589 must remain the reviewed school account with exactly one school profile.",
+    )
+    for user_id in (3897, 3898, 3899, 1685):
+        require(
+            role_by_id[user_id] == "ocon"
+            and not any(int(row["user_id"]) == user_id for row in profiles.get("ocon", [])),
+            f"Account {user_id} must be the reviewed profile-less ocon account.",
+        )
     for user_id in PHONE_CORRECTION_IDS:
         require(role_by_id[user_id] == "con", f"Phone correction account {user_id} is not a consultant.")
         require(
@@ -234,7 +249,7 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
 
     import copy
 
-    post_users = copy.deepcopy([user for user in users if int(user["user_id"]) not in ACCOUNT_MERGES])
+    post_users = copy.deepcopy([user for user in users if int(user["user_id"]) not in REMOVED_ACCOUNT_IDS])
     for user in post_users:
         user_id = int(user["user_id"])
         if user_id in corrections:
@@ -300,10 +315,18 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
     setting_decisions_required = []
     for row in settings:
         setting_id, owner = int(row["setting_id"]), int(row.get("user_id") or -1)
-        if owner not in ACCOUNT_MERGES:
+        if owner not in REMOVED_ACCOUNT_IDS:
             continue
-        keeper = ACCOUNT_MERGES[owner]
-        conflict = (keeper, str(row.get("package_name")), int(row.get("quiz_id") or -1)) in setting_keys
+        keeper = ACCOUNT_MERGES.get(owner)
+        conflict = (
+            keeper is not None
+            and (
+                keeper,
+                str(row.get("package_name")),
+                int(row.get("quiz_id") or -1),
+            )
+            in setting_keys
+        )
         setting_decisions_required.append(
             {
                 "setting_id": setting_id,
@@ -341,16 +364,42 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         "delete_setting_id": 1073,
         "identical_content_sha256": sha256(pair_content(pair_rows[1072])),
     }
+    retirement_capacity_blockers = [
+        {"user_id": int(row["user_id"]), "reason": "retirement capacity requires explicit review"}
+        for row in snapshot.get("capacity_rows", [])
+        if int(row["user_id"]) in ACCOUNT_RETIREMENTS
+    ]
+    retirement_reference_blockers = [
+        ref
+        for ref in refs
+        if ref.get("source_user_id") in ACCOUNT_RETIREMENTS
+        and int(ref.get("count", 0)) > 0
+        and not ref.get("preserve_historical")
+        and ref.get("table") not in {"dbo.setting", "dbo.sch"}
+    ]
+    retirement_profile_reference_blockers = [
+        ref
+        for ref in snapshot.get("profile_id_references", [])
+        if any(
+            int(profile.get("user_id", -1)) in ACCOUNT_RETIREMENTS
+            and int(profile.get("identity_id", -2)) == ref.get("source_profile_id")
+            for rows in profiles.values()
+            for profile in rows
+        )
+    ]
     plan = {
         "format_version": 1,
         "source_user_count": len(users),
         "affected_accounts": [
             {"user_id": int(user["user_id"]), "phone": user.get("phone"), "role": user.get("role")}
             for user in users
-            if int(user["user_id"]) in (set(ACCOUNT_MERGES) | set(ACCOUNT_MERGES.values()) | set(PHONE_CORRECTION_IDS))
+            if int(user["user_id"]) in (REMOVED_ACCOUNT_IDS | set(ACCOUNT_MERGES.values()) | set(PHONE_CORRECTION_IDS))
         ],
         "expected_user_count_after": EXPECTED_USERS_AFTER,
         "account_merges": operations,
+        "account_retirements": [
+            {"user_id": user_id, "action": action} for user_id, action in sorted(ACCOUNT_RETIREMENTS.items())
+        ],
         "phone_corrections": phone_ops,
         "phone_account_identity_approvals": phone_identity_approvals,
         "initial_phone_duplicate_groups": [list(group) for group in sorted(EXPECTED_LEGACY_PHONE_GROUPS)],
@@ -366,6 +415,7 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         "profile_collisions": profile_collisions,
         "cross_organization_blockers": cross_organization_differences,
         "profile_actions_required": sorted(profile_actions_required),
+        "retirement_profile_actions_required": ["sch:11589"],
         "capacity_rows": snapshot.get("capacity_rows", []),
         "capacity_transfer_inventory_sha256": sha256(snapshot.get("capacity_rows", [])),
         "capacity_collisions": capacity_collisions,
@@ -384,13 +434,16 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         + snapshot.get("capacity_dependency_blockers", [])
         + snapshot.get("setting_dependency_blockers", [])
         + snapshot.get("operational_trigger_blockers", [])
+        + retirement_capacity_blockers
+        + retirement_reference_blockers
+        + retirement_profile_reference_blockers
         + cross_organization_differences
         + [
             ref
             for ref in snapshot.get("profile_id_references", [])
             if not ref.get("supported")
             and any(
-                int(profile.get("user_id", -1)) in ACCOUNT_MERGES
+                int(profile.get("user_id", -1)) in REMOVED_ACCOUNT_IDS
                 and int(profile.get("identity_id", -2)) == ref["source_profile_id"]
                 for rows in profiles.values()
                 for profile in rows
@@ -402,7 +455,7 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
 
 
 def validate_approval_manifest(plan: dict[str, Any], manifest: dict[str, Any]) -> None:
-    expected_losers = sorted(ACCOUNT_MERGES)
+    expected_losers = sorted(REMOVED_ACCOUNT_IDS)
     require(manifest.get("format_version") == 1, "Unsupported approval manifest version.")
     require(
         manifest.get("preview_sha256") == plan["preview_sha256"], "Approval does not match the exact current preview."
@@ -414,6 +467,11 @@ def validate_approval_manifest(plan: dict[str, Any], manifest: dict[str, Any]) -
     require(
         manifest.get("approved_merge_map") == {str(k): v for k, v in sorted(ACCOUNT_MERGES.items())},
         "Approved merge map differs from the reviewed cleanup proposal.",
+    )
+    require(
+        manifest.get("approved_account_retirements")
+        == [{"user_id": user_id, "action": action} for user_id, action in sorted(ACCOUNT_RETIREMENTS.items())],
+        "Approved retirement inventory differs from the exact reviewed profile-less and school retirements.",
     )
     require(
         manifest.get("approved_unresolved_phone_groups") == [list(pair) for pair in UNRESOLVED_GROUPS],
@@ -456,6 +514,11 @@ def validate_approval_manifest(plan: dict[str, Any], manifest: dict[str, Any]) -
                 decision.get("acknowledged_differing_fields") == matching["differing_fields"],
                 f"Profile differences for {key} require explicit acknowledgement.",
             )
+    retirement_profiles = plan.get("retirement_profile_actions_required", [])
+    require(
+        manifest.get("retirement_profile_decisions") == {key: "archive" for key in retirement_profiles},
+        "The school profile retirement must be explicitly approved for archival.",
+    )
     require(
         manifest.get("approve_ownership_transfers") is True,
         "Ownership transfer inventory requires explicit operator approval.",
@@ -503,7 +566,10 @@ def validate_approval_manifest(plan: dict[str, Any], manifest: dict[str, Any]) -
     )
     for item in plan["setting_decisions_required"]:
         action = setting_decisions[str(item["setting_id"])]
-        require(action in {"archive", "transfer"}, f"Setting {item['setting_id']} needs an archive/transfer decision.")
+        require(
+            action in ({"archive"} if item["keeper"] is None else {"archive", "transfer"}),
+            f"Setting {item['setting_id']} needs an allowed archive/transfer decision.",
+        )
         require(
             not item["conflict"] or action == "archive",
             f"Setting {item['setting_id']} conflicts at the keeper; explicitly archive it.",
@@ -511,8 +577,8 @@ def validate_approval_manifest(plan: dict[str, Any], manifest: dict[str, Any]) -
     for item in plan["setting_decisions_required"]:
         if item["loser"] == 11589:
             require(
-                setting_decisions[item["decision_key"]] in {"archive", "transfer"},
-                "11589's setting requires reviewed archive or compatible transfer.",
+                setting_decisions[item["decision_key"]] == "archive",
+                "11589's school setting must be archived; cross-role transfer is prohibited.",
             )
     require(manifest.get("approve_phone_corrections") is True, "Verified replacement phones require explicit approval.")
     require(
@@ -527,8 +593,11 @@ def approval_template(plan: dict[str, Any]) -> dict[str, Any]:
     return {
         "format_version": 1,
         "preview_sha256": plan["preview_sha256"],
-        "approved_account_removals": sorted(ACCOUNT_MERGES),
+        "approved_account_removals": sorted(REMOVED_ACCOUNT_IDS),
         "approved_merge_map": {str(key): value for key, value in sorted(ACCOUNT_MERGES.items())},
+        "approved_account_retirements": [
+            {"user_id": user_id, "action": action} for user_id, action in sorted(ACCOUNT_RETIREMENTS.items())
+        ],
         "approved_unresolved_phone_groups": [list(pair) for pair in UNRESOLVED_GROUPS],
         "phone_corrections": {str(item["user_id"]): item["replacement_phone"] for item in plan["phone_corrections"]},
         "phone_account_identity_approvals": plan["phone_account_identity_approvals"],
@@ -547,6 +616,7 @@ def approval_template(plan: dict[str, Any]) -> dict[str, Any]:
             }
             for key in plan["profile_actions_required"]
         },
+        "retirement_profile_decisions": {key: None for key in plan.get("retirement_profile_actions_required", [])},
         "approve_ownership_transfers": False,
         "operational_reference_inventory_sha256": plan["operational_reference_inventory_sha256"],
         "profile_id_reference_inventory_sha256": plan["profile_id_reference_inventory_sha256"],
@@ -581,8 +651,8 @@ def apply_state_transactionally(
 
     candidate = copy.deepcopy(state)
     users = {int(row["user_id"]): row for row in candidate["users"]}
-    for loser, keeper in ACCOUNT_MERGES.items():
-        require(loser in users and keeper in users, "Merge account disappeared during approved execution.")
+    require(REMOVED_ACCOUNT_IDS <= users.keys(), "A reviewed removal account disappeared during execution.")
+    for loser in REMOVED_ACCOUNT_IDS:
         users.pop(loser)
     replacements = {int(item["user_id"]): item["replacement_phone"] for item in plan["phone_corrections"]}
     for user_id, phone in replacements.items():
@@ -604,6 +674,14 @@ def apply_state_transactionally(
             elif decision == "archive":
                 candidate.setdefault("setting_archive", []).append(copy.deepcopy(row))
                 row["archived"] = True
+        elif user_id in ACCOUNT_RETIREMENTS:
+            candidate.setdefault("setting_archive", []).append(copy.deepcopy(row))
+            row["archived"] = True
+    school_profiles = candidate.get("profiles", {}).get("sch", [])
+    for row in list(school_profiles):
+        if int(row["user_id"]) == 11589:
+            candidate.setdefault("profile_archive", []).append(copy.deepcopy(row))
+            school_profiles.remove(row)
     for row in candidate.get("capacity_history", []):
         # Audit actor identities and original capacity history are immutable.
         require(row in state.get("capacity_history", []), "Historical capacity audit row changed.")
@@ -948,6 +1026,21 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
             cursor.execute(f"DELETE dbo.{_quote(table)} WHERE user_id=?", loser)
             require(cursor.rowcount == 1, f"Profile collision {key} did not remove exactly one source profile.")
 
+        school_profile = _jsonable_row(cursor, "dbo.sch", "user_id=?", 11589)
+        require(school_profile is not None, "Reviewed school profile for 11589 disappeared after preview.")
+        _archive(
+            cursor,
+            loser=11589,
+            keeper=None,
+            table="sch",
+            key=str(school_profile.get("user_id")),
+            record_type="school_profile_retirement",
+            payload=school_profile,
+            preview_hash=plan["preview_sha256"],
+        )
+        cursor.execute("DELETE dbo.sch WHERE user_id=?", 11589)
+        require(cursor.rowcount == 1, "School profile 11589 was not archived and removed exactly once.")
+
         # Archive or transfer each setting according to the signed manifest.
         for item in plan["setting_decisions_required"]:
             setting_id = item["setting_id"]
@@ -981,7 +1074,7 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
         _reconcile_capacity(cursor, plan, manifest)
 
         # Invalidate bearer tokens for removed and phone-corrected identities.
-        affected_auth_ids = sorted(set(ACCOUNT_MERGES) | set(PHONE_CORRECTION_IDS))
+        affected_auth_ids = sorted(REMOVED_ACCOUNT_IDS | set(PHONE_CORRECTION_IDS))
         for user_id in affected_auth_ids:
             cursor.execute("DELETE dbo.tokens WHERE user_id=?", user_id)
 
@@ -1043,7 +1136,7 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
             )
             require(cursor.rowcount == 1, f"Phone correction for {user_id} did not update exactly one account.")
 
-        for loser in sorted(ACCOUNT_MERGES):
+        for loser in sorted(REMOVED_ACCOUNT_IDS):
             cursor.execute("DELETE dbo.users WHERE user_id=?", loser)
             require(cursor.rowcount == 1, f"Account {loser} was not removed exactly once.")
 
@@ -1090,7 +1183,7 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
             plan["preview_sha256"],
             EXPECTED_USERS_BEFORE,
             final_count,
-            len(ACCOUNT_MERGES),
+            len(REMOVED_ACCOUNT_IDS),
             len(PHONE_CORRECTION_IDS),
             evidence["users"][1],
             sha256({"capacity": evidence["capacity"], "packages": evidence["packages"], "logs": evidence["logs"]}),
@@ -1117,7 +1210,7 @@ def verify_sql_reconciliation(cursor, *, verify_capacity: bool = True, verify_se
     require(evidence is not None, "Account reconciliation evidence row is missing.")
     require(
         (int(evidence[1]), int(evidence[2]), int(evidence[3]), int(evidence[4]))
-        == (EXPECTED_USERS_BEFORE, EXPECTED_USERS_AFTER, len(ACCOUNT_MERGES), len(PHONE_CORRECTION_IDS)),
+        == (EXPECTED_USERS_BEFORE, EXPECTED_USERS_AFTER, len(REMOVED_ACCOUNT_IDS), len(PHONE_CORRECTION_IDS)),
         "Stored account reconciliation inventory differs from the approved outcome.",
     )
     require(
@@ -1157,7 +1250,7 @@ def read_snapshot(cursor) -> dict[str, Any]:
         dict(user_id=int(uid), phone=phone, role=role)
         for uid, phone, role in cursor.execute("SELECT user_id,phone,role FROM dbo.users ORDER BY user_id").fetchall()
     ]
-    affected = sorted(set(ACCOUNT_MERGES) | set(ACCOUNT_MERGES.values()) | set(PHONE_CORRECTION_IDS))
+    affected = sorted(REMOVED_ACCOUNT_IDS | set(ACCOUNT_MERGES.values()) | set(PHONE_CORRECTION_IDS))
     profiles: dict[str, list[dict[str, Any]]] = {}
     for table in ("ins", "sch", "ocon", "con", "stu"):
         if cursor.execute("SELECT OBJECT_ID(?, 'U')", f"dbo.{table}").fetchone()[0] is None:
@@ -1240,8 +1333,8 @@ def read_snapshot(cursor) -> dict[str, Any]:
         if not ref["supported"]
         and int(ref["count"]) > 0
         and (
-            ref.get("source_user_id") in ACCOUNT_MERGES
-            or any(match.get("possible_user_id") in ACCOUNT_MERGES for match in ref.get("matches", []))
+            ref.get("source_user_id") in REMOVED_ACCOUNT_IDS
+            or any(match.get("possible_user_id") in REMOVED_ACCOUNT_IDS for match in ref.get("matches", []))
         )
     ]
     operational_triggers = _scan_operational_triggers(cursor)
@@ -1410,7 +1503,7 @@ def _scan_profile_identity_references(cursor, profiles: dict[str, list[dict[str,
         source_ids = [
             int(row[identity])
             for row in profile_rows
-            if row.get(identity) is not None and int(row["user_id"]) in ACCOUNT_MERGES
+            if row.get(identity) is not None and int(row["user_id"]) in REMOVED_ACCOUNT_IDS
         ]
         if not source_ids:
             continue
