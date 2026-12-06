@@ -116,7 +116,12 @@ def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exce
     assert set(manifest) == set(DEFAULT_TABLES)
     assert manifest["stu"]["is_archived"] == ("bit", None, False)
     assert manifest["payment"]["price"] == ("int", None, True)
-    assert rebuild_database.LEGACY_SCHEMA_EXCEPTIONS == {"quiz_answer", "capacity_old", "schema_migrations"}
+    assert rebuild_database.LEGACY_SCHEMA_EXCEPTIONS == {
+        "quiz_answer",
+        "capacity_old",
+        "schema_migrations",
+        "rebuild_capacity_evidence",
+    }
 
 
 def test_grant_audit_verifier_requires_exactly_one_increment_per_purchaser_package():
@@ -135,6 +140,100 @@ def test_existing_grant_markers_exclude_users_from_regrant_plan():
     assert rebuild_database.users_requiring_grants(roles, set()) == {10, 20, 30}
     assert rebuild_database.users_requiring_grants(roles, {rebuild_database.GRANTS[0]}) == {30}
     assert rebuild_database.users_requiring_grants(roles, set(rebuild_database.GRANTS)) == set()
+
+
+def test_legacy_capacity_rows_need_no_audit_but_each_psy_grant_does():
+    # Legacy AG/SCL and structural zero rows are not fabricated into audit history.
+    # The migration's before/after delta requires one exact change=1 log for
+    # every new purchaser PSY package, without assuming any prior AG/SCL logs.
+    one_grant_per_psy_package = {(1684, package, 1): 1 for package in rebuild_database.PSY}
+    rebuild_database.verify_grant_audit_delta({}, one_grant_per_psy_package, {1684})
+    with pytest.raises(RuntimeError, match="exactly one initial grant"):
+        rebuild_database.verify_grant_audit_delta({}, {}, {1684})
+    with pytest.raises(RuntimeError, match="exactly one initial grant"):
+        rebuild_database.verify_grant_audit_delta({}, {**one_grant_per_psy_package, (1684, "PSY_ANX", 1): 2}, {1684})
+
+
+def test_durable_capacity_evidence_detects_balance_and_audit_changes_without_storing_rows():
+    # Hash inputs include zero balances and reviewed preserve_sum values; only digests persist.
+    legacy_capacity_rows = [(1116, 1684), (1281, 3896)]
+    repaired_packages = [(237, 1116, 1684, "AG", 0, 0, 0), (238, 1116, 1684, "SCL", 2, 0, 2)]
+    audit_rows = [(100, 1684, 1116, 500, "PSY_ANX", 1, 0, 1, "created", "edited")]
+    ins_ocon_grants = [(1684, "PSY_ANX", 500, 1, 0, 100, 1, 1, 0, "created", "edited")]
+    school_grants = [(2000, "PSY_ANX", 700, 1, 0, 200, 1, 1, 0, "created", "edited")]
+
+    def evidence(capacity_rows, packages, audits, ins_grants=ins_ocon_grants, sch_grants=school_grants):
+        return {
+            "capacity": rebuild_database.digest_records(capacity_rows),
+            "packages": rebuild_database.digest_records(packages),
+            "audit": rebuild_database.digest_records(audits),
+            "ins_ocon_grants": rebuild_database.digest_records(ins_grants),
+            "sch_grants": rebuild_database.digest_records(sch_grants),
+        }
+
+    saved = evidence(legacy_capacity_rows, repaired_packages, audit_rows)
+    assert rebuild_database.capacity_evidence_matches(
+        saved, evidence(legacy_capacity_rows, repaired_packages, audit_rows)
+    )
+    assert not rebuild_database.capacity_evidence_matches(
+        saved,
+        evidence(legacy_capacity_rows, [repaired_packages[0], (238, 1116, 1684, "SCL", 1, 0, 1)], audit_rows),
+    )
+    assert not rebuild_database.capacity_evidence_matches(
+        saved,
+        evidence(
+            legacy_capacity_rows,
+            repaired_packages,
+            [*audit_rows, (101, 1684, 1116, 501, "PSY_DEP", 1, 0, 1, "created", "edited")],
+        ),
+    )
+    assert not rebuild_database.capacity_evidence_matches(
+        saved,
+        evidence(legacy_capacity_rows, repaired_packages, [(*audit_rows[0][:-1], "edited-later")]),
+    )
+    assert all(len(value[1]) == 64 for value in saved.values())
+    assert not rebuild_database.capacity_evidence_matches(
+        saved,
+        evidence(
+            legacy_capacity_rows,
+            repaired_packages,
+            audit_rows,
+            [(*ins_ocon_grants[0][:5], 101, *ins_ocon_grants[0][6:])],
+            school_grants,
+        ),
+    )
+
+
+def test_durable_capacity_evidence_schema_is_checked_against_sqlserver_catalog_shape():
+    columns = {
+        "evidence_id": ("tinyint", 1, False),
+        "capacity_rows": ("bigint", 8, False),
+        "capacity_hash": ("char", 64, False),
+        "package_rows": ("bigint", 8, False),
+        "package_hash": ("char", 64, False),
+        "audit_rows": ("bigint", 8, False),
+        "audit_hash": ("char", 64, False),
+        "ins_ocon_grant_rows": ("bigint", 8, False),
+        "ins_ocon_grant_hash": ("char", 64, False),
+        "sch_grant_rows": ("bigint", 8, False),
+        "sch_grant_hash": ("char", 64, False),
+    }
+    expected = {"check_enabled": True, "check_trusted": True, "pk_enabled": True}
+    assert rebuild_database.validate_capacity_evidence_schema(
+        columns, "([evidence_id]=(1))", ("evidence_id",), **expected
+    )
+    assert not rebuild_database.validate_capacity_evidence_schema(
+        {**columns, "audit_hash": ("varchar", 64, False)},
+        "([evidence_id]=(1))",
+        ("evidence_id",),
+        **expected,
+    )
+    assert not rebuild_database.validate_capacity_evidence_schema(
+        columns, "([evidence_id]=(2))", ("evidence_id",), **expected
+    )
+    assert not rebuild_database.validate_capacity_evidence_schema(
+        columns, "([evidence_id]=(1))", ("evidence_id",), **{**expected, "check_trusted": False}
+    )
 
 
 def test_purchase_migration_stops_on_duplicate_entitlements_without_deleting():

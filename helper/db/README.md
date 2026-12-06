@@ -53,6 +53,18 @@ the known extra rows. Any changed or new duplicate group stops for manual
 review. Unknown duplicate records are never deleted automatically. The
 purchase migration independently refuses remaining duplicate package keys.
 
+Grant verification compares the capacity audit inventory before and after the
+grant migrations and requires exactly one new `change=1` row per granted PSY
+package. It does not require historical audit entries for legacy AG/SCL,
+pre-existing PSY packages, or structural zero-capacity rows. The reviewed AG/SCL repair preserves the
+pre-migration aggregate balances, including `preserve_sum`. Before completion,
+the runner stores row counts and SHA-256 digests for capacity parents, package
+balances, all capacity audit records, and the per-role PSY grant inventories in the workflow-only
+`dbo.rebuild_capacity_evidence` table. It stores no user identifiers or row
+payloads there. A completed rerun recomputes and compares those digests, so
+added grants, balance changes, missing rows, and audit changes stop
+verification without relying on migration timestamps.
+
 `migrate_quiz_answers.py` is additive, batched and repeatable. It checks the
 source inventory and timestamps before writes, rejects conflicting duplicate
 snapshots and existing target differences, inserts in bounded transactions,
@@ -176,8 +188,9 @@ purchase migration; its named foreign keys and ordered key columns, unique
 constraints, check definitions, capacity indexes, and trigger ownership/status
 are checked separately. The documented legacy exceptions are retained
 `dbo.quiz_answer`, optional `dbo.capacity_old`, the workflow table
-`dbo.schema_migrations`, and pre-existing archived tables whose names end in
-`_old`. Unknown additional tables or columns fail verification. A fresh empty
+`dbo.schema_migrations`, `dbo.rebuild_capacity_evidence`, and pre-existing
+archived tables whose names end in `_old`. Unknown additional tables or columns
+fail verification. A fresh empty
 database is created from the same `db_creator.py` and purchase DDL, so this
 manifest comparison checks the migrated target against that canonical fresh
 schema without modifying either database.

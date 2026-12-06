@@ -6,6 +6,8 @@ An interrupted run is intentionally not automatically restarted.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -46,6 +48,7 @@ REPAIR = "2026_12_05_repair_reviewed_capacity_duplicates"
 PAYMENT = "2026_12_05_create_purchase_order_schema"
 COMPLETE = "2026_12_05_rehearsal_rebuild_complete"
 STARTED = "2026_12_06_rehearsal_rebuild_started"
+CAPACITY_EVIDENCE_TABLE = "rebuild_capacity_evidence"
 EXPECTED_PARENT_GROUPS = {(1684, 2), (3896, 4)}
 EXPECTED_PACKAGE_GROUPS = {(1684, "AG", 2), (1684, "SCL", 2), (3896, "AG", 4), (3896, "SCL", 4)}
 
@@ -465,7 +468,12 @@ def verify_purchase_constraints(cur, sql):
             )
 
 
-LEGACY_SCHEMA_EXCEPTIONS = {"quiz_answer", "capacity_old", "schema_migrations"}
+LEGACY_SCHEMA_EXCEPTIONS = {
+    "quiz_answer",
+    "capacity_old",
+    "schema_migrations",
+    CAPACITY_EVIDENCE_TABLE,
+}
 
 
 def fresh_schema_column_manifest():
@@ -555,8 +563,178 @@ def verify_fresh_schema_parity(cur):
         require(not mismatches, f"Migrated dbo.{table} differs from fresh db_creator schema: {mismatches}")
 
 
-def verify(conn, counts, *, require_complete=True):
+def digest_records(rows):
+    digest = hashlib.sha256()
+    count = 0
+    for row in rows:
+        digest.update(json.dumps(tuple(row), ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+        digest.update(b"\n")
+        count += 1
+    return count, digest.hexdigest()
+
+
+def digest_cursor(cur, sql, *params):
+    cur.execute(sql, *params)
+    digest = hashlib.sha256()
+    count = 0
+    while rows := cur.fetchmany(10000):
+        for row in rows:
+            digest.update(
+                json.dumps(tuple(row), ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+            )
+            digest.update(b"\n")
+            count += 1
+    return count, digest.hexdigest()
+
+
+def capacity_evidence(cur):
+    queries = (
+        ("capacity", "SELECT capacity_id,user_id FROM dbo.capacity ORDER BY capacity_id"),
+        (
+            "packages",
+            "SELECT capacity_package_id,capacity_id,user_id,package_name,allowed,used,total_allowed "
+            "FROM dbo.capacity_package ORDER BY capacity_package_id",
+        ),
+        (
+            "audit",
+            "SELECT id,user_id,capacity_id,capacity_package_id,package_name,allowed,used,[change],created_time,edited_time "
+            "FROM dbo.capacity_logs ORDER BY id",
+        ),
+    )
+    evidence = {name: digest_cursor(cur, sql) for name, sql in queries}
+    package_values = ",".join("(?)" for _ in PSY)
+    for key, roles, role_sql in (
+        ("ins_ocon_grants", ("ins", "ocon"), "u.role IN (?,?)"),
+        ("sch_grants", ("sch",), "u.role=?"),
+    ):
+        sql = f"""SELECT u.user_id,q.package_name,p.capacity_package_id,p.allowed,p.used,
+                         latest.id,latest.[change],latest.allowed,latest.used,latest.created_time,latest.edited_time
+                  FROM dbo.users u CROSS JOIN (VALUES {package_values}) q(package_name)
+                  LEFT JOIN dbo.capacity_package p ON p.user_id=u.user_id AND p.package_name=q.package_name
+                  OUTER APPLY (SELECT TOP (1) l.id,l.[change],l.allowed,l.used,l.created_time,l.edited_time FROM dbo.capacity_logs l
+                               WHERE l.user_id=u.user_id AND l.package_name=q.package_name ORDER BY l.id DESC) latest
+                  WHERE {role_sql} ORDER BY u.user_id,q.package_name"""
+        evidence[key] = digest_cursor(cur, sql, *PSY, *roles)
+    return evidence
+
+
+def capacity_evidence_matches(stored, current):
+    return stored == current
+
+
+def validate_capacity_evidence_schema(
+    columns, check_definition, primary_key, *, check_enabled, check_trusted, pk_enabled
+):
+    expected = {
+        "evidence_id": ("tinyint", 1, False),
+        "capacity_rows": ("bigint", 8, False),
+        "capacity_hash": ("char", 64, False),
+        "package_rows": ("bigint", 8, False),
+        "package_hash": ("char", 64, False),
+        "audit_rows": ("bigint", 8, False),
+        "audit_hash": ("char", 64, False),
+        "ins_ocon_grant_rows": ("bigint", 8, False),
+        "ins_ocon_grant_hash": ("char", 64, False),
+        "sch_grant_rows": ("bigint", 8, False),
+        "sch_grant_hash": ("char", 64, False),
+    }
+    normalize = lambda value: re.sub(r"[\[\]()]|\s+", "", str(value)).casefold()
+    return (
+        columns == expected
+        and tuple(primary_key) == ("evidence_id",)
+        and check_definition is not None
+        and normalize(check_definition) == "evidence_id=1"
+        and check_enabled
+        and check_trusted
+        and pk_enabled
+    )
+
+
+def verify_capacity_evidence(cur):
+    require(exists(cur, CAPACITY_EVIDENCE_TABLE), "Durable capacity rebuild evidence is missing.")
+    columns = {
+        str(name).casefold(): (str(type_name).casefold(), int(max_length), bool(nullable))
+        for name, type_name, max_length, nullable in cur.execute(
+            """SELECT c.name,TYPE_NAME(c.user_type_id),c.max_length,c.is_nullable
+               FROM sys.columns c WHERE c.object_id=OBJECT_ID(N'dbo.rebuild_capacity_evidence')"""
+        ).fetchall()
+    }
+    check = cur.execute(
+        "SELECT definition,is_disabled,is_not_trusted FROM sys.check_constraints "
+        "WHERE parent_object_id=OBJECT_ID(N'dbo.rebuild_capacity_evidence')"
+    ).fetchall()
+    pk = cur.execute(
+        """SELECT c.name,i.is_disabled FROM sys.key_constraints k
+           JOIN sys.index_columns ic ON ic.object_id=k.parent_object_id AND ic.index_id=k.unique_index_id
+           JOIN sys.indexes i ON i.object_id=k.parent_object_id AND i.index_id=k.unique_index_id
+           JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
+           WHERE k.parent_object_id=OBJECT_ID(N'dbo.rebuild_capacity_evidence') AND k.type='PK'
+             AND ic.key_ordinal>0 ORDER BY ic.key_ordinal"""
+    ).fetchall()
+    require(
+        len(check) == 1
+        and validate_capacity_evidence_schema(
+            columns,
+            check[0][0],
+            tuple(str(row[0]).casefold() for row in pk),
+            check_enabled=not bool(check[0][1]),
+            check_trusted=not bool(check[0][2]),
+            pk_enabled=bool(pk) and not any(bool(row[1]) for row in pk),
+        ),
+        "Durable capacity evidence table schema differs from the expected private digest inventory.",
+    )
+    stored_rows = cur.execute(
+        """SELECT capacity_rows,capacity_hash,package_rows,package_hash,audit_rows,audit_hash,
+                  ins_ocon_grant_rows,ins_ocon_grant_hash,sch_grant_rows,sch_grant_hash
+           FROM dbo.rebuild_capacity_evidence WHERE evidence_id=1"""
+    ).fetchall()
+    require(len(stored_rows) == 1, "Durable capacity rebuild evidence must contain exactly one row.")
+    stored = {
+        "capacity": (int(stored_rows[0][0]), str(stored_rows[0][1]).strip().casefold()),
+        "packages": (int(stored_rows[0][2]), str(stored_rows[0][3]).strip().casefold()),
+        "audit": (int(stored_rows[0][4]), str(stored_rows[0][5]).strip().casefold()),
+        "ins_ocon_grants": (int(stored_rows[0][6]), str(stored_rows[0][7]).strip().casefold()),
+        "sch_grants": (int(stored_rows[0][8]), str(stored_rows[0][9]).strip().casefold()),
+    }
+    require(
+        capacity_evidence_matches(stored, capacity_evidence(cur)),
+        "Capacity balances, package inventory, or audit records changed since rebuild completion.",
+    )
+
+
+def save_capacity_evidence(conn):
     cur = conn.cursor()
+    evidence = capacity_evidence(cur)
+    cur.execute("BEGIN TRANSACTION")
+    try:
+        cur.execute(
+            """INSERT INTO dbo.rebuild_capacity_evidence
+               (evidence_id,capacity_rows,capacity_hash,package_rows,package_hash,audit_rows,audit_hash,
+                ins_ocon_grant_rows,ins_ocon_grant_hash,sch_grant_rows,sch_grant_hash)
+               VALUES (1,?,?,?,?,?,?,?,?,?,?)""",
+            evidence["capacity"][0],
+            evidence["capacity"][1],
+            evidence["packages"][0],
+            evidence["packages"][1],
+            evidence["audit"][0],
+            evidence["audit"][1],
+            evidence["ins_ocon_grants"][0],
+            evidence["ins_ocon_grants"][1],
+            evidence["sch_grants"][0],
+            evidence["sch_grants"][1],
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
+def verify(conn, counts, *, require_complete=True, require_capacity_evidence=None):
+    cur = conn.cursor()
+    if require_capacity_evidence is None:
+        require_capacity_evidence = require_complete
     expected_markers = set(LIVE_MARKERS + GRANTS + (REPAIR, PAYMENT, STARTED))
     if require_complete:
         expected_markers.add(COMPLETE)
@@ -581,17 +759,6 @@ def verify(conn, counts, *, require_complete=True):
         ),
         "Invalid capacity counters or references.",
     )
-    require(
-        not scalar(
-            cur,
-            """SELECT COUNT_BIG(*) FROM dbo.capacity_package p
-               OUTER APPLY (SELECT TOP (1) l.allowed, l.used FROM dbo.capacity_logs l
-                           WHERE l.capacity_package_id=p.capacity_package_id ORDER BY l.id DESC) latest
-               WHERE latest.allowed IS NULL OR latest.used IS NULL
-                  OR p.allowed<>latest.allowed OR p.used<>latest.used""",
-        ),
-        "Capacity balance differs from its latest grant audit record.",
-    )
     placeholders = ",".join("?" for _ in PSY)
     require(
         not scalar(
@@ -603,24 +770,8 @@ def verify(conn, counts, *, require_complete=True):
         ),
         "Missing PSY package pairs.",
     )
-    require(
-        not scalar(
-            cur,
-            f"""SELECT COUNT_BIG(*) FROM dbo.users u
-                JOIN dbo.schema_migrations m ON m.name=CASE WHEN u.role='sch' THEN ? ELSE ? END
-                CROSS JOIN (VALUES {",".join("(?)" for _ in PSY)}) packages(package_name)
-                OUTER APPLY (
-                    SELECT COUNT_BIG(*) AS grant_count FROM dbo.capacity_logs l
-                    WHERE l.user_id=u.user_id AND l.package_name=packages.package_name AND l.[change]=1
-                      AND l.created_time>=DATEADD(second,-2,m.applied_at)
-                ) audit
-                WHERE u.role IN ('ins','ocon','sch') AND audit.grant_count<>1""",
-            GRANTS[1],
-            GRANTS[0],
-            *PSY,
-        ),
-        "Initial purchaser grant audit records are missing or duplicated.",
-    )
+    if require_capacity_evidence:
+        verify_capacity_evidence(cur)
     require(all(exists(cur, t) for t in TABLES), "Purchase schema incomplete.")
     purchase_sql = (DB_DIR / "migrations" / "2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
     verify_purchase_columns(cur, purchase_sql)
@@ -713,6 +864,7 @@ def main():
         print("CAPACITY_DUPLICATE_GROUPS", sorted(parents), sorted(packages), flush=True)
         approved_duplicates(parents, packages)
         require(not any(exists(cur, t) for t in TABLES), "Unexpected purchase schema on restored source.")
+        require(not exists(cur, CAPACITY_EVIDENCE_TABLE), "Unexpected durable rebuild evidence on restored source.")
         if args.dry_run:
             repair_preview(conn)
             run_script(args.expected_server, "architecture_migration.py", "--dry-run")
@@ -741,6 +893,20 @@ def main():
             BEGIN TRANSACTION;
             IF OBJECT_ID(N'dbo.schema_migrations', N'U') IS NULL
                 CREATE TABLE dbo.schema_migrations ([name] NVARCHAR(255) NOT NULL PRIMARY KEY, [applied_at] DATETIME NOT NULL DEFAULT GETDATE());
+            IF OBJECT_ID(N'dbo.rebuild_capacity_evidence', N'U') IS NULL
+                CREATE TABLE dbo.rebuild_capacity_evidence (
+                    evidence_id TINYINT NOT NULL PRIMARY KEY CHECK (evidence_id=1),
+                    capacity_rows BIGINT NOT NULL,
+                    capacity_hash CHAR(64) NOT NULL,
+                    package_rows BIGINT NOT NULL,
+                    package_hash CHAR(64) NOT NULL,
+                    audit_rows BIGINT NOT NULL,
+                    audit_hash CHAR(64) NOT NULL,
+                    ins_ocon_grant_rows BIGINT NOT NULL,
+                    ins_ocon_grant_hash CHAR(64) NOT NULL,
+                    sch_grant_rows BIGINT NOT NULL,
+                    sch_grant_hash CHAR(64) NOT NULL
+                );
             INSERT INTO dbo.schema_migrations(name) VALUES (N'{STARTED}');
             COMMIT TRANSACTION;
             """,
@@ -767,6 +933,7 @@ def main():
         conn = connect(args.expected_server)
         run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
         verify(conn, counts, require_complete=False)
+        save_capacity_evidence(conn)
         execute_batch(
             conn,
             f"BEGIN TRANSACTION; INSERT INTO dbo.schema_migrations(name) VALUES (N'{COMPLETE}'); COMMIT TRANSACTION;",
