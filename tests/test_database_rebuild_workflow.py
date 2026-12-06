@@ -5,7 +5,8 @@ import re
 from pathlib import Path
 
 import pytest
-from sqlalchemy import UnicodeText
+from sqlalchemy import UnicodeText, create_engine
+from sqlalchemy.orm import Session
 
 from helper.db import architecture_migration, rebuild_database
 from helper.db.capacity_repair import (
@@ -19,9 +20,31 @@ from helper.db.capacity_repair import (
 from helper.db.db_creator import DEFAULT_TABLES, TABLE_DEFINITIONS
 from helper.db.live_migration import MIGRATIONS
 from helper.db.rebuild_guards import verify_rebuild_connection
-from helper.db.sqlalchemy.models import Base, Student
+from helper.db.sqlalchemy.models import Base, Student, User
+from helper.db.sqlalchemy.queries.auth import AmbiguousPhoneIdentity, get_user_auth_by_phone, get_user_identity_by_phone
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_authentication_and_otp_identity_queries_fail_closed_for_duplicate_phones():
+    engine = create_engine("sqlite://")
+    User.__table__.create(engine)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                User(user_id=1, phone="09120000000", password="hash-a", role="ins"),
+                User(user_id=2, phone="09120000000", password="hash-b", role="sch"),
+            ]
+        )
+        session.commit()
+        with pytest.raises(AmbiguousPhoneIdentity):
+            get_user_auth_by_phone(session, "09120000000")
+        with pytest.raises(AmbiguousPhoneIdentity):
+            get_user_identity_by_phone(session, "09120000000")
+        assert get_user_auth_by_phone(session, "09990000000") is None
+        session.add(User(user_id=3, phone="09990000000", password="hash-c", role="ins"))
+        session.commit()
+        assert get_user_identity_by_phone(session, "09990000000")["user_id"] == 3
 
 
 def test_rebuild_order_and_purchase_schema_marker_are_stable():
@@ -125,6 +148,7 @@ def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exce
         "capacity_old",
         "schema_migrations",
         "rebuild_capacity_evidence",
+        "rebuild_legacy_evidence",
     }
 
 
@@ -208,6 +232,90 @@ def test_phone_and_setting_uniqueness_gaps_remain_fail_closed():
         keys=("phone",),
         filter_expression="phone IS NOT NULL",
     )
+
+
+def test_legacy_rehearsal_accepts_only_the_exact_reviewed_phone_and_setting_inventory():
+    phones = rebuild_database.EXPECTED_PHONE_GROUPS
+    setting = {rebuild_database.EXPECTED_SETTING_GROUP}
+    assert (
+        rebuild_database.validate_legacy_duplicate_inventory(phones, setting, compatibility_enabled=True)
+        == "REHEARSAL_WITH_LEGACY_EXCEPTIONS"
+    )
+    with pytest.raises(RuntimeError, match="explicit review"):
+        rebuild_database.validate_legacy_duplicate_inventory(phones, setting, compatibility_enabled=False)
+    with pytest.raises(RuntimeError, match="phone duplicate inventory"):
+        rebuild_database.validate_legacy_duplicate_inventory(phones | {(900, 901)}, setting, compatibility_enabled=True)
+    with pytest.raises(RuntimeError, match="setting duplicate inventory"):
+        rebuild_database.validate_legacy_duplicate_inventory(phones, set(), compatibility_enabled=True)
+    assert len(phones) == 16 and sum(map(len, phones)) == 34
+
+
+def test_setting_repair_plan_preserves_reviewed_row_and_fails_closed_on_drift_or_references():
+    rows = [
+        (1072, 4768, "AG", 3, "same description", "same voice", 18, "created", "edited"),
+        (1073, 4768, "AG", 3, "same description", "same voice", 18, "created", "edited"),
+    ]
+    assert rebuild_database.reviewed_setting_repair_plan(rows) == {
+        "keep_id": 1072,
+        "delete_id": 1073,
+        "key": (4768, "AG", 3),
+    }
+    with pytest.raises(RuntimeError, match="content differs"):
+        rebuild_database.reviewed_setting_repair_plan([rows[0], (*rows[1][:4], "changed", *rows[1][5:])])
+    with pytest.raises(RuntimeError, match="dependencies"):
+        rebuild_database.reviewed_setting_repair_plan(rows, dependencies=("dbo.some_table.setting_id",))
+    with pytest.raises(RuntimeError, match="IDs/key differ"):
+        rebuild_database.reviewed_setting_repair_plan([rows[0], (*rows[1][:1], 999, *rows[1][2:])])
+
+
+def test_duplicate_phone_private_digest_detects_membership_and_account_value_changes():
+    rows = [("09120000000", 6162), ("09120000000", 6163), ("09121111111", 9)]
+    groups, before = rebuild_database.reviewed_phone_inventory(rows)
+    assert groups == {(6162, 6163)}
+    changed_groups, changed = rebuild_database.reviewed_phone_inventory(
+        [("09120000000", 6162), ("09120000000", 6163), ("09122222222", 9)]
+    )
+    assert changed_groups == groups and changed != before
+
+
+def test_setting_repair_sql_has_transactional_marker_and_dependency_guards():
+    sql = (ROOT / "helper/db/repair_reviewed_duplicate_settings.sql").read_text(encoding="utf-8-sig")
+    assert "BEGIN TRANSACTION;" in sql and "COMMIT TRANSACTION;" in sql and "ROLLBACK TRANSACTION" in sql
+    assert "DELETE dbo.setting WHERE setting_id=1073" in sql
+    assert "setting_id=1072" in sql and "THROW 51108" in sql and "THROW 51110" in sql
+    assert "CREATE UNIQUE INDEX ux_setting_user_package_quiz" in sql
+    assert rebuild_database.SETTING_REPAIR in sql
+    assert "IF @Apply = 0" in sql and "ROLLBACK TRANSACTION;" in sql
+
+
+def test_legacy_evidence_schema_is_exact_and_rejects_catalog_drift():
+    expected = {
+        "evidence_id": ("tinyint", 1, False),
+        "compatibility_mode": ("bit", 1, False),
+        "phone_group_count": ("bigint", 8, False),
+        "phone_account_count": ("bigint", 8, False),
+        "phone_rows": ("bigint", 8, False),
+        "phone_hash": ("char", 64, False),
+        "account_rows": ("bigint", 8, False),
+        "account_hash": ("char", 64, False),
+        "setting_repair_count": ("bigint", 8, False),
+        "setting_survivor_rows": ("bigint", 8, False),
+        "setting_survivor_hash": ("char", 64, False),
+        "setting_source_rows": ("bigint", 8, False),
+        "setting_source_hash": ("char", 64, False),
+        "setting_rows": ("bigint", 8, False),
+        "setting_hash": ("char", 64, False),
+    }
+    valid = {
+        "check_definition": "([evidence_id]=(1))",
+        "primary_key": ("evidence_id",),
+        "check_enabled": True,
+        "check_trusted": True,
+        "pk_enabled": True,
+    }
+    assert rebuild_database.validate_legacy_evidence_schema(expected, **valid)
+    assert not rebuild_database.validate_legacy_evidence_schema({**expected, "leak": ("varchar", 20, True)}, **valid)
+    assert not rebuild_database.validate_legacy_evidence_schema(expected, **{**valid, "check_trusted": False})
 
 
 def test_grant_audit_verifier_requires_exactly_one_increment_per_purchaser_package():

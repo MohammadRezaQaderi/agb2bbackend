@@ -47,11 +47,32 @@ GRANTS = ("2026_12_04_grant_psy_capacity_to_ins_ocon", "2026_12_05_grant_psy_cap
 REPAIR = "2026_12_05_repair_reviewed_capacity_duplicates"
 PAYMENT = "2026_12_05_create_purchase_order_schema"
 PRODUCT = "2026_12_06_create_legacy_product_table"
+SETTING_REPAIR = "2026_12_06_repair_reviewed_duplicate_setting"
 COMPLETE = "2026_12_05_rehearsal_rebuild_complete"
 STARTED = "2026_12_06_rehearsal_rebuild_started"
 CAPACITY_EVIDENCE_TABLE = "rebuild_capacity_evidence"
+LEGACY_EVIDENCE_TABLE = "rebuild_legacy_evidence"
 EXPECTED_PARENT_GROUPS = {(1684, 2), (3896, 4)}
 EXPECTED_PACKAGE_GROUPS = {(1684, "AG", 2), (1684, "SCL", 2), (3896, "AG", 4), (3896, "SCL", 4)}
+EXPECTED_PHONE_GROUPS = {
+    (6162, 6163),
+    (9247, 11695),
+    (9241, 11468),
+    (12626, 12628),
+    (6453, 6456),
+    (6739, 6740),
+    (8719, 8720),
+    (11983, 11984),
+    (5472, 5473),
+    (12553, 12554),
+    (11561, 11589),
+    (3896, 3897, 3898, 3899),
+    (5901, 11926),
+    (3393, 3425),
+    (4840, 5013),
+    (1684, 1685),
+}
+EXPECTED_SETTING_GROUP = (4768, "AG", 3, (1072, 1073))
 
 
 def require(condition, message):
@@ -234,6 +255,32 @@ def repair(conn):
     )
     execute_batch(conn, add_marker_before_commit(sql, REPAIR))
     require(duplicate_groups(cur) == (set(), set()), "Duplicates remain.")
+
+
+def repair_reviewed_setting(conn, compatibility_enabled):
+    cur = conn.cursor()
+    snapshot = legacy_duplicate_snapshot(cur)
+    if compatibility_enabled:
+        validate_setting_repair_snapshot(snapshot)
+    else:
+        validate_legacy_duplicate_inventory(
+            snapshot["phone_groups"], snapshot["setting_groups"], compatibility_enabled=False
+        )
+    sql = (DB_DIR / "repair_reviewed_duplicate_settings.sql").read_text(encoding="utf-8-sig")
+    require(sql.count("DECLARE @Apply bit = 0;") == 1, "Unexpected reviewed setting repair script.")
+    sql = sql.replace("DECLARE @Apply bit = 0;", "DECLARE @Apply bit = 1;")
+    sql = sql.replace(
+        "DECLARE @AllowReviewedDuplicate bit = 0;",
+        f"DECLARE @AllowReviewedDuplicate bit = {int(compatibility_enabled)};",
+    )
+    execute_batch(conn, sql)
+    require(
+        not cur.execute(
+            "SELECT 1 FROM dbo.setting GROUP BY user_id,package_name,quiz_id HAVING COUNT_BIG(*)>1"
+        ).fetchall(),
+        "Duplicate settings remain after reviewed repair.",
+    )
+    return snapshot
 
 
 def repair_preview(conn):
@@ -530,6 +577,7 @@ LEGACY_SCHEMA_EXCEPTIONS = {
     "capacity_old",
     "schema_migrations",
     CAPACITY_EVIDENCE_TABLE,
+    LEGACY_EVIDENCE_TABLE,
 }
 
 
@@ -661,6 +709,262 @@ def digest_cursor(cur, sql, *params):
     return count, digest.hexdigest()
 
 
+def reviewed_phone_inventory(rows):
+    """Return exact duplicate account groups and a private digest of phone inventory."""
+    from collections import defaultdict
+
+    grouped = defaultdict(list)
+    digest_rows = []
+    for phone, user_id in rows:
+        grouped[str(phone)].append(int(user_id))
+        digest_rows.append((str(phone), int(user_id)))
+    groups = {tuple(sorted(ids)) for ids in grouped.values() if len(ids) > 1}
+    return groups, digest_records(sorted(digest_rows))
+
+
+def validate_legacy_duplicate_inventory(phone_groups, setting_groups, *, compatibility_enabled):
+    """Default strict behavior; rehearsal mode accepts only the supplied reviewed inventories."""
+    if not compatibility_enabled:
+        require(not phone_groups and not setting_groups, "Duplicate phone/settings groups require explicit review.")
+        return "PRODUCTION_READY"
+    require(
+        phone_groups == EXPECTED_PHONE_GROUPS,
+        "Legacy rehearsal phone duplicate inventory differs from reviewed groups.",
+    )
+    require(
+        setting_groups == {EXPECTED_SETTING_GROUP},
+        "Legacy rehearsal setting duplicate inventory differs from the reviewed pair.",
+    )
+    return "REHEARSAL_WITH_LEGACY_EXCEPTIONS"
+
+
+def legacy_duplicate_snapshot(cur):
+    phone_rows = cur.execute(
+        "SELECT phone,user_id FROM dbo.users WHERE phone IS NOT NULL ORDER BY phone,user_id"
+    ).fetchall()
+    phone_groups, phone_digest = reviewed_phone_inventory(phone_rows)
+    account_digest = digest_cursor(cur, "SELECT user_id,phone,password,role FROM dbo.users ORDER BY user_id")
+    setting_rows = cur.execute(
+        "SELECT setting_id,user_id,package_name,quiz_id,description,voice,editor_id,created_time,edited_time "
+        "FROM dbo.setting ORDER BY setting_id"
+    ).fetchall()
+    dup_rows = cur.execute(
+        "SELECT user_id,package_name,quiz_id,COUNT_BIG(*) FROM dbo.setting "
+        "GROUP BY user_id,package_name,quiz_id HAVING COUNT_BIG(*)>1"
+    ).fetchall()
+    setting_groups = set()
+    for uid, package, quiz, _ in dup_rows:
+        ids = tuple(
+            int(row[0])
+            for row in setting_rows
+            if int(row[1]) == int(uid) and str(row[2]) == str(package) and int(row[3]) == int(quiz)
+        )
+        setting_groups.add((int(uid), str(package), int(quiz), ids))
+    return {
+        "phone_groups": phone_groups,
+        "phone_inventory": phone_digest,
+        "phone_account_inventory": account_digest,
+        "setting_groups": setting_groups,
+        "setting_rows": setting_rows,
+        "setting_inventory": digest_records(setting_rows),
+    }
+
+
+def validate_setting_repair_snapshot(snapshot):
+    group = snapshot["setting_groups"]
+    require(group == {EXPECTED_SETTING_GROUP}, "Reviewed setting key/IDs changed; stop for manual review.")
+    rows = [row for row in snapshot["setting_rows"] if int(row[1]) == 4768 and str(row[2]) == "AG" and int(row[3]) == 3]
+    require(
+        len(rows) == 2 and {int(row[0]) for row in rows} == {1072, 1073},
+        "Reviewed setting pair is incomplete or has unexpected rows.",
+    )
+    reviewed_setting_repair_plan(rows)
+    survivor = next(row for row in rows if int(row[0]) == 1072)
+    return digest_records([tuple(survivor)])
+
+
+def reviewed_setting_repair_plan(rows, dependencies=()):
+    """Plan the sole reviewed deletion only after content and dependency checks."""
+    normalized = sorted((int(row[0]), int(row[1]), str(row[2]), int(row[3]), row[4], row[5], row[6]) for row in rows)
+    require(len(normalized) == 2, "Reviewed setting repair requires exactly two rows.")
+    require(
+        {(row[0], row[1], row[2], row[3]) for row in normalized} == {(1072, 4768, "AG", 3), (1073, 4768, "AG", 3)},
+        "Reviewed setting IDs/key differ; stop for manual review.",
+    )
+    require(normalized[0][4:] == normalized[1][4:], "Reviewed setting content differs; stop for manual review.")
+    require(not dependencies, "Setting references or dependencies require manual review.")
+    return {"keep_id": 1072, "delete_id": 1073, "key": (4768, "AG", 3)}
+
+
+def reviewed_setting_source_digest(snapshot):
+    rows = [row for row in snapshot["setting_rows"] if int(row[1]) == 4768 and str(row[2]) == "AG" and int(row[3]) == 3]
+    return digest_records(rows)
+
+
+def setting_pair_after_snapshot(cur):
+    row = cur.execute(
+        "SELECT setting_id,user_id,package_name,quiz_id,description,voice,editor_id,created_time,edited_time "
+        "FROM dbo.setting WHERE setting_id=1072"
+    ).fetchone()
+    require(row is not None and tuple(row[1:4]) == (4768, "AG", 3), "Reviewed setting survivor changed or is missing.")
+    return digest_records([tuple(row)])
+
+
+def setting_full_snapshot(cur):
+    return digest_cursor(
+        cur,
+        "SELECT setting_id,user_id,package_name,quiz_id,description,voice,editor_id,created_time,edited_time "
+        "FROM dbo.setting ORDER BY setting_id",
+    )
+
+
+def validate_legacy_post_migration_snapshot(cur, snapshot, compatibility_enabled):
+    groups, phones = reviewed_phone_inventory(
+        cur.execute("SELECT phone,user_id FROM dbo.users WHERE phone IS NOT NULL ORDER BY phone,user_id").fetchall()
+    )
+    require(groups == snapshot["phone_groups"], "Phone duplicate account groups changed during migration.")
+    require(phones == snapshot["phone_inventory"], "Phone values or user membership changed during migration.")
+    accounts = digest_cursor(cur, "SELECT user_id,phone,password,role FROM dbo.users ORDER BY user_id")
+    require(accounts == snapshot["phone_account_inventory"], "User credentials or roles changed during migration.")
+    if compatibility_enabled:
+        expected_survivor = validate_setting_repair_snapshot(snapshot)
+        require(
+            setting_pair_after_snapshot(cur) == expected_survivor,
+            "Reviewed setting survivor differs from the original identical pair.",
+        )
+    else:
+        require(not snapshot["setting_groups"], "Strict rebuild began with duplicate setting groups.")
+    require(
+        not cur.execute(
+            "SELECT 1 FROM dbo.setting GROUP BY user_id,package_name,quiz_id HAVING COUNT_BIG(*)>1"
+        ).fetchall(),
+        "Duplicate setting keys remain after repair.",
+    )
+
+
+def verify_legacy_evidence(cur):
+    require(exists(cur, LEGACY_EVIDENCE_TABLE), "Durable legacy exception evidence is missing.")
+    columns = {
+        str(name).casefold(): (str(type_name).casefold(), int(max_length), bool(nullable))
+        for name, type_name, max_length, nullable in cur.execute(
+            "SELECT c.name,TYPE_NAME(c.user_type_id),c.max_length,c.is_nullable "
+            "FROM sys.columns c WHERE c.object_id=OBJECT_ID(N'dbo.rebuild_legacy_evidence')"
+        ).fetchall()
+    }
+    checks = cur.execute(
+        "SELECT definition,is_disabled,is_not_trusted FROM sys.check_constraints "
+        "WHERE parent_object_id=OBJECT_ID(N'dbo.rebuild_legacy_evidence')"
+    ).fetchall()
+    primary = cur.execute(
+        """SELECT c.name,i.is_disabled FROM sys.key_constraints k
+           JOIN sys.index_columns ic ON ic.object_id=k.parent_object_id AND ic.index_id=k.unique_index_id
+           JOIN sys.indexes i ON i.object_id=k.parent_object_id AND i.index_id=k.unique_index_id
+           JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
+           WHERE k.parent_object_id=OBJECT_ID(N'dbo.rebuild_legacy_evidence') AND k.type='PK'
+             AND ic.key_ordinal>0 ORDER BY ic.key_ordinal"""
+    ).fetchall()
+    require(
+        len(checks) == 1
+        and validate_legacy_evidence_schema(
+            columns,
+            checks[0][0],
+            tuple(str(item[0]).casefold() for item in primary),
+            check_enabled=not bool(checks[0][1]),
+            check_trusted=not bool(checks[0][2]),
+            pk_enabled=bool(primary) and not any(bool(item[1]) for item in primary),
+        ),
+        "Durable legacy evidence table schema differs from the expected private digest inventory.",
+    )
+    row = cur.execute(
+        "SELECT compatibility_mode,phone_group_count,phone_account_count,phone_rows,phone_hash,"
+        "account_rows,account_hash,setting_repair_count,setting_survivor_rows,setting_survivor_hash,"
+        "setting_source_rows,setting_source_hash,setting_rows,setting_hash "
+        "FROM dbo.rebuild_legacy_evidence WHERE evidence_id=1"
+    ).fetchone()
+    require(row is not None, "Durable legacy exception evidence row is missing.")
+    actual_groups, actual_phone_digest = reviewed_phone_inventory(
+        cur.execute("SELECT phone,user_id FROM dbo.users WHERE phone IS NOT NULL ORDER BY phone,user_id").fetchall()
+    )
+    require(
+        not actual_groups or actual_groups == EXPECTED_PHONE_GROUPS, "Phone duplicate groups changed after rebuild."
+    )
+    require(
+        actual_phone_digest == (int(row[3]), str(row[4]).strip().casefold()),
+        "Phone inventory changed after the completed rebuild.",
+    )
+    account_digest = digest_cursor(cur, "SELECT user_id,phone,password,role FROM dbo.users ORDER BY user_id")
+    require(
+        account_digest == (int(row[5]), str(row[6]).strip().casefold()),
+        "Reviewed account identity, role, or credential values changed after rebuild.",
+    )
+    require(
+        setting_full_snapshot(cur) == (int(row[12]), str(row[13]).strip().casefold()),
+        "Setting rows changed after the completed rebuild.",
+    )
+    if bool(row[0]):
+        require(
+            actual_groups == EXPECTED_PHONE_GROUPS, "Rehearsal phone exceptions no longer match reviewed inventory."
+        )
+        require(
+            int(row[1]) == len(EXPECTED_PHONE_GROUPS) and int(row[2]) == sum(map(len, EXPECTED_PHONE_GROUPS)),
+            "Durable phone exception counts differ from the approved inventory.",
+        )
+        require(int(row[7]) == 1, "Reviewed setting repair evidence is missing.")
+        require(
+            int(row[10]) == 2 and len(str(row[11]).strip()) == 64,
+            "Durable source digest for both reviewed setting rows is missing.",
+        )
+        require(
+            re.fullmatch(r"[0-9a-f]{64}", str(row[11]).strip().casefold()) is not None,
+            "Durable reviewed setting digest is malformed.",
+        )
+        require(
+            setting_pair_after_snapshot(cur) == (int(row[8]), str(row[9]).strip().casefold()),
+            "Reviewed setting survivor evidence differs.",
+        )
+        return "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS"
+    require(
+        not actual_groups and int(row[1]) == 0 and int(row[7]) == 0 and int(row[10]) == 0,
+        "Strict rebuild evidence contains legacy uniqueness exceptions.",
+    )
+    return "PRODUCTION_READY_VERIFICATION"
+
+
+def save_legacy_evidence(conn, snapshot, compatibility_enabled):
+    cur = conn.cursor()
+    post_setting = setting_full_snapshot(cur)
+    survivor = setting_pair_after_snapshot(cur) if compatibility_enabled else (0, hashlib.sha256(b"").hexdigest())
+    cur.execute("BEGIN TRANSACTION")
+    try:
+        cur.execute(
+            """INSERT INTO dbo.rebuild_legacy_evidence
+               (evidence_id,compatibility_mode,phone_group_count,phone_account_count,phone_rows,phone_hash,
+                account_rows,account_hash,setting_repair_count,setting_survivor_rows,setting_survivor_hash,
+                setting_source_rows,setting_source_hash,setting_rows,setting_hash)
+               VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            int(compatibility_enabled),
+            len(snapshot["phone_groups"]),
+            sum(map(len, snapshot["phone_groups"])),
+            snapshot["phone_inventory"][0],
+            snapshot["phone_inventory"][1],
+            snapshot["phone_account_inventory"][0],
+            snapshot["phone_account_inventory"][1],
+            int(compatibility_enabled),
+            survivor[0],
+            survivor[1],
+            reviewed_setting_source_digest(snapshot)[0] if compatibility_enabled else 0,
+            reviewed_setting_source_digest(snapshot)[1] if compatibility_enabled else hashlib.sha256(b"").hexdigest(),
+            post_setting[0],
+            post_setting[1],
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
 def capacity_evidence(cur):
     queries = (
         ("capacity", "SELECT capacity_id,user_id FROM dbo.capacity ORDER BY capacity_id"),
@@ -711,6 +1015,38 @@ def validate_capacity_evidence_schema(
         "ins_ocon_grant_hash": ("char", 64, False),
         "sch_grant_rows": ("bigint", 8, False),
         "sch_grant_hash": ("char", 64, False),
+    }
+    normalize = lambda value: re.sub(r"[\[\]()]|\s+", "", str(value)).casefold()
+    return (
+        columns == expected
+        and tuple(primary_key) == ("evidence_id",)
+        and check_definition is not None
+        and normalize(check_definition) == "evidence_id=1"
+        and check_enabled
+        and check_trusted
+        and pk_enabled
+    )
+
+
+def validate_legacy_evidence_schema(
+    columns, check_definition, primary_key, *, check_enabled, check_trusted, pk_enabled
+):
+    expected = {
+        "evidence_id": ("tinyint", 1, False),
+        "compatibility_mode": ("bit", 1, False),
+        "phone_group_count": ("bigint", 8, False),
+        "phone_account_count": ("bigint", 8, False),
+        "phone_rows": ("bigint", 8, False),
+        "phone_hash": ("char", 64, False),
+        "account_rows": ("bigint", 8, False),
+        "account_hash": ("char", 64, False),
+        "setting_repair_count": ("bigint", 8, False),
+        "setting_survivor_rows": ("bigint", 8, False),
+        "setting_survivor_hash": ("char", 64, False),
+        "setting_source_rows": ("bigint", 8, False),
+        "setting_source_hash": ("char", 64, False),
+        "setting_rows": ("bigint", 8, False),
+        "setting_hash": ("char", 64, False),
     }
     normalize = lambda value: re.sub(r"[\[\]()]|\s+", "", str(value)).casefold()
     return (
@@ -805,11 +1141,11 @@ def save_capacity_evidence(conn):
         cur.close()
 
 
-def verify(conn, counts, *, require_complete=True, require_capacity_evidence=None):
+def verify(conn, counts, *, require_complete=True, require_capacity_evidence=None, legacy_snapshot=None):
     cur = conn.cursor()
     if require_capacity_evidence is None:
         require_capacity_evidence = require_complete
-    expected_markers = set(LIVE_MARKERS + GRANTS + (REPAIR, PRODUCT, PAYMENT, STARTED))
+    expected_markers = set(LIVE_MARKERS + GRANTS + (REPAIR, SETTING_REPAIR, PRODUCT, PAYMENT, STARTED))
     if require_complete:
         expected_markers.add(COMPLETE)
     require(markers(cur) == expected_markers, "Migration markers differ from the exact completed rebuild set.")
@@ -870,14 +1206,28 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
         ),
         "Capacity package index definition differs from the required filtered unique key.",
     )
-    require(
-        validate_index_definition(
-            index_definition(cur, "users", "ux_users_phone"),
-            keys=("phone",),
-            filter_expression="phone IS NOT NULL",
-        ),
-        "Users phone uniqueness is missing; review duplicate phones before completing the rebuild.",
-    )
+    phone_index = index_definition(cur, "users", "ux_users_phone")
+    if require_capacity_evidence:
+        verification_class = verify_legacy_evidence(cur)
+    else:
+        require(legacy_snapshot is not None, "Pre-completion verification requires the reviewed legacy snapshot.")
+        compatibility = legacy_snapshot["compatibility_enabled"]
+        groups = legacy_snapshot["snapshot"]["phone_groups"]
+        validate_legacy_duplicate_inventory(groups, set(), compatibility_enabled=compatibility)
+        verification_class = (
+            "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS" if compatibility else "PRODUCTION_READY_VERIFICATION"
+        )
+    if verification_class == "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS":
+        require(phone_index is None, "Phone index is present despite reviewed duplicate phone groups.")
+        print(
+            "LEGACY_SCHEMA_EXCEPTION users.phone unique index omitted; reviewed duplicate accounts retained.",
+            flush=True,
+        )
+    else:
+        require(
+            validate_index_definition(phone_index, keys=("phone",), filter_expression="phone IS NOT NULL"),
+            "Users phone uniqueness is missing; review duplicate phones before completing the rebuild.",
+        )
     require(
         validate_index_definition(
             index_definition(cur, "setting", "ux_setting_user_package_quiz"),
@@ -918,7 +1268,10 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
         ),
         "Orphan or mismatched quiz answers.",
     )
-    print("DATABASE_VERIFY_PASS", flush=True)
+    print(
+        verification_class if verification_class == "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS" else "DATABASE_VERIFY_PASS",
+        flush=True,
+    )
 
 
 def main():
@@ -932,6 +1285,11 @@ def main():
     )
     parser.add_argument("--expected-server", required=True)
     parser.add_argument("--confirm-offline-and-verified-backup", action="store_true")
+    parser.add_argument(
+        "--legacy-rehearsal-compatibility",
+        action="store_true",
+        help="Allow only the exact reviewed duplicate phone and setting inventory for isolated rehearsal.",
+    )
     for name in ("attempts", "answers", "skipped", "duplicates"):
         parser.add_argument("--expected-" + name, type=int)
     args = parser.parse_args()
@@ -940,8 +1298,8 @@ def main():
     try:
         cur = conn.cursor()
         current = markers(cur)
-        counts = quiz_plan(cur)
         if args.verify or COMPLETE in current:
+            counts = quiz_plan(cur)
             verify(conn, counts)
             run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
             print("NO_SCHEMA_OR_CAPACITY_WRITES", flush=True)
@@ -953,10 +1311,22 @@ def main():
         parents, packages = duplicate_groups(cur)
         print("CAPACITY_DUPLICATE_GROUPS", sorted(parents), sorted(packages), flush=True)
         approved_duplicates(parents, packages)
+        legacy_snapshot = legacy_duplicate_snapshot(cur)
+        validate_legacy_duplicate_inventory(
+            legacy_snapshot["phone_groups"],
+            legacy_snapshot["setting_groups"],
+            compatibility_enabled=args.legacy_rehearsal_compatibility,
+        )
+        if args.legacy_rehearsal_compatibility:
+            validate_setting_repair_snapshot(legacy_snapshot)
+            print("LEGACY_DUPLICATE_INVENTORY_APPROVED groups=16 accounts=34 setting_ids=1072,1073", flush=True)
+        counts = quiz_plan(cur)
         require(not any(exists(cur, t) for t in TABLES), "Unexpected purchase schema on restored source.")
         require(not exists(cur, CAPACITY_EVIDENCE_TABLE), "Unexpected durable rebuild evidence on restored source.")
+        require(not exists(cur, LEGACY_EVIDENCE_TABLE), "Unexpected legacy exception evidence on restored source.")
         if args.dry_run:
             repair_preview(conn)
+            print("SETTING_REPAIR_PREVIEW read-only; exact reviewed setting pair validated.", flush=True)
             run_script(args.expected_server, "architecture_migration.py", "--dry-run")
             print("REBUILD_PLAN_COMPLETE; no writes. Later stages require the converted schema.", flush=True)
             return
@@ -997,6 +1367,24 @@ def main():
                     sch_grant_rows BIGINT NOT NULL,
                     sch_grant_hash CHAR(64) NOT NULL
                 );
+            IF OBJECT_ID(N'dbo.rebuild_legacy_evidence', N'U') IS NULL
+                CREATE TABLE dbo.rebuild_legacy_evidence (
+                    evidence_id TINYINT NOT NULL PRIMARY KEY CHECK (evidence_id=1),
+                    compatibility_mode BIT NOT NULL,
+                    phone_group_count BIGINT NOT NULL,
+                    phone_account_count BIGINT NOT NULL,
+                    phone_rows BIGINT NOT NULL,
+                    phone_hash CHAR(64) NOT NULL,
+                    account_rows BIGINT NOT NULL,
+                    account_hash CHAR(64) NOT NULL,
+                    setting_repair_count BIGINT NOT NULL,
+                    setting_survivor_rows BIGINT NOT NULL,
+                    setting_survivor_hash CHAR(64) NOT NULL,
+                    setting_source_rows BIGINT NOT NULL,
+                    setting_source_hash CHAR(64) NOT NULL,
+                    setting_rows BIGINT NOT NULL,
+                    setting_hash CHAR(64) NOT NULL
+                );
             INSERT INTO dbo.schema_migrations(name) VALUES (N'{STARTED}');
             COMMIT TRANSACTION;
             """,
@@ -1009,6 +1397,8 @@ def main():
         require(set(GRANTS).issubset(markers(conn.cursor())), "Both grant migrations must be present and applied.")
         verify_grant_audit_delta(audit_before, grant_audit_snapshot(conn.cursor()), grant_users)
         repair(conn)
+        repaired_setting_snapshot = repair_reviewed_setting(conn, args.legacy_rehearsal_compatibility)
+        validate_legacy_post_migration_snapshot(conn.cursor(), legacy_snapshot, args.legacy_rehearsal_compatibility)
         expected = expected_balances(before, grant_users)
         observed = balance_snapshot(conn.cursor())
         require(
@@ -1023,8 +1413,17 @@ def main():
         run_script(args.expected_server, "migrate_quiz_answers.py", "--apply", *options(counts))
         conn = connect(args.expected_server)
         run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
-        verify(conn, counts, require_complete=False)
+        verify(
+            conn,
+            counts,
+            require_complete=False,
+            legacy_snapshot={
+                "compatibility_enabled": args.legacy_rehearsal_compatibility,
+                "snapshot": repaired_setting_snapshot,
+            },
+        )
         save_capacity_evidence(conn)
+        save_legacy_evidence(conn, legacy_snapshot, args.legacy_rehearsal_compatibility)
         execute_batch(
             conn,
             f"BEGIN TRANSACTION; INSERT INTO dbo.schema_migrations(name) VALUES (N'{COMPLETE}'); COMMIT TRANSACTION;",

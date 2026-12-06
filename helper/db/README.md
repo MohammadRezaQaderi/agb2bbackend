@@ -23,7 +23,7 @@ Server instance match. Never point it at `AGB2B` or `AGB2B_COPY`.
 
 ```text
 set AG_DB_DATABASE=AGB2B_REHEARSAL_COPY
-python helper/db/rebuild_database.py --dry-run --target-database AGB2B_REHEARSAL_COPY --expected-server "ACTUAL_SERVER_NAME"
+python helper/db/rebuild_database.py --dry-run --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "ACTUAL_SERVER_NAME"
 ```
 
 Review the printed duplicate inventory and `QUIZ_PLAN` counts. Dry-run performs
@@ -31,8 +31,13 @@ source inspection and Architecture dry-run checks only; it does not claim that
 later schema stages already exist. For apply, pass those exact reviewed counts
 and explicitly confirm offline writers and a verified backup:
 
+This supplied legacy dataset requires the explicit rehearsal exception flag
+shown above and below. Without it, strict uniqueness verification rejects the
+known duplicate phone and setting groups. The flag accepts only the exact
+reviewed inventory; changed or unknown groups stop before the quiz scan.
+
 ```text
-python helper/db/rebuild_database.py --apply --target-database AGB2B_REHEARSAL_COPY --expected-server "ACTUAL_SERVER_NAME" --confirm-offline-and-verified-backup --expected-attempts N --expected-answers N --expected-skipped N --expected-duplicates N
+python helper/db/rebuild_database.py --apply --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "ACTUAL_SERVER_NAME" --confirm-offline-and-verified-backup --expected-attempts N --expected-answers N --expected-skipped N --expected-duplicates N
 ```
 
 The runner applies Architecture, Live grants, reviewed capacity duplicate
@@ -50,10 +55,36 @@ enforces `NOT NULL`. An unrecoverable or conflicting NULL stops for manual
 review without inventing credentials. If `setting.package_name` already
 exists, any NULL or blank value stops for review; the migration only assigns
 `AG` when adding that package column to an older schema that did not have it.
-It then enforces `NOT NULL`. Duplicate phone or setting keys are not deleted
-or rewritten. Architecture skips the corresponding unique index when legacy
-duplicates exist, and final verification fails until those duplicates are
-reviewed and the expected index can be created.
+It then enforces `NOT NULL`. Duplicate phone keys are never deleted or
+rewritten. Strict uniqueness is the default. The guarded rehearsal can opt into
+`--legacy-rehearsal-compatibility` only when the exact reviewed phone account
+groups and setting duplicate pair match the supplied inventory. Unknown or
+changed groups stop before the quiz scan. The 34 accounts in those phone groups
+retain their IDs, phone values, credentials, roles, entitlements and references;
+the absent phone unique index is reported as a legacy schema exception. Such a
+run reports `REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS` and is not production-ready.
+
+The approved duplicate account groups are `6162/6163`, `9247/11695`,
+`9241/11468`, `12626/12628`, `6453/6456`, `6739/6740`, `8719/8720`,
+`11983/11984`, `5472/5473`, `12553/12554`, `11561/11589`,
+`3896/3897/3898/3899`, `5901/11926`, `3393/3425`, `4840/5013`, and
+`1684/1685`. The setting duplicate key is `(4768, AG, 3)`, IDs `1072/1073`.
+
+For setting `(4768, AG, 3)`, runtime checks require IDs 1072 and 1073 and equal
+description, voice and editor_id values. The repair inspects incoming foreign
+keys, likely `setting_id` references, SQL dependencies and triggers; any possible
+dependency or changed content stops the transaction. If checks pass, it retains
+1072, deletes only 1073, adds the unique setting index and records an idempotent
+marker in the same transaction. The original two-row and retained-row evidence
+is stored only as private SHA-256 digests and row counts. No setting payload is
+copied into the evidence table.
+
+The legacy evidence also stores digests of the complete phone mapping and of
+all users' IDs, phone values, roles and credential values. Completed
+reruns recompute these digests and the full setting inventory. Capacity balances
+remain independently covered by capacity evidence. The verifier distinguishes
+the rehearsal result from strict production-ready verification; do not treat
+the compatibility result as full schema parity.
 
 Live migration markers remain stable in `dbo.schema_migrations`; the purchaser
 grants for `ins`/`ocon` and `sch` have separate markers so reruns cannot grant
@@ -170,7 +201,7 @@ set "AG_DB_TRUST_CERT=yes"
 set /p AG_DB_UID=SQL Server login:
 set /p AG_DB_PWD=SQL Server password:
 set "AG_MELLAT_ENABLED=false"
-python helper\db\rebuild_database.py --dry-run --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
+python helper\db\rebuild_database.py --dry-run --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
 ```
 
 Review the dry-run duplicate inventory and dynamically printed quiz counts.
@@ -180,7 +211,7 @@ After confirming no writers, verify the independent backup, and record those
 four printed counts, run:
 
 ```bat
-python helper\db\rebuild_database.py --apply --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup --expected-attempts <N> --expected-answers <N> --expected-skipped <N> --expected-duplicates <N>
+python helper\db\rebuild_database.py --apply --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup --expected-attempts <N> --expected-answers <N> --expected-skipped <N> --expected-duplicates <N>
 python helper\db\rebuild_database.py --verify --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
 python helper\db\sqlserver_purchase_smoke.py --expected-server "%AG_DB_SERVER%"
 ```
@@ -201,12 +232,32 @@ purchase migration; its named foreign keys and ordered key columns, unique
 constraints, check definitions, capacity indexes, and trigger ownership/status
 are checked separately. The documented legacy exceptions are retained
 `dbo.quiz_answer`, optional `dbo.capacity_old`, the workflow table
-`dbo.schema_migrations`, `dbo.rebuild_capacity_evidence`, and pre-existing
+`dbo.schema_migrations`, `dbo.rebuild_capacity_evidence`,
+`dbo.rebuild_legacy_evidence`, and pre-existing
 archived tables whose names end in `_old`. Unknown additional tables or columns
 fail verification. A fresh empty
 database is created from the same `db_creator.py` and purchase DDL, so this
 manifest comparison checks the migrated target against that canonical fresh
 schema without modifying either database.
+
+The final rehearsal output must be
+`REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS`, with the explicitly reported missing
+`users.phone` unique index and exact retained duplicate phone inventory. This
+is a successful isolated rehearsal only. Production readiness remains blocked
+until owners resolve duplicate account identities through reviewed ownership
+processes and confirm the resulting authentication policy. No account merge or
+deletion is part of this migration.
+
+Phone lookup audit: password sign-in and password-reset identity lookup use
+`get_user_auth_by_phone`; OTP send and OTP verification use
+`get_user_identity_by_phone` / `get_user_auth_by_phone`; registration checks
+`user_phone_exists` and refuses an occupied phone. The identity helpers now
+raise on multiple matches, causing sign-in, reset and OTP paths to fail closed
+through service error handling. Any other phone-based administrative lookup
+should use a stable user ID. Do not select one duplicate account arbitrarily.
+Before production, move recovery flows to an unambiguous account identifier,
+resolve phone ownership with account holders, and only then enforce the unique
+phone index.
 
 ## Report template CI assets
 

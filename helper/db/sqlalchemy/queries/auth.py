@@ -8,33 +8,34 @@ from sqlalchemy.orm import Session
 from helper.db.sqlalchemy.models import Institute, OwnerConsultant, School, Token, User
 
 
+class AmbiguousPhoneIdentity(RuntimeError):
+    """A phone maps to multiple preserved legacy accounts; auth must stop."""
+
+
+def _one_user_for_phone(session: Session, statement):
+    rows = session.execute(statement.limit(2)).mappings().all()
+    if len(rows) > 1:
+        raise AmbiguousPhoneIdentity("Phone number maps to multiple accounts; manual account review is required.")
+    return dict(rows[0]) if rows else None
+
+
 def get_user_auth_by_phone(session: Session, phone: str) -> dict | None:
-    statement = (
-        select(
-            User.user_id.label("user_id"),
-            User.phone.label("phone"),
-            User.password.label("password"),
-            User.role.label("role"),
-        )
-        .where(User.phone == phone)
-        .limit(1)
-    )
-    row = session.execute(statement).mappings().first()
-    return dict(row) if row else None
+    statement = select(
+        User.user_id.label("user_id"),
+        User.phone.label("phone"),
+        User.password.label("password"),
+        User.role.label("role"),
+    ).where(User.phone == phone)
+    return _one_user_for_phone(session, statement)
 
 
 def get_user_identity_by_phone(session: Session, phone: str) -> dict | None:
-    statement = (
-        select(
-            User.user_id.label("user_id"),
-            User.phone.label("phone"),
-            User.role.label("role"),
-        )
-        .where(User.phone == phone)
-        .limit(1)
-    )
-    row = session.execute(statement).mappings().first()
-    return dict(row) if row else None
+    statement = select(
+        User.user_id.label("user_id"),
+        User.phone.label("phone"),
+        User.role.label("role"),
+    ).where(User.phone == phone)
+    return _one_user_for_phone(session, statement)
 
 
 def get_user_identity_by_token(session: Session, token: str) -> dict | None:
