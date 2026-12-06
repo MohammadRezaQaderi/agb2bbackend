@@ -63,7 +63,9 @@ IF @capacity_index_id IS NOT NULL AND (
           AND ic.[index_id] = @capacity_index_id AND ic.[key_ordinal] = 2 AND c.[name] = N'package_name'
     )
 )
-    ;THROW 51004, 'Existing capacity-package index has an unexpected definition.', 1;
+BEGIN
+    THROW 51004, 'Existing capacity-package index has an unexpected definition.', 1;
+END;
 
 IF @capacity_index_id IS NULL
     CREATE UNIQUE INDEX [uq_capacity_package_user_package]
