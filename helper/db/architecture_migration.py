@@ -466,7 +466,9 @@ def normalize_ocon_role_names(conn: Any, cursor: Any, dry_run: bool) -> None:
                 cursor,
                 (
                     f"UPDATE {quote_name(table_name)} "
-                    f"SET {quote_name(column_name)} = 'ocon', edited_time = GETDATE() "
+                    # Preserve legacy audit timestamps; role spelling normalization
+                    # must not make historical records appear newly edited.
+                    f"SET {quote_name(column_name)} = 'ocon' "
                     f"WHERE {quote_name(column_name)} IN ('wCon', 'wcon', 'WCon')"
                 ),
                 dry_run,
@@ -484,8 +486,7 @@ def normalize_ocon_role_names(conn: Any, cursor: Any, dry_run: bool) -> None:
                 cursor,
                 (
                     f"UPDATE {quote_name(table_name)} "
-                    f"SET {quote_name(column_name)} = REPLACE(REPLACE(REPLACE({quote_name(column_name)}, 'wCon', 'ocon'), 'wcon', 'ocon'), 'WCon', 'ocon'), "
-                    f"edited_time = GETDATE() "
+                    f"SET {quote_name(column_name)} = REPLACE(REPLACE(REPLACE({quote_name(column_name)}, 'wCon', 'ocon'), 'wcon', 'ocon'), 'WCon', 'ocon') "
                     f"WHERE {quote_name(column_name)} LIKE '%wCon%' "
                     f"OR {quote_name(column_name)} LIKE '%wcon%' "
                     f"OR {quote_name(column_name)} LIKE '%WCon%'"
@@ -765,7 +766,7 @@ def ensure_quiz_package_versioning(conn: Any, cursor: Any, dry_run: bool) -> Non
                 cursor,
                 """
                 UPDATE setting
-                SET package_name = 'AG', edited_time = GETDATE()
+                SET package_name = 'AG'
                 WHERE package_name IS NULL OR LTRIM(RTRIM(package_name)) = ''
                 """,
                 dry_run,

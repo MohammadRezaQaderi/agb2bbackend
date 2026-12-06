@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import UnicodeText, create_engine
 from sqlalchemy.orm import Session
 
-from helper.db import architecture_migration, rebuild_database
+from helper.db import architecture_migration, live_migration, rebuild_database
 from helper.db.capacity_repair import (
     PACKAGE_REPAIR_MAP,
     PARENT_REPAIR_MAP,
@@ -53,9 +53,25 @@ def test_rebuild_order_and_purchase_schema_marker_are_stable():
         "2026_12_05_grant_psy_capacity_to_sch"
     )
     assert len(migration_names) == len(set(migration_names))
-    rebuild_source = (ROOT / "helper/db/rebuild_database.py").read_text(encoding="utf-8")
-    assert "ensure_product_schema(conn)\n        purchase_schema(conn)" in rebuild_source
-    assert rebuild_database.PRODUCT in rebuild_source
+    schema_only = [migration.name for migration in live_migration.migrations_for_run(stop_before_grants=True)]
+    assert schema_only == [name for name in migration_names if name not in live_migration.INITIAL_GRANT_MIGRATIONS]
+    assert not set(schema_only).intersection(live_migration.INITIAL_GRANT_MIGRATIONS)
+    with pytest.raises(RuntimeError, match="before rehearsal PSY grants"):
+        live_migration.validate_rehearsal_grant_order(
+            "AGB2B_REHEARSAL_COPY", stop_before_grants=False, dry_run=False, applied=set()
+        )
+    live_migration.validate_rehearsal_grant_order(
+        "AGB2B_REHEARSAL_COPY",
+        stop_before_grants=False,
+        dry_run=False,
+        applied={rebuild_database.ACCOUNT_RECONCILIATION},
+    )
+    assert rebuild_database.PAYMENT and rebuild_database.PRODUCT
+    markers = rebuild_database.expected_migration_markers()
+    assert rebuild_database.PREPARED in markers
+    assert rebuild_database.ACCOUNT_RECONCILIATION in markers
+    assert rebuild_database.COMPLETE in markers
+    assert rebuild_database.COMPLETE not in rebuild_database.expected_migration_markers(require_complete=False)
 
 
 def test_rebuild_requires_exact_nonproduction_target():
@@ -149,6 +165,8 @@ def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exce
         "schema_migrations",
         "rebuild_capacity_evidence",
         "rebuild_legacy_evidence",
+        "account_reconciliation_archive",
+        "account_reconciliation_evidence",
     }
 
 
@@ -235,7 +253,7 @@ def test_phone_and_setting_uniqueness_gaps_remain_fail_closed():
 
 
 def test_legacy_rehearsal_accepts_only_the_exact_reviewed_phone_and_setting_inventory():
-    phones = rebuild_database.EXPECTED_PHONE_GROUPS
+    phones = rebuild_database.EXPECTED_INITIAL_PHONE_GROUPS
     setting = {rebuild_database.EXPECTED_SETTING_GROUP}
     assert (
         rebuild_database.validate_legacy_duplicate_inventory(phones, setting, compatibility_enabled=True)
@@ -505,36 +523,39 @@ def test_pinned_sqlserver_payment_bit_predicate_is_equality():
 
 def test_rebuild_stages_repair_and_purchase_before_batched_quiz_backfill():
     module = ast.parse((ROOT / "helper/db/rebuild_database.py").read_text(encoding="utf-8"))
-    main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
-    calls = sorted(ast.walk(main), key=lambda item: getattr(item, "lineno", 0))
-    apply_start = next(
-        node.lineno
-        for node in calls
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "run_script"
-        and len(node.args) > 1
-        and isinstance(node.args[1], ast.Constant)
-        and node.args[1].value == "architecture_migration.py"
+    continuation = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "continue_after_account_reconciliation"
     )
+    calls = sorted(ast.walk(continuation), key=lambda item: getattr(item, "lineno", 0))
     stages = []
     for node in calls:
-        if getattr(node, "lineno", 0) < apply_start:
-            continue
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
             continue
         if node.func.id == "run_script" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
             stages.append(node.args[1].value)
-        elif node.func.id in {"repair", "purchase_schema"}:
+        elif node.func.id in {"repair_reviewed_setting", "purchase_schema"}:
             stages.append(node.func.id)
     positions = [
-        stages.index("architecture_migration.py"),
         stages.index("live_migration.py"),
-        stages.index("repair"),
+        stages.index("repair_reviewed_setting"),
         stages.index("purchase_schema"),
         stages.index("migrate_quiz_answers.py"),
     ]
     assert positions == sorted(positions)
+    checkpoint = set(
+        rebuild_database.LIVE_MARKERS
+        + (
+            rebuild_database.REPAIR,
+            rebuild_database.STARTED,
+            rebuild_database.PREPARED,
+            rebuild_database.ACCOUNT_RECONCILIATION,
+        )
+    )
+    rebuild_database.validate_pre_grant_checkpoint(checkpoint)
+    with pytest.raises(RuntimeError, match="pre-grant checkpoint"):
+        rebuild_database.validate_pre_grant_checkpoint(checkpoint | {rebuild_database.GRANTS[0]})
 
 
 @pytest.mark.parametrize("legacy", [True, False])

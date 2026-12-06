@@ -619,6 +619,29 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("2026_12_04_grant_psy_capacity_to_ins_ocon", migration_grant_psy_capacity_to_ins_ocon),
     Migration("2026_12_05_grant_psy_capacity_to_sch", migration_grant_psy_capacity_to_sch),
 )
+INITIAL_GRANT_MIGRATIONS = frozenset(
+    {
+        "2026_12_04_grant_psy_capacity_to_ins_ocon",
+        "2026_12_05_grant_psy_capacity_to_sch",
+    }
+)
+
+
+def migrations_for_run(*, stop_before_grants: bool) -> tuple[Migration, ...]:
+    names = {migration.name for migration in MIGRATIONS}
+    if not INITIAL_GRANT_MIGRATIONS <= names:
+        raise RuntimeError("Both reviewed PSY grant migrations must remain registered.")
+    if not stop_before_grants:
+        return MIGRATIONS
+    return tuple(migration for migration in MIGRATIONS if migration.name not in INITIAL_GRANT_MIGRATIONS)
+
+
+def validate_rehearsal_grant_order(
+    target_database: str | None, *, stop_before_grants: bool, dry_run: bool, applied: set[str]
+) -> None:
+    if target_database == "AGB2B_REHEARSAL_COPY" and not stop_before_grants and not dry_run:
+        if "2026_12_06_reconcile_reviewed_accounts" not in applied:
+            raise RuntimeError("Reviewed account reconciliation must complete before rehearsal PSY grants.")
 
 
 def is_migration_applied(cursor: pyodbc.Cursor, migration_name: str) -> bool:
@@ -634,7 +657,7 @@ def mark_migration_applied(conn: pyodbc.Connection, cursor: pyodbc.Cursor, migra
     conn.commit()
 
 
-def run_migrations(dry_run: bool = False) -> None:
+def run_migrations(dry_run: bool = False, stop_before_grants: bool = False) -> None:
     try:
         import pyodbc
     except ModuleNotFoundError as exc:
@@ -647,7 +670,20 @@ def run_migrations(dry_run: bool = False) -> None:
 
         verify_rebuild_connection(conn)
         ensure_migration_log_table(conn, cursor, dry_run)
-        for migration in MIGRATIONS:
+        has_migration_log = cursor.execute("SELECT OBJECT_ID(N'dbo.schema_migrations',N'U')").fetchone()[0] is not None
+        applied = (
+            {str(row[0]) for row in cursor.execute("SELECT [name] FROM [dbo].[schema_migrations]").fetchall()}
+            if has_migration_log
+            else set()
+        )
+        validate_rehearsal_grant_order(
+            os.environ.get("AG_DB_DATABASE"),
+            stop_before_grants=stop_before_grants,
+            dry_run=dry_run,
+            applied=applied,
+        )
+        migrations = migrations_for_run(stop_before_grants=stop_before_grants)
+        for migration in migrations:
             if not dry_run and is_migration_applied(cursor, migration.name):
                 print(f"SKIP: migration '{migration.name}' already applied")
                 continue
@@ -656,7 +692,11 @@ def run_migrations(dry_run: bool = False) -> None:
             migration.apply(conn, cursor, dry_run)
             mark_migration_applied(conn, cursor, migration.name, dry_run)
 
-        print("Live migrations finished successfully.")
+        print(
+            "Live schema migrations finished; grant phase pending."
+            if stop_before_grants
+            else "Live migrations finished successfully."
+        )
     except Exception:
         conn.rollback()
         raise
@@ -668,9 +708,12 @@ def run_migrations(dry_run: bool = False) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Apply safe live database migrations.")
     parser.add_argument("--dry-run", action="store_true", help="Print planned changes without applying them.")
+    parser.add_argument(
+        "--stop-before-grants", action="store_true", help="Apply schema migrations and stop before initial PSY grants."
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    run_migrations(dry_run=args.dry_run)
+    run_migrations(dry_run=args.dry_run, stop_before_grants=args.stop_before_grants)

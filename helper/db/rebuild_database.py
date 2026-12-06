@@ -50,11 +50,13 @@ PRODUCT = "2026_12_06_create_legacy_product_table"
 SETTING_REPAIR = "2026_12_06_repair_reviewed_duplicate_setting"
 COMPLETE = "2026_12_05_rehearsal_rebuild_complete"
 STARTED = "2026_12_06_rehearsal_rebuild_started"
+PREPARED = "2026_12_06_account_reconciliation_prepared"
+ACCOUNT_RECONCILIATION = "2026_12_06_reconcile_reviewed_accounts"
 CAPACITY_EVIDENCE_TABLE = "rebuild_capacity_evidence"
 LEGACY_EVIDENCE_TABLE = "rebuild_legacy_evidence"
 EXPECTED_PARENT_GROUPS = {(1684, 2), (3896, 4)}
 EXPECTED_PACKAGE_GROUPS = {(1684, "AG", 2), (1684, "SCL", 2), (3896, "AG", 4), (3896, "SCL", 4)}
-EXPECTED_PHONE_GROUPS = {
+EXPECTED_INITIAL_PHONE_GROUPS = {
     (6162, 6163),
     (9247, 11695),
     (9241, 11468),
@@ -72,6 +74,7 @@ EXPECTED_PHONE_GROUPS = {
     (4840, 5013),
     (1684, 1685),
 }
+EXPECTED_PHONE_GROUPS = {(9241, 11468), (5901, 11926)}
 EXPECTED_SETTING_GROUP = (4768, "AG", 3, (1072, 1073))
 
 
@@ -578,6 +581,8 @@ LEGACY_SCHEMA_EXCEPTIONS = {
     "schema_migrations",
     CAPACITY_EVIDENCE_TABLE,
     LEGACY_EVIDENCE_TABLE,
+    "account_reconciliation_archive",
+    "account_reconciliation_evidence",
 }
 
 
@@ -728,12 +733,30 @@ def validate_legacy_duplicate_inventory(phone_groups, setting_groups, *, compati
         require(not phone_groups and not setting_groups, "Duplicate phone/settings groups require explicit review.")
         return "PRODUCTION_READY"
     require(
-        phone_groups == EXPECTED_PHONE_GROUPS,
+        phone_groups == EXPECTED_INITIAL_PHONE_GROUPS,
         "Legacy rehearsal phone duplicate inventory differs from reviewed groups.",
     )
     require(
         setting_groups == {EXPECTED_SETTING_GROUP},
         "Legacy rehearsal setting duplicate inventory differs from the reviewed pair.",
+    )
+    return "REHEARSAL_WITH_LEGACY_EXCEPTIONS"
+
+
+def validate_post_account_inventory(phone_groups, setting_groups, *, compatibility_enabled):
+    if not compatibility_enabled:
+        require(
+            not phone_groups and not setting_groups,
+            "Strict post-reconciliation inventory contains unresolved duplicate keys.",
+        )
+        return "PRODUCTION_READY"
+    require(
+        phone_groups == EXPECTED_PHONE_GROUPS,
+        "Post-reconciliation phone groups differ from the two protected legacy exceptions.",
+    )
+    require(
+        setting_groups == {EXPECTED_SETTING_GROUP},
+        "The exact reviewed setting pair must remain for the guarded setting repair.",
     )
     return "REHEARSAL_WITH_LEGACY_EXCEPTIONS"
 
@@ -1145,10 +1168,14 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
     cur = conn.cursor()
     if require_capacity_evidence is None:
         require_capacity_evidence = require_complete
-    expected_markers = set(LIVE_MARKERS + GRANTS + (REPAIR, SETTING_REPAIR, PRODUCT, PAYMENT, STARTED))
-    if require_complete:
-        expected_markers.add(COMPLETE)
+    expected_markers = expected_migration_markers(require_complete=require_complete)
     require(markers(cur) == expected_markers, "Migration markers differ from the exact completed rebuild set.")
+    from helper.db.account_reconciliation import verify_sql_reconciliation
+
+    # Subsequent approved PSY grants and setting duplicate repair have their
+    # own durable final inventories, so the pre-grant hashes are not compared
+    # to post-grant/package-repair state on completed verification.
+    verify_sql_reconciliation(cur, verify_capacity=False, verify_settings=False)
     require(duplicate_groups(cur) == (set(), set()), "Duplicate capacity keys remain.")
     require(
         not scalar(
@@ -1212,8 +1239,10 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
     else:
         require(legacy_snapshot is not None, "Pre-completion verification requires the reviewed legacy snapshot.")
         compatibility = legacy_snapshot["compatibility_enabled"]
-        groups = legacy_snapshot["snapshot"]["phone_groups"]
-        validate_legacy_duplicate_inventory(groups, set(), compatibility_enabled=compatibility)
+        snapshot = legacy_snapshot["snapshot"]
+        validate_post_account_inventory(
+            snapshot["phone_groups"], snapshot["setting_groups"], compatibility_enabled=compatibility
+        )
         verification_class = (
             "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS" if compatibility else "PRODUCTION_READY_VERIFICATION"
         )
@@ -1274,10 +1303,156 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
     )
 
 
+def expected_migration_markers(*, require_complete=True):
+    required = set(
+        LIVE_MARKERS + GRANTS + (REPAIR, SETTING_REPAIR, PRODUCT, PAYMENT, STARTED, PREPARED, ACCOUNT_RECONCILIATION)
+    )
+    if require_complete:
+        required.add(COMPLETE)
+    return required
+
+
+def validate_pre_grant_checkpoint(current):
+    expected = set(LIVE_MARKERS + (REPAIR, STARTED, PREPARED, ACCOUNT_RECONCILIATION))
+    require(
+        set(current) == expected, "Rebuild is not at the exact reviewed pre-grant checkpoint; stop for recovery review."
+    )
+
+
+def prepare_account_reconciliation(conn, server):
+    cur = conn.cursor()
+    current = markers(cur)
+    require(
+        not current or current <= set(LIVE_MARKERS + GRANTS),
+        "Preparation requires a fresh legacy restore; interrupted runs need explicit recovery review.",
+    )
+    require(not exists(cur, "ocon") and exists(cur, "wCon"), "Preparation requires the original legacy schema.")
+    require(
+        not exists(cur, CAPACITY_EVIDENCE_TABLE) and not exists(cur, LEGACY_EVIDENCE_TABLE),
+        "Unexpected rebuild evidence tables on the legacy source.",
+    )
+    execute_batch(
+        conn,
+        f"""BEGIN TRANSACTION;
+        IF OBJECT_ID(N'dbo.schema_migrations', N'U') IS NULL
+            CREATE TABLE dbo.schema_migrations ([name] NVARCHAR(255) NOT NULL PRIMARY KEY,
+                [applied_at] DATETIME NOT NULL DEFAULT GETDATE());
+        IF OBJECT_ID(N'dbo.rebuild_capacity_evidence', N'U') IS NULL
+            CREATE TABLE dbo.rebuild_capacity_evidence (
+                evidence_id TINYINT NOT NULL PRIMARY KEY CHECK (evidence_id=1),
+                capacity_rows BIGINT NOT NULL, capacity_hash CHAR(64) NOT NULL,
+                package_rows BIGINT NOT NULL, package_hash CHAR(64) NOT NULL,
+                audit_rows BIGINT NOT NULL, audit_hash CHAR(64) NOT NULL,
+                ins_ocon_grant_rows BIGINT NOT NULL, ins_ocon_grant_hash CHAR(64) NOT NULL,
+                sch_grant_rows BIGINT NOT NULL, sch_grant_hash CHAR(64) NOT NULL);
+        IF OBJECT_ID(N'dbo.rebuild_legacy_evidence', N'U') IS NULL
+            CREATE TABLE dbo.rebuild_legacy_evidence (
+                evidence_id TINYINT NOT NULL PRIMARY KEY CHECK (evidence_id=1),
+                compatibility_mode BIT NOT NULL, phone_group_count BIGINT NOT NULL,
+                phone_account_count BIGINT NOT NULL, phone_rows BIGINT NOT NULL, phone_hash CHAR(64) NOT NULL,
+                account_rows BIGINT NOT NULL, account_hash CHAR(64) NOT NULL,
+                setting_repair_count BIGINT NOT NULL, setting_survivor_rows BIGINT NOT NULL,
+                setting_survivor_hash CHAR(64) NOT NULL, setting_source_rows BIGINT NOT NULL,
+                setting_source_hash CHAR(64) NOT NULL, setting_rows BIGINT NOT NULL, setting_hash CHAR(64) NOT NULL);
+        IF NOT EXISTS (SELECT 1 FROM dbo.schema_migrations WHERE name=N'{STARTED}')
+            INSERT dbo.schema_migrations(name) VALUES (N'{STARTED}');
+        COMMIT TRANSACTION;""",
+    )
+    conn.close()
+    run_script(server, "architecture_migration.py")
+    run_script(server, "live_migration.py", "--stop-before-grants")
+    conn = connect(server)
+    try:
+        require(
+            set(LIVE_MARKERS).issubset(markers(conn.cursor())),
+            "Architecture and all Live schema markers must complete before reconciliation.",
+        )
+        repair(conn)
+        require(REPAIR in markers(conn.cursor()), "Reviewed capacity repair marker is missing.")
+        execute_batch(
+            conn,
+            f"BEGIN TRANSACTION; INSERT dbo.schema_migrations(name) VALUES (N'{PREPARED}'); COMMIT TRANSACTION;",
+        )
+    finally:
+        conn.close()
+
+
+def continue_after_account_reconciliation(args, conn):
+    from helper.db.account_reconciliation import verify_sql_reconciliation
+
+    cur = conn.cursor()
+    current = markers(cur)
+    validate_pre_grant_checkpoint(current)
+    verify_sql_reconciliation(cur)
+    snapshot = legacy_duplicate_snapshot(cur)
+    validate_post_account_inventory(
+        snapshot["phone_groups"],
+        snapshot["setting_groups"],
+        compatibility_enabled=args.legacy_rehearsal_compatibility,
+    )
+    if args.legacy_rehearsal_compatibility:
+        validate_setting_repair_snapshot(snapshot)
+    before = balance_snapshot(cur)
+    audit_before = grant_audit_snapshot(cur)
+    role_rows = cur.execute("SELECT user_id,role FROM dbo.users WHERE role IN ('ins','sch','ocon')").fetchall()
+    grant_users = users_requiring_grants(role_rows, current)
+    conn.close()
+
+    # Initial PSY grants happen only after the account inventory has been approved.
+    run_script(args.expected_server, "live_migration.py")
+    conn = connect(args.expected_server)
+    cur = conn.cursor()
+    require(set(GRANTS).issubset(markers(cur)), "Both purchaser grant migrations must be present.")
+    verify_grant_audit_delta(audit_before, grant_audit_snapshot(cur), grant_users)
+    legacy_snapshot = legacy_duplicate_snapshot(cur)
+    repaired_setting_snapshot = repair_reviewed_setting(conn, args.legacy_rehearsal_compatibility)
+    expected = expected_balances(before, grant_users)
+    observed = balance_snapshot(cur)
+    require(
+        all(observed.get(key) == value for key, value in expected.items())
+        and all(value == (0, 0) for key, value in observed.items() if key not in expected),
+        "Capacity aggregate changed beyond the approved grants; stop.",
+    )
+    ensure_product_schema(conn)
+    purchase_schema(conn)
+    verify_fresh_schema_parity(cur)
+    counts = quiz_plan(cur)
+    supplied = (args.expected_attempts, args.expected_answers, args.expected_skipped, args.expected_duplicates)
+    require(supplied == counts, "Reviewed dynamic quiz source counts are required and must match.")
+    conn.close()
+
+    quiz_options = options(counts)
+    run_script(args.expected_server, "migrate_quiz_answers.py", "--dry-run", *quiz_options)
+    run_script(args.expected_server, "migrate_quiz_answers.py", "--apply", *quiz_options)
+    conn = connect(args.expected_server)
+    try:
+        run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *quiz_options)
+        verify(
+            conn,
+            counts,
+            require_complete=False,
+            legacy_snapshot={
+                "compatibility_enabled": args.legacy_rehearsal_compatibility,
+                "snapshot": repaired_setting_snapshot,
+            },
+        )
+        save_capacity_evidence(conn)
+        save_legacy_evidence(conn, legacy_snapshot, args.legacy_rehearsal_compatibility)
+        execute_batch(
+            conn,
+            f"BEGIN TRANSACTION; INSERT dbo.schema_migrations(name) VALUES (N'{COMPLETE}'); COMMIT TRANSACTION;",
+        )
+        verify(conn, counts)
+        print("REBUILD_COMPLETE; run rollback-only purchase smoke separately.", flush=True)
+    finally:
+        conn.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--dry-run", action="store_true")
+    modes.add_argument("--prepare-account-reconciliation", action="store_true")
     modes.add_argument("--apply", action="store_true")
     modes.add_argument("--verify", action="store_true")
     parser.add_argument(
@@ -1299,10 +1474,26 @@ def main():
         cur = conn.cursor()
         current = markers(cur)
         if args.verify or COMPLETE in current:
+            require(
+                current == expected_migration_markers(),
+                "Completed verification requires the exact complete migration marker set.",
+            )
             counts = quiz_plan(cur)
             verify(conn, counts)
             run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
             print("NO_SCHEMA_OR_CAPACITY_WRITES", flush=True)
+            return
+        if args.apply:
+            from helper.db.account_reconciliation import verify_sql_reconciliation
+
+            require(
+                PREPARED in current and ACCOUNT_RECONCILIATION in current,
+                "Run --prepare-account-reconciliation and obtain exact account approval before --apply.",
+            )
+            verify_sql_reconciliation(cur)
+            require(args.confirm_offline_and_verified_backup, "Explicit offline/backup confirmation required.")
+            conn.close()
+            continue_after_account_reconciliation(args, conn)
             return
         require(
             current <= set(LIVE_MARKERS + GRANTS) and not exists(cur, "ocon") and exists(cur, "wCon"),
@@ -1320,7 +1511,6 @@ def main():
         if args.legacy_rehearsal_compatibility:
             validate_setting_repair_snapshot(legacy_snapshot)
             print("LEGACY_DUPLICATE_INVENTORY_APPROVED groups=16 accounts=34 setting_ids=1072,1073", flush=True)
-        counts = quiz_plan(cur)
         require(not any(exists(cur, t) for t in TABLES), "Unexpected purchase schema on restored source.")
         require(not exists(cur, CAPACITY_EVIDENCE_TABLE), "Unexpected durable rebuild evidence on restored source.")
         require(not exists(cur, LEGACY_EVIDENCE_TABLE), "Unexpected legacy exception evidence on restored source.")
@@ -1328,108 +1518,24 @@ def main():
             repair_preview(conn)
             print("SETTING_REPAIR_PREVIEW read-only; exact reviewed setting pair validated.", flush=True)
             run_script(args.expected_server, "architecture_migration.py", "--dry-run")
-            print("REBUILD_PLAN_COMPLETE; no writes. Later stages require the converted schema.", flush=True)
+            counts = quiz_plan(cur)
+            print(
+                f"QUIZ_PLAN attempts={counts[0]} answers={counts[1]} skipped={counts[2]} duplicates={counts[3]}",
+                flush=True,
+            )
+            print("REBUILD_PLAN_COMPLETE; no writes. Reconciliation approval is required before grants.", flush=True)
             return
         require(args.confirm_offline_and_verified_backup, "Explicit offline/backup confirmation required.")
-        supplied = (args.expected_attempts, args.expected_answers, args.expected_skipped, args.expected_duplicates)
-        require(supplied == counts, "Reviewed source counts required and must match.")
-        require(
-            not scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.capacity WHERE user_id IS NULL")
-            and not scalar(
-                cur,
-                "SELECT COUNT_BIG(*) FROM dbo.capacity_package WHERE user_id IS NULL OR package_name IS NULL OR allowed IS NULL OR used IS NULL OR allowed<0 OR used<0",
-            ),
-            "Unexpected capacity key/counter before migration.",
+        legacy_snapshot = legacy_duplicate_snapshot(cur)
+        validate_legacy_duplicate_inventory(
+            legacy_snapshot["phone_groups"],
+            legacy_snapshot["setting_groups"],
+            compatibility_enabled=args.legacy_rehearsal_compatibility,
         )
-        before = balance_snapshot(cur)
-        audit_before = grant_audit_snapshot(cur)
-        role_rows = cur.execute(
-            "SELECT user_id, role FROM dbo.users WHERE role IN ('ins','sch','ocon','wCon')"
-        ).fetchall()
-        grant_users = users_requiring_grants(role_rows, current)
-        execute_batch(
-            conn,
-            f"""
-            BEGIN TRANSACTION;
-            IF OBJECT_ID(N'dbo.schema_migrations', N'U') IS NULL
-                CREATE TABLE dbo.schema_migrations ([name] NVARCHAR(255) NOT NULL PRIMARY KEY, [applied_at] DATETIME NOT NULL DEFAULT GETDATE());
-            IF OBJECT_ID(N'dbo.rebuild_capacity_evidence', N'U') IS NULL
-                CREATE TABLE dbo.rebuild_capacity_evidence (
-                    evidence_id TINYINT NOT NULL PRIMARY KEY CHECK (evidence_id=1),
-                    capacity_rows BIGINT NOT NULL,
-                    capacity_hash CHAR(64) NOT NULL,
-                    package_rows BIGINT NOT NULL,
-                    package_hash CHAR(64) NOT NULL,
-                    audit_rows BIGINT NOT NULL,
-                    audit_hash CHAR(64) NOT NULL,
-                    ins_ocon_grant_rows BIGINT NOT NULL,
-                    ins_ocon_grant_hash CHAR(64) NOT NULL,
-                    sch_grant_rows BIGINT NOT NULL,
-                    sch_grant_hash CHAR(64) NOT NULL
-                );
-            IF OBJECT_ID(N'dbo.rebuild_legacy_evidence', N'U') IS NULL
-                CREATE TABLE dbo.rebuild_legacy_evidence (
-                    evidence_id TINYINT NOT NULL PRIMARY KEY CHECK (evidence_id=1),
-                    compatibility_mode BIT NOT NULL,
-                    phone_group_count BIGINT NOT NULL,
-                    phone_account_count BIGINT NOT NULL,
-                    phone_rows BIGINT NOT NULL,
-                    phone_hash CHAR(64) NOT NULL,
-                    account_rows BIGINT NOT NULL,
-                    account_hash CHAR(64) NOT NULL,
-                    setting_repair_count BIGINT NOT NULL,
-                    setting_survivor_rows BIGINT NOT NULL,
-                    setting_survivor_hash CHAR(64) NOT NULL,
-                    setting_source_rows BIGINT NOT NULL,
-                    setting_source_hash CHAR(64) NOT NULL,
-                    setting_rows BIGINT NOT NULL,
-                    setting_hash CHAR(64) NOT NULL
-                );
-            INSERT INTO dbo.schema_migrations(name) VALUES (N'{STARTED}');
-            COMMIT TRANSACTION;
-            """,
-        )
-        cur.close()
         conn.close()
-        run_script(args.expected_server, "architecture_migration.py")
-        run_script(args.expected_server, "live_migration.py")
-        conn = connect(args.expected_server)
-        require(set(GRANTS).issubset(markers(conn.cursor())), "Both grant migrations must be present and applied.")
-        verify_grant_audit_delta(audit_before, grant_audit_snapshot(conn.cursor()), grant_users)
-        repair(conn)
-        repaired_setting_snapshot = repair_reviewed_setting(conn, args.legacy_rehearsal_compatibility)
-        validate_legacy_post_migration_snapshot(conn.cursor(), legacy_snapshot, args.legacy_rehearsal_compatibility)
-        expected = expected_balances(before, grant_users)
-        observed = balance_snapshot(conn.cursor())
-        require(
-            all(observed.get(k) == v for k, v in expected.items())
-            and all(v == (0, 0) for k, v in observed.items() if k not in expected),
-            "Capacity aggregate changed beyond the approved grants; stop.",
-        )
-        ensure_product_schema(conn)
-        purchase_schema(conn)
-        conn.close()
-        run_script(args.expected_server, "migrate_quiz_answers.py", "--dry-run", *options(counts))
-        run_script(args.expected_server, "migrate_quiz_answers.py", "--apply", *options(counts))
-        conn = connect(args.expected_server)
-        run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
-        verify(
-            conn,
-            counts,
-            require_complete=False,
-            legacy_snapshot={
-                "compatibility_enabled": args.legacy_rehearsal_compatibility,
-                "snapshot": repaired_setting_snapshot,
-            },
-        )
-        save_capacity_evidence(conn)
-        save_legacy_evidence(conn, legacy_snapshot, args.legacy_rehearsal_compatibility)
-        execute_batch(
-            conn,
-            f"BEGIN TRANSACTION; INSERT INTO dbo.schema_migrations(name) VALUES (N'{COMPLETE}'); COMMIT TRANSACTION;",
-        )
-        verify(conn, counts)
-        print("REBUILD_COMPLETE; run rollback-only purchase smoke separately.", flush=True)
+        prepare_account_reconciliation(conn, args.expected_server)
+        print("ACCOUNT_RECONCILIATION_PREPARED; review the private reconciliation preview before grants.", flush=True)
+        return
     finally:
         try:
             conn.close()

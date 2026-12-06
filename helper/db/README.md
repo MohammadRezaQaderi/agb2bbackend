@@ -28,8 +28,11 @@ python helper/db/rebuild_database.py --dry-run --legacy-rehearsal-compatibility 
 
 Review the printed duplicate inventory and `QUIZ_PLAN` counts. Dry-run performs
 source inspection and Architecture dry-run checks only; it does not claim that
-later schema stages already exist. For apply, pass those exact reviewed counts
-and explicitly confirm offline writers and a verified backup:
+later schema stages already exist. The first write is a separate schema and
+capacity preparation stage that stops before PSY grants. Create a private
+account preview and exact approval checklist, review them with the account
+owner, execute the approved account reconciliation, and only then continue the
+grants and remaining migration. `--apply` is rejected until those stages finish.
 
 This supplied legacy dataset requires the explicit rehearsal exception flag
 shown above and below. Without it, strict uniqueness verification rejects the
@@ -37,15 +40,20 @@ known duplicate phone and setting groups. The flag accepts only the exact
 reviewed inventory; changed or unknown groups stop before the quiz scan.
 
 ```text
-python helper/db/rebuild_database.py --apply --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "ACTUAL_SERVER_NAME" --confirm-offline-and-verified-backup --expected-attempts N --expected-answers N --expected-skipped N --expected-duplicates N
+python helper/db/rebuild_database.py --prepare-account-reconciliation --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "ACTUAL_SERVER_NAME" --confirm-offline-and-verified-backup
 ```
 
-The runner applies Architecture, Live grants, reviewed capacity duplicate
-repair, canonical empty `dbo.product` creation, purchase schema and the batched quiz backfill. Product DDL is taken from `db_creator.py`; when the table is absent it is created empty in a transaction with its own migration marker. An existing product table is preserved and must match the canonical schema. No product rows are invented and historical payment rows are untouched. Each stage stops the
-sequence on failure. Durable markers and final row, reference and balance
-checks are verified. A partial failed run is not automatically replayed;
-inspect markers, committed quiz batches and the independent rehearsal backup
-before recovery.
+Preparation applies Architecture, Live schema migrations and the reviewed
+capacity duplicate repair. Account reconciliation transfers approved
+ownership, explicitly handles profile/settings/capacity collisions, corrects
+the two operator-supplied phone values, and removes exactly 14 approved
+accounts. It preserves the two unresolved duplicate phone groups and historical
+capacity audit actors. PSY grants run only after this marker is verified.
+`dbo.product` is created empty from `db_creator.py` when absent; historical
+product and payment rows are not invented or rewritten. Purchase schema and
+schema parity are checked before the expensive quiz count/backfill. A partial
+failed run is not automatically replayed; inspect markers, committed quiz
+batches and the independent backup, then restore to a new disposable target.
 
 Architecture preflight checks nullable legacy credentials before writes. A
 NULL `users.phone` or `users.password` is recoverable only when a nonempty
@@ -60,15 +68,42 @@ rewritten. Strict uniqueness is the default. The guarded rehearsal can opt into
 `--legacy-rehearsal-compatibility` only when the exact reviewed phone account
 groups and setting duplicate pair match the supplied inventory. Unknown or
 changed groups stop before the quiz scan. The 34 accounts in those phone groups
-retain their IDs, phone values, credentials, roles, entitlements and references;
-the absent phone unique index is reported as a legacy schema exception. Such a
+were part of the original reviewed inventory. Only the two explicitly protected
+duplicate groups (four accounts) remain unchanged in the completed rehearsal;
+the other reviewed accounts are reconciled under the private approval manifest.
+The absent phone unique index is reported as a legacy schema exception. Such a
 run reports `REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS` and is not production-ready.
 
-The approved duplicate account groups are `6162/6163`, `9247/11695`,
+The reviewed account plan removes 14 accounts: `6740->6739`, `11695->9247`,
+`6162->6163`, `12628->12626`, `6453->6456`, `8719->8720`,
+`3897/3898/3899->3896`, `3425->3393`, `5013->4840`, `1685->1684`,
+`11589->11561`, and proposed `5473->5472`. The last proposal requires explicit
+owner approval because profile names differ. Protected unresolved groups are
+`9241/11468` and `5901/11926`; both accounts and relationships remain. The
+approved institute transfer counts are 3 students, 1 consultant, and 3 student
+access references from 11695; and 1 of each from 6740. Expected final student
+ownership counts are 9247=5 and 6739=49. The target inventory is 18,836 users.
+
+The original legacy duplicate phone groups are `6162/6163`, `9247/11695`,
 `9241/11468`, `12626/12628`, `6453/6456`, `6739/6740`, `8719/8720`,
 `11983/11984`, `5472/5473`, `12553/12554`, `11561/11589`,
 `3896/3897/3898/3899`, `5901/11926`, `3393/3425`, `4840/5013`, and
 `1684/1685`. The setting duplicate key is `(4768, AG, 3)`, IDs `1072/1073`.
+The two consultant replacement numbers are supplied privately at runtime and
+must never be committed. The generated approval checklist is bound to the exact
+preview SHA-256 and covers removals, profile choices, ownership transfers,
+phone identities, capacity balances, settings and deletions. The 11589 setting
+must be explicitly archived or transferred. For capacity collisions, used
+history is preserved and summed; source allowance is retained only when the
+operator explicitly approves it as valid. No free grant is silently summed.
+The private approval JSON contains `format_version`, `preview_sha256`, exact
+`approved_account_removals` and `approved_merge_map`,
+`approved_unresolved_phone_groups`, `phone_corrections`,
+`phone_account_identity_approvals`, `profile_decisions` (including acknowledged
+differing fields), reference-inventory hashes, explicit ownership/capacity
+history approvals, `capacity_decisions`, `setting_decisions`, and the reviewed
+`1072`/`1073` deletion decision. All decisions are required; changing source data
+invalidates the preview hash and requires a new preview and approval.
 
 For setting `(4768, AG, 3)`, runtime checks require IDs 1072 and 1073 and equal
 description, voice and editor_id values. The repair inspects incoming foreign
@@ -198,29 +233,70 @@ set "AG_DB_DATABASE=AGB2B_REHEARSAL_COPY"
 set "AG_DB_SERVER=<exact-server-name-from-SSMS>"
 set "AG_DB_DRIVER=ODBC Driver 17 for SQL Server"
 set "AG_DB_TRUST_CERT=yes"
-set /p AG_DB_UID=SQL Server login:
-set /p AG_DB_PWD=SQL Server password:
 set "AG_MELLAT_ENABLED=false"
+rem Inject AG_DB_UID and AG_DB_PWD from the approved Windows secret store.
 python helper\db\rebuild_database.py --dry-run --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
 ```
 
-Review the dry-run duplicate inventory and dynamically printed quiz counts.
-Stop if any duplicate group differs from the reviewed mapping or the schema
-preflight reports a changed row, balance, role, timestamp, or audit reference.
-After confirming no writers, verify the independent backup, and record those
-four printed counts, run:
+Review the original 16 phone groups, capacity mapping and dynamic quiz counts.
+Stop if any source inventory, balance, role, timestamp or audit reference
+differs. After confirming no writers and verifying the independent backup, run
+the pre-grant preparation:
 
 ```bat
-python helper\db\rebuild_database.py --apply --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup --expected-attempts <N> --expected-answers <N> --expected-skipped <N> --expected-duplicates <N>
+python helper\db\rebuild_database.py --prepare-account-reconciliation --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup
+```
+
+Create `%TEMP%\AGB2B-private\account-runtime.json` with the two operator-
+supplied verified replacement phones. Keep it outside the checkout and limit
+access to the operator. Example structure (replace both placeholders privately):
+
+```json
+{"phone_corrections":{"11984":"<verified-number-for-11984>","12554":"<verified-number-for-12554>"}}
+```
+
+Generate the private preview and approval checklist. Review the full preview,
+including profile data, transfer counts, capacity decisions, setting actions,
+and the proposed 5473-to-5472 removal. Edit the approval checklist only after
+owner decisions are documented. Do not approve unknown blockers or select an
+unreviewed capacity allowance:
+
+```bat
+if not exist "%TEMP%\AGB2B-private" mkdir "%TEMP%\AGB2B-private"
+python helper\db\account_reconciliation.py --preview --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --runtime-manifest "%TEMP%\AGB2B-private\account-runtime.json" --preview-file "%TEMP%\AGB2B-private\account-preview.json" --approval-template "%TEMP%\AGB2B-private\account-approval.json"
+```
+
+After the owner signs off on the preview hash, fill every required approval
+field in `account-approval.json`. This file includes the exact phone values and
+profile identity hashes; keep it private. Apply once, then verify the durable
+marker and hashes. The tool clears OTP cache entries for both old and new
+phone values and deletes bearer tokens for removed or corrected accounts:
+
+```bat
+python helper\db\account_reconciliation.py --apply --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --runtime-manifest "%TEMP%\AGB2B-private\account-approval.json" --confirm-account-reconciliation
+python helper\db\account_reconciliation.py --verify --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --runtime-manifest "%TEMP%\AGB2B-private\account-approval.json"
+```
+
+Record the four quiz counts printed by the initial dry-run, then enter them at
+the prompts. Schema parity is verified before the apply stage counts/backfills
+quiz data:
+
+```bat
+set /p QUIZ_ATTEMPTS=Reviewed quiz attempt count:
+set /p QUIZ_ANSWERS=Reviewed question answer count:
+set /p QUIZ_SKIPPED=Reviewed skipped attempt count:
+set /p QUIZ_DUPLICATES=Reviewed duplicate count:
+python helper\db\rebuild_database.py --apply --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup --expected-attempts "%QUIZ_ATTEMPTS%" --expected-answers "%QUIZ_ANSWERS%" --expected-skipped "%QUIZ_SKIPPED%" --expected-duplicates "%QUIZ_DUPLICATES%"
 python helper\db\rebuild_database.py --verify --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
 python helper\db\sqlserver_purchase_smoke.py --expected-server "%AG_DB_SERVER%"
 ```
 
 The purchase smoke uses mock payment evidence and rolls its transaction back.
 Capture the server/version query, all command output, marker inventory, and
-schema inventory in the rehearsal record. A durable `rehearsal_rebuild_started`
-marker is committed before the first migration. If any stage fails after that
-marker, do not rerun apply or delete markers; stop application writers, inspect
+schema inventory in the rehearsal record. Durable `rehearsal_rebuild_started`,
+pre-grant preparation, account reconciliation, grant, repair, purchase and
+completion markers are preserved. If any stage fails after the started marker,
+do not rerun apply or delete markers; stop application writers, inspect
 the failure and committed quiz batches, and restore the original verified
 backup to a new disposable target before another rehearsal. A completed rerun
 is verification-only and makes no schema or capacity writes.
@@ -233,7 +309,8 @@ constraints, check definitions, capacity indexes, and trigger ownership/status
 are checked separately. The documented legacy exceptions are retained
 `dbo.quiz_answer`, optional `dbo.capacity_old`, the workflow table
 `dbo.schema_migrations`, `dbo.rebuild_capacity_evidence`,
-`dbo.rebuild_legacy_evidence`, and pre-existing
+`dbo.rebuild_legacy_evidence`, `dbo.account_reconciliation_archive`,
+`dbo.account_reconciliation_evidence`, and pre-existing
 archived tables whose names end in `_old`. Unknown additional tables or columns
 fail verification. A fresh empty
 database is created from the same `db_creator.py` and purchase DDL, so this
@@ -242,11 +319,12 @@ schema without modifying either database.
 
 The final rehearsal output must be
 `REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS`, with the explicitly reported missing
-`users.phone` unique index and exact retained duplicate phone inventory. This
+`users.phone` unique index and exact two retained duplicate phone groups. This
 is a successful isolated rehearsal only. Production readiness remains blocked
-until owners resolve duplicate account identities through reviewed ownership
-processes and confirm the resulting authentication policy. No account merge or
-deletion is part of this migration.
+until owners resolve those remaining account identities through reviewed
+ownership processes and confirm the resulting authentication policy. The 14
+approved account removals and two phone corrections are applied only after
+preview-bound owner approval.
 
 Phone lookup audit: password sign-in and password-reset identity lookup use
 `get_user_auth_by_phone`; OTP send and OTP verification use
