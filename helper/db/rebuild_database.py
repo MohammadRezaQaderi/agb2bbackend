@@ -360,7 +360,7 @@ def purchase_column_manifest(sql):
                 col, type_name, size, nullability = match.groups()
                 if type_name.casefold() == "datetime2" and size is None:
                     size = "7"
-                columns[col.casefold()] = (type_name.casefold(), size, nullability.casefold() == "null")
+                columns[col.casefold()] = (type_name.casefold(), normalize_declared_size(size), nullability.casefold() == "null")
         manifest[table.casefold()] = columns
     return manifest
 
@@ -376,18 +376,7 @@ def verify_purchase_columns(cur, sql):
         ).fetchall()
         actual = {}
         for name, type_name, max_length, precision, scale, nullable in rows:
-            type_name = str(type_name).casefold()
-            if type_name in {"nvarchar", "nchar"} and max_length != -1:
-                size = str(max_length // 2)
-            elif type_name in {"varchar", "char", "varbinary", "binary"}:
-                size = "max" if max_length == -1 else str(max_length)
-            elif type_name in {"decimal", "numeric"}:
-                size = f"{precision},{scale}"
-            elif type_name in {"datetime2", "time", "datetimeoffset"}:
-                size = str(scale)
-            else:
-                size = None
-            actual[str(name).casefold()] = (type_name, size, bool(nullable))
+            actual[str(name).casefold()] = physical_column_signature(type_name, max_length, precision, scale, nullable)
         require(actual == expected, f"Purchase table dbo.{table} columns/types/nullability differ from migration DDL.")
 
 
@@ -503,16 +492,20 @@ def fresh_schema_column_manifest():
             nullable = not bool(re.search(r"\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b", line, re.I))
             if type_name.casefold() == "datetime2" and size is None:
                 size = "7"
-            columns[column_name.casefold()] = (type_name.casefold(), size, nullable)
+            columns[column_name.casefold()] = (type_name.casefold(), normalize_declared_size(size), nullable)
         require(columns, f"Fresh schema DDL for {table} has no parsed columns.")
         manifest[table.casefold()] = columns
     return manifest
 
 
+def normalize_declared_size(size):
+    return re.sub(r"\s+", "", size).casefold() if size is not None else None
+
+
 def physical_column_signature(type_name, max_length, precision, scale, nullable):
     type_name = str(type_name).casefold()
-    if type_name in {"nvarchar", "nchar"} and max_length != -1:
-        size = str(max_length // 2)
+    if type_name in {"nvarchar", "nchar"}:
+        size = "max" if max_length == -1 else str(max_length // 2)
     elif type_name in {"varchar", "char", "varbinary", "binary"}:
         size = "max" if max_length == -1 else str(max_length)
     elif type_name in {"decimal", "numeric"}:
