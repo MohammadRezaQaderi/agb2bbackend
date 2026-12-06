@@ -12,6 +12,7 @@ from helper.db.account_reconciliation import (
     EXPECTED_USERS_AFTER,
     ACCOUNT_RETIREMENTS,
     REMOVED_ACCOUNT_IDS,
+    REVIEWED_RETIREMENT_PSY_PACKAGES,
     PHONE_CORRECTION_IDS,
     UNRESOLVED_GROUPS,
     ReconciliationError,
@@ -96,7 +97,7 @@ def make_snapshot():
                 "capacity_package_id": package_id,
                 "capacity_id": 2341,
                 "user_id": 11589,
-                "package_name": "PSY",
+                "package_name": REVIEWED_RETIREMENT_PSY_PACKAGES[package_id],
                 "allowed": 0,
                 "used": 0,
                 "total_allowed": 0,
@@ -275,11 +276,15 @@ def test_successful_synthetic_merge_preserves_ownership_capacity_history_and_set
     ]
     assert len(school_packages_archived) == 16
     assert {row["capacity_package_id"] for row in school_packages_archived} == {2687, 2688, *range(22717, 22731)}
-    assert {row["package_name"] for row in school_packages_archived} == {"AG", "SCL", "PSY"}
+    assert {row["package_name"] for row in school_packages_archived} == {
+        "AG",
+        "SCL",
+        *REVIEWED_RETIREMENT_PSY_PACKAGES.values(),
+    }
     assert all(
         row["allowed"] == row["used"] == row["total_allowed"] == 0
         for row in school_packages_archived
-        if row["package_name"] == "PSY"
+        if row["capacity_package_id"] in REVIEWED_RETIREMENT_PSY_PACKAGES
     )
     assert all(
         row["allowed"] == row["total_allowed"] == 1 and row["used"] == 0
@@ -312,6 +317,12 @@ def test_school_retirement_is_archived_not_cross_role_merged_and_ocon_retirement
     )
     with pytest.raises(ReconciliationError, match="exact reviewed parent and 16 package inventory"):
         make_plan(blocked_capacity)
+    wrong_package_name = make_snapshot()
+    next(row for row in wrong_package_name["capacity_rows"] if row["capacity_package_id"] == 22719)["package_name"] = (
+        "PSY"
+    )
+    with pytest.raises(ReconciliationError, match="exact reviewed parent and 16 package inventory"):
+        make_plan(wrong_package_name)
 
     blocked_dependency = make_snapshot()
     blocked_dependency["references"].append(
@@ -452,7 +463,11 @@ def test_preview_approval_and_capacity_apply_archive_physical_shape_retirement_r
         2688,
         *range(22717, 22731),
     }
-    assert {json.loads(record[5])["package_name"] for record in school_packages} == {"AG", "SCL", "PSY"}
+    assert {json.loads(record[5])["package_name"] for record in school_packages} == {
+        "AG",
+        "SCL",
+        *REVIEWED_RETIREMENT_PSY_PACKAGES.values(),
+    }
     assert all(json.loads(record[5])["used"] == 0 for record in school_packages)
 
     changed_cursor = CapacityCursor()

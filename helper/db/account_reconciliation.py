@@ -41,6 +41,22 @@ ACCOUNT_RETIREMENTS = {
     1685: "retire_profileless_ocon_after_dependency_and_capacity_checks",
 }
 REMOVED_ACCOUNT_IDS = set(ACCOUNT_MERGES) | set(ACCOUNT_RETIREMENTS)
+REVIEWED_RETIREMENT_PSY_PACKAGES = {
+    22717: "PSY_ANX",
+    22718: "PSY_COPING_STRATEGIES",
+    22719: "PSY_DEP",
+    22720: "PSY_EQ_IQ",
+    22721: "PSY_GARDNER",
+    22722: "PSY_INTERNET",
+    22723: "PSY_MBTI",
+    22724: "PSY_MOTIVATION",
+    22725: "PSY_NEEDS",
+    22726: "PSY_NEO",
+    22727: "PSY_OCD",
+    22728: "PSY_SCL90",
+    22729: "PSY_SOCIAL",
+    22730: "PSY_STUDY_SKILLS",
+}
 PHONE_CORRECTION_IDS = (11984, 12554)
 UNRESOLVED_GROUPS = ((9241, 11468), (5901, 11926))
 EXPECTED_LEGACY_PHONE_GROUPS = {
@@ -404,17 +420,21 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
     require(
         int(parent_by_user[11589]["capacity_id"]) == 2341
         and len(school_packages) == 16
-        and {(int(row["capacity_package_id"]), str(row["package_name"]).upper()) for row in school_packages}
-        == {(2687, "AG"), (2688, "SCL"), *((package_id, "PSY") for package_id in range(22717, 22731))}
+        and {(int(row["capacity_package_id"]), str(row["package_name"])) for row in school_packages}
+        == {
+            (2687, "AG"),
+            (2688, "SCL"),
+            *((package_id, package_name) for package_id, package_name in REVIEWED_RETIREMENT_PSY_PACKAGES.items()),
+        }
         and all(
             int(row["allowed"]) == 1 and int(row["used"]) == 0 and int(row["total_allowed"]) == 1
             for row in school_packages
-            if str(row["package_name"]).upper() in {"AG", "SCL"}
+            if str(row["package_name"]) in {"AG", "SCL"}
         )
         and all(
             int(row["allowed"]) == int(row["used"]) == int(row["total_allowed"]) == 0
             for row in school_packages
-            if str(row["package_name"]).upper() == "PSY"
+            if int(row["capacity_package_id"]) in REVIEWED_RETIREMENT_PSY_PACKAGES
         ),
         "School 11589 capacity differs from the exact reviewed parent and 16 package inventory.",
     )
@@ -440,7 +460,7 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
             "structural_zero"
             if allowed == used == 0
             else "unused_entitlement"
-            if used == 0 and str(row["package_name"]).upper() in {"AG", "SCL"}
+            if used == 0 and str(row["package_name"]) in {"AG", "SCL"}
             else "used_balance"
         )
         retirement_capacity_actions.append(

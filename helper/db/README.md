@@ -85,7 +85,12 @@ unexpected references, and has no capacity parent, packages, or audit rows. Thes
 are not merged into 3896 or 1684. Any unreviewed capacity difference blocks
 apply; no entitlement is transferred or silently discarded. The reviewed capacity
 inventory permits only school parent 2341 and 16 packages: unused AG=1 and SCL=1
-allowances plus structural-zero PSY package IDs 22717–22730. Every school
+allowances plus structural-zero PSY packages `22717=PSY_ANX`,
+`22718=PSY_COPING_STRATEGIES`, `22719=PSY_DEP`, `22720=PSY_EQ_IQ`,
+`22721=PSY_GARDNER`, `22722=PSY_INTERNET`, `22723=PSY_MBTI`,
+`22724=PSY_MOTIVATION`, `22725=PSY_NEEDS`, `22726=PSY_NEO`,
+`22727=PSY_OCD`, `22728=PSY_SCL90`, `22729=PSY_SOCIAL`, and
+`22730=PSY_STUDY_SKILLS`. Every school
 capacity package and its parent requires explicit preview-bound `archive_remove`
 approval. Retirement archives preserve the complete capacity rows; capacity
 audit history remains untouched.
