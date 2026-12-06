@@ -246,9 +246,8 @@ def test_purchase_migration_stops_on_duplicate_entitlements_without_deleting():
 
 def test_purchase_index_guard_uses_valid_tsql_if_block():
     sql = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8")
-    guard = sql.split("IF @capacity_index_id IS NOT NULL AND (", 1)[1].split(
-        "IF @capacity_index_id IS NULL", 1
-    )[0]
+    guard = sql.split("IF @capacity_index_id IS NOT NULL AND (", 1)[1]
+    guard = guard.split("IF @capacity_index_id IS NULL", 1)[0]
     assert re.search(r"\)\s*BEGIN\s*THROW 51004, '[^']+', 1;\s*END;\s*$", guard)
 
 
