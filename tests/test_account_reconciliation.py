@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
@@ -24,6 +25,7 @@ from helper.db.account_reconciliation import (
     validate_phone_corrections,
     validate_reconciliation_target,
     _invalidate_phone_recovery_state,
+    _reconcile_retirement_capacity,
 )
 
 
@@ -60,9 +62,72 @@ def make_snapshot():
     for user_id in PHONE_CORRECTION_IDS:
         profiles["con"].append({"user_id": user_id, "con_id": user_id + 200000, "name": f"con-{user_id}"})
     references = [
-        {"source_user_id": loser, "table": table, "column": column, "count": amount, "supported": True}
+        {"source_user_id": loser, "table": f"dbo.{table}", "column": column, "count": amount, "supported": True}
         for (loser, table, column), amount in EXPECTED_OWNERSHIP_TRANSFERS.items()
     ]
+    parent_ids = {11589: 501, 3897: 502, 3898: 503, 3899: 504, 1685: 505}
+    capacity_parents = [
+        {"capacity_id": parent_ids[user_id], "user_id": user_id, "created_time": None, "edited_time": None}
+        for user_id in sorted(ACCOUNT_RETIREMENTS)
+    ]
+    capacity_rows = [
+        {
+            "capacity_package_id": 601,
+            "capacity_id": 501,
+            "user_id": 11589,
+            "package_name": "AG",
+            "allowed": 1,
+            "used": 0,
+            "total_allowed": 1,
+            "created_time": None,
+            "edited_time": None,
+        },
+        {
+            "capacity_package_id": 602,
+            "capacity_id": 501,
+            "user_id": 11589,
+            "package_name": "SCL",
+            "allowed": 1,
+            "used": 0,
+            "total_allowed": 1,
+            "created_time": None,
+            "edited_time": None,
+        },
+    ]
+    for package_id, user_id in zip((603, 604, 605, 606), (3897, 3898, 3899, 1685)):
+        capacity_rows.append(
+            {
+                "capacity_package_id": package_id,
+                "capacity_id": parent_ids[user_id],
+                "user_id": user_id,
+                "package_name": "PSY",
+                "allowed": 0,
+                "used": 0,
+                "total_allowed": 0,
+                "created_time": None,
+                "edited_time": None,
+            }
+        )
+    for user_id in sorted(ACCOUNT_RETIREMENTS):
+        references.extend(
+            [
+                {"source_user_id": user_id, "table": "dbo.users", "column": "user_id", "count": 1, "supported": True},
+                {
+                    "source_user_id": user_id,
+                    "table": "dbo.capacity",
+                    "column": "user_id",
+                    "count": 1,
+                    "supported": True,
+                },
+                {
+                    "source_user_id": user_id,
+                    "table": "dbo.capacity_package",
+                    "column": "user_id",
+                    "count": sum(row["user_id"] == user_id for row in capacity_rows),
+                    "supported": True,
+                },
+            ]
+        )
     settings = [
         {
             "setting_id": 11590,
@@ -99,7 +164,8 @@ def make_snapshot():
         "profile_id_references": [],
         "indirect_dependencies": [],
         "student_owner_counts": {9247: 2, 6739: 48},
-        "capacity_rows": [],
+        "capacity_rows": capacity_rows,
+        "capacity_parents": capacity_parents,
         "capacity_audit_rows": [{"id": 1, "user_id": 11589, "actor_user_id": 13, "change": 1}],
         "settings": settings,
         "setting_duplicate_groups": [(4768, "AG", 3, (1072, 1073))],
@@ -118,6 +184,9 @@ def make_plan(snapshot=None, replacements=None):
 def approved_manifest(plan):
     manifest = approval_template(plan)
     manifest["retirement_profile_decisions"] = {key: "archive" for key in plan["retirement_profile_actions_required"]}
+    manifest["retirement_capacity_decisions"] = {
+        key: "archive_remove" for key in plan["retirement_capacity_decisions_required"]
+    }
     manifest["approve_ownership_transfers"] = True
     manifest["approve_capacity_history_preservation"] = True
     manifest["approve_capacity_transfers"] = True
@@ -181,13 +250,16 @@ def test_preview_and_approval_enforce_exact_inventory_and_expected_ownership():
 
 
 def test_successful_synthetic_merge_preserves_ownership_capacity_history_and_settings_archive():
-    plan = make_plan()
+    snapshot = make_snapshot()
+    plan = make_plan(snapshot)
     manifest = approved_manifest(plan)
     state = {
         "users": make_snapshot()["users"],
         "profiles": make_snapshot()["profiles"],
         "ownership": [{"owner_user_id": 11695, "student_id": 10}, {"owner_user_id": 6740, "student_id": 11}],
         "capacity": [],
+        "capacity_parents": snapshot["capacity_parents"],
+        "capacity_packages": snapshot["capacity_rows"],
         "capacity_history": [{"id": 1, "user_id": 11589, "actor_user_id": 13, "change": 1}],
         "settings": [{"setting_id": 11590, "user_id": 11589, "description": "reviewed"}],
     }
@@ -201,6 +273,15 @@ def test_successful_synthetic_merge_preserves_ownership_capacity_history_and_set
     assert {row["owner_user_id"] for row in result["ownership"]} == {6739, 9247}
     assert result["capacity"] == []
     assert result["capacity_history"] == state["capacity_history"]
+    assert result["capacity_parents"] == [] and result["capacity_packages"] == []
+    assert len(result["capacity_archive"]) == len(snapshot["capacity_parents"]) + len(snapshot["capacity_rows"])
+    school_packages_archived = [
+        row["payload"]
+        for row in result["capacity_archive"]
+        if row["record_type"] == "retirement_capacity_package" and row["source_user_id"] == 11589
+    ]
+    assert {row["package_name"] for row in school_packages_archived} == {"AG", "SCL"}
+    assert all(row["allowed"] == 1 and row["used"] == 0 for row in school_packages_archived)
     assert result["setting_archive"] == [{"setting_id": 11590, "user_id": 11589, "description": "reviewed"}]
     assert result["profile_archive"] == [{"user_id": 11589, "sch_id": 215589, "name": "school-11589"}]
     assert result["profiles"]["sch"] == []
@@ -222,13 +303,11 @@ def test_school_retirement_is_archived_not_cross_role_merged_and_ocon_retirement
     ]
 
     blocked_capacity = make_snapshot()
-    blocked_capacity["capacity_rows"] = [
-        {"user_id": 3897, "capacity_package_id": 41, "package_name": "PSY", "allowed": 2, "used": 1}
-    ]
-    blocked_plan = make_plan(blocked_capacity)
-    blocked_manifest = approved_manifest(blocked_plan)
-    with pytest.raises(ReconciliationError, match="unresolved references or schema blockers"):
-        validate_approval_manifest(blocked_plan, blocked_manifest)
+    next(row for row in blocked_capacity["capacity_rows"] if row["user_id"] == 3897).update(
+        allowed=2, used=1, total_allowed=3
+    )
+    with pytest.raises(ReconciliationError, match="nonzero capacity balance"):
+        make_plan(blocked_capacity)
 
     blocked_dependency = make_snapshot()
     blocked_dependency["references"].append(
@@ -237,6 +316,115 @@ def test_school_retirement_is_archived_not_cross_role_merged_and_ocon_retirement
     blocked_plan = make_plan(blocked_dependency)
     with pytest.raises(ReconciliationError, match="unresolved references or schema blockers"):
         validate_approval_manifest(blocked_plan, approved_manifest(blocked_plan))
+
+
+def test_preview_approval_and_capacity_apply_archive_physical_shape_retirement_rows():
+    snapshot = make_snapshot()
+    plan = build_preview(snapshot, {11984: "09123456001", 12554: "09123456002"})
+    manifest = approved_manifest(plan)
+    validate_approval_manifest(plan, manifest)
+    assert plan["capacity_dependency_blockers"] == []
+    assert plan["setting_dependency_blockers"] == []
+    assert {
+        "affected_accounts",
+        "capacity_dependency_blockers",
+        "final_phone_duplicate_groups_sha256",
+        "initial_phone_duplicate_groups_sha256",
+        "preview_sha256",
+        "profile_collisions",
+        "profile_id_references",
+        "profiles",
+        "references",
+        "setting_decisions_required",
+        "setting_dependency_blockers",
+        "retirement_capacity_inventory",
+    } <= plan.keys()
+    assert plan["ownership_transfer_counts"]["11695.stu.owner_user_id"] == 3
+    assert plan["ownership_transfer_counts"]["6740.student_package_access.owner_user_id"] == 1
+    assert any(ref["table"] == "dbo.stu" for ref in plan["references"])
+    assert plan["retirement_capacity_actions"]
+    assert {item["classification"] for item in plan["retirement_capacity_actions"]} >= {
+        "parent",
+        "structural_zero",
+        "unused_entitlement",
+    }
+    assert manifest["retirement_capacity_decisions"] == {
+        item["key"]: "archive_remove" for item in plan["retirement_capacity_actions"]
+    }
+    missing_capacity_approval = copy.deepcopy(manifest)
+    missing_capacity_approval["retirement_capacity_decisions"].pop("capacity_package:601")
+    with pytest.raises(ReconciliationError, match="capacity parent/package"):
+        validate_approval_manifest(plan, missing_capacity_approval)
+
+    class CapacityCursor:
+        def __init__(self):
+            self.parents = copy.deepcopy(snapshot["capacity_parents"])
+            self.packages = copy.deepcopy(snapshot["capacity_rows"])
+            self.archives = []
+            self.rowcount = -1
+            self.description = []
+            self.result = None
+
+        def execute(self, sql, *params):
+            normalized = " ".join(sql.casefold().split())
+            self.rowcount = -1
+            self.result = None
+            if normalized.startswith("select * from dbo.capacity_package"):
+                package_id, user_id = params
+                row = next(
+                    (
+                        row
+                        for row in self.packages
+                        if row["capacity_package_id"] == package_id and row["user_id"] == user_id
+                    ),
+                    None,
+                )
+                if row:
+                    self.description = [(key,) for key in row]
+                    self.result = tuple(row.values())
+            elif normalized.startswith("select 1 from dbo.capacity_package where capacity_id"):
+                self.result = None
+            elif normalized.startswith("delete dbo.capacity_package"):
+                package_id, user_id = params
+                before = len(self.packages)
+                self.packages = [
+                    row
+                    for row in self.packages
+                    if not (row["capacity_package_id"] == package_id and row["user_id"] == user_id)
+                ]
+                self.rowcount = before - len(self.packages)
+            elif normalized.startswith("select * from dbo.capacity where capacity_id"):
+                capacity_id, user_id = params
+                row = next(
+                    (row for row in self.parents if row["capacity_id"] == capacity_id and row["user_id"] == user_id),
+                    None,
+                )
+                if row:
+                    self.description = [(key,) for key in row]
+                    self.result = tuple(row.values())
+            elif normalized.startswith("delete dbo.capacity where capacity_id"):
+                capacity_id, user_id = params
+                before = len(self.parents)
+                self.parents = [
+                    row for row in self.parents if not (row["capacity_id"] == capacity_id and row["user_id"] == user_id)
+                ]
+                self.rowcount = before - len(self.parents)
+            elif normalized.startswith("insert dbo.account_reconciliation_archive"):
+                self.archives.append(params)
+            else:
+                raise AssertionError(f"Unexpected capacity SQL: {sql}")
+            return self
+
+        def fetchone(self):
+            return self.result
+
+    cursor = CapacityCursor()
+    _reconcile_retirement_capacity(cursor, plan)
+    assert cursor.parents == [] and cursor.packages == []
+    archived_packages = [record for record in cursor.archives if record[2] == "capacity_package"]
+    school_packages = [record for record in archived_packages if record[0] == 11589]
+    assert {json.loads(record[5])["package_name"] for record in school_packages} == {"AG", "SCL"}
+    assert all(json.loads(record[5])["used"] == 0 for record in school_packages)
 
 
 def test_unexpected_phone_group_or_incorrect_identity_inventory_stops_preview():
@@ -444,6 +632,8 @@ def test_failed_execution_rolls_back_synthetic_state_and_approval_is_preview_bou
         "users": make_snapshot()["users"][:-1],
         "ownership": [],
         "capacity": [],
+        "capacity_parents": make_snapshot()["capacity_parents"],
+        "capacity_packages": make_snapshot()["capacity_rows"],
         "capacity_history": [],
         "settings": [],
     }

@@ -114,6 +114,11 @@ def sha256(value: Any) -> str:
     return hashlib.sha256(canonical_json(value)).hexdigest()
 
 
+def _reference_table_name(value: Any) -> str:
+    """Normalize SQL Server scanner output (dbo.stu) to inventory keys (stu)."""
+    return str(value).replace("[", "").replace("]", "").split(".")[-1].casefold()
+
+
 def phone_groups(users: list[dict[str, Any]]) -> set[tuple[int, ...]]:
     by_phone: dict[str, list[int]] = defaultdict(list)
     for user in users:
@@ -233,12 +238,12 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
 
     refs = snapshot.get("references", [])
     ref_counts = {
-        (int(r["source_user_id"]), r["table"], r["column"]): int(r["count"])
+        (int(r["source_user_id"]), _reference_table_name(r["table"]), str(r["column"]).casefold()): int(r["count"])
         for r in refs
         if r.get("source_user_id") is not None
     }
     ownership = {
-        f"{loser}.{table}.{column}": ref_counts.get((loser, table, column), 0)
+        f"{loser}.{table}.{column}": ref_counts.get((loser, table.casefold(), column.casefold()), 0)
         for loser, table, column in EXPECTED_OWNERSHIP_TRANSFERS
     }
     for (loser, table, column), expected in EXPECTED_OWNERSHIP_TRANSFERS.items():
@@ -308,6 +313,11 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
                 profile_actions_required.append(f"{table}:{loser}")
     profile_actions_required = sorted(profile_actions_required)
     capacity_collisions = _capacity_collisions(snapshot.get("capacity_rows", []))
+    capacity_transfer_inventory = [
+        row
+        for row in snapshot.get("capacity_rows", [])
+        if int(row["user_id"]) in (set(ACCOUNT_MERGES) | set(ACCOUNT_MERGES.values()))
+    ]
     settings = snapshot.get("settings", [])
     setting_keys = {
         (int(row.get("user_id") or -1), str(row.get("package_name")), int(row.get("quiz_id") or -1)) for row in settings
@@ -364,18 +374,76 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         "delete_setting_id": 1073,
         "identical_content_sha256": sha256(pair_content(pair_rows[1072])),
     }
-    retirement_capacity_blockers = [
-        {"user_id": int(row["user_id"]), "reason": "retirement capacity requires explicit review"}
-        for row in snapshot.get("capacity_rows", [])
-        if int(row["user_id"]) in ACCOUNT_RETIREMENTS
+    retirement_parents = [
+        row for row in snapshot.get("capacity_parents", []) if int(row["user_id"]) in ACCOUNT_RETIREMENTS
     ]
+    retirement_packages = [
+        row for row in snapshot.get("capacity_rows", []) if int(row["user_id"]) in ACCOUNT_RETIREMENTS
+    ]
+    parent_by_user = {int(row["user_id"]): row for row in retirement_parents}
+    require(
+        set(parent_by_user) == set(ACCOUNT_RETIREMENTS) and len(retirement_parents) == len(ACCOUNT_RETIREMENTS),
+        "Retirement capacity parent inventory differs from the five reviewed accounts.",
+    )
+    packages_by_user: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in retirement_packages:
+        packages_by_user[int(row["user_id"])].append(row)
+        parent = parent_by_user.get(int(row["user_id"]))
+        require(
+            parent is not None and int(row["capacity_id"]) == int(parent["capacity_id"]),
+            f"Retirement capacity package {row.get('capacity_package_id')} has no matching parent.",
+        )
+        allowed, used, total = int(row["allowed"]), int(row["used"]), int(row["total_allowed"])
+        require(allowed >= 0 and used >= 0 and total == allowed + used, "Retirement capacity totals are inconsistent.")
+    for user_id in (3897, 3898, 3899, 1685):
+        require(
+            all(
+                int(row["allowed"]) == int(row["used"]) == int(row["total_allowed"]) == 0
+                for row in packages_by_user[user_id]
+            ),
+            f"Profile-less ocon {user_id} has a nonzero capacity balance; stop for explicit entitlement review.",
+        )
+    school_packages = packages_by_user[11589]
+    require(
+        {str(row["package_name"]).upper() for row in school_packages} == {"AG", "SCL"}
+        and len(school_packages) == 2
+        and all(
+            int(row["allowed"]) == 1 and int(row["used"]) == 0 and int(row["total_allowed"]) == 1
+            for row in school_packages
+        ),
+        "School 11589 capacity differs from the reviewed unused AG/SCL allowances.",
+    )
+    retirement_capacity_actions = []
+    for user_id, parent in sorted(parent_by_user.items()):
+        require(
+            ref_counts.get((user_id, "users", "user_id")) == 1
+            and ref_counts.get((user_id, "capacity", "user_id")) == 1
+            and ref_counts.get((user_id, "capacity_package", "user_id"), 0) == len(packages_by_user[user_id]),
+            f"Retirement SQL references for user {user_id}, capacity, and packages differ from the inspected inventory.",
+        )
+        retirement_capacity_actions.append(
+            {"key": f"capacity:{user_id}", "user_id": user_id, "action": "archive_remove", "classification": "parent"}
+        )
+    for row in sorted(retirement_packages, key=lambda item: int(item["capacity_package_id"])):
+        allowed, used = int(row["allowed"]), int(row["used"])
+        classification = (
+            "structural_zero" if allowed == used == 0 else "unused_entitlement" if used == 0 else "used_balance"
+        )
+        retirement_capacity_actions.append(
+            {
+                "key": f"capacity_package:{row['capacity_package_id']}",
+                "user_id": int(row["user_id"]),
+                "action": "archive_remove",
+                "classification": classification,
+            }
+        )
     retirement_reference_blockers = [
         ref
         for ref in refs
         if ref.get("source_user_id") in ACCOUNT_RETIREMENTS
         and int(ref.get("count", 0)) > 0
         and not ref.get("preserve_historical")
-        and ref.get("table") not in {"dbo.setting", "dbo.sch"}
+        and _reference_table_name(ref.get("table")) not in {"setting", "sch", "users", "capacity", "capacity_package"}
     ]
     retirement_profile_reference_blockers = [
         ref
@@ -417,15 +485,29 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         "profile_actions_required": sorted(profile_actions_required),
         "retirement_profile_actions_required": ["sch:11589"],
         "capacity_rows": snapshot.get("capacity_rows", []),
-        "capacity_transfer_inventory_sha256": sha256(snapshot.get("capacity_rows", [])),
+        "capacity_parents": snapshot.get("capacity_parents", []),
+        "capacity_transfer_inventory": capacity_transfer_inventory,
+        "capacity_transfer_inventory_sha256": sha256(capacity_transfer_inventory),
         "capacity_collisions": capacity_collisions,
+        "retirement_capacity_inventory": {"parents": retirement_parents, "packages": retirement_packages},
+        "retirement_capacity_inventory_sha256": sha256(
+            {"parents": retirement_parents, "packages": retirement_packages}
+        ),
+        "retirement_capacity_actions": retirement_capacity_actions,
+        "retirement_capacity_decisions_required": [item["key"] for item in retirement_capacity_actions],
         "capacity_audit_rows_preserved": snapshot.get("capacity_audit_rows", []),
         "capacity_audit_inventory_sha256": sha256(snapshot.get("capacity_audit_rows", [])),
         "settings": snapshot.get("settings", []),
         "reviewed_setting_pair": setting_pair_plan,
         "setting_decisions_required": sorted(setting_decisions_required, key=lambda item: item["setting_id"]),
-        "archives_required": {"setting_owner_11589": "archive_or_compatible_transfer"},
+        "archives_required": {
+            "setting_owner_11589": "archive",
+            "school_profile_11589": "archive",
+            "retirement_capacity_rows": "preview_bound_archive_remove_decisions",
+        },
         "references": refs,
+        "capacity_dependency_blockers": snapshot.get("capacity_dependency_blockers", []),
+        "setting_dependency_blockers": snapshot.get("setting_dependency_blockers", []),
         "operational_reference_inventory_sha256": sha256(refs),
         "profile_id_references": snapshot.get("profile_id_references", []),
         "profile_id_reference_inventory_sha256": sha256(snapshot.get("profile_id_references", [])),
@@ -434,7 +516,6 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         + snapshot.get("capacity_dependency_blockers", [])
         + snapshot.get("setting_dependency_blockers", [])
         + snapshot.get("operational_trigger_blockers", [])
-        + retirement_capacity_blockers
         + retirement_reference_blockers
         + retirement_profile_reference_blockers
         + cross_organization_differences
@@ -541,6 +622,14 @@ def validate_approval_manifest(plan: dict[str, Any], manifest: dict[str, Any]) -
         and manifest.get("capacity_transfer_inventory_sha256") == plan["capacity_transfer_inventory_sha256"],
         "Capacity balance transfer inventory requires exact approval.",
     )
+    expected_retirement_capacity = set(plan["retirement_capacity_decisions_required"])
+    require(
+        isinstance(manifest.get("retirement_capacity_decisions"), dict)
+        and set(manifest["retirement_capacity_decisions"]) == expected_retirement_capacity
+        and all(value == "archive_remove" for value in manifest["retirement_capacity_decisions"].values())
+        and manifest.get("retirement_capacity_inventory_sha256") == plan["retirement_capacity_inventory_sha256"],
+        "Every exact retirement capacity parent/package requires preview-bound archive-and-remove approval.",
+    )
     require(
         manifest.get("reviewed_setting_pair_decision")
         == {
@@ -624,6 +713,8 @@ def approval_template(plan: dict[str, Any]) -> dict[str, Any]:
         "capacity_audit_inventory_sha256": plan["capacity_audit_inventory_sha256"],
         "approve_capacity_transfers": False,
         "capacity_transfer_inventory_sha256": plan["capacity_transfer_inventory_sha256"],
+        "retirement_capacity_inventory_sha256": plan["retirement_capacity_inventory_sha256"],
+        "retirement_capacity_decisions": {key: None for key in plan["retirement_capacity_decisions_required"]},
         "reviewed_setting_pair_decision": {
             **plan["reviewed_setting_pair"],
             "approve_delete_1073_after_dependency_checks": False,
@@ -665,6 +756,24 @@ def apply_state_transactionally(
         user_id = int(row["user_id"])
         if user_id in ACCOUNT_MERGES:
             row["user_id"] = ACCOUNT_MERGES[user_id]
+    for collection, inventory_key, record_type in (
+        ("capacity_packages", "packages", "retirement_capacity_package"),
+        ("capacity_parents", "parents", "retirement_capacity_parent"),
+    ):
+        rows = candidate.get(collection, [])
+        for expected in plan["retirement_capacity_inventory"][inventory_key]:
+            key = "capacity_package_id" if collection == "capacity_packages" else "capacity_id"
+            matches = [row for row in rows if int(row[key]) == int(expected[key])]
+            require(len(matches) == 1, f"Retirement {collection} inventory changed during synthetic apply.")
+            row = matches[0]
+            require(
+                row == expected,
+                f"Retirement {collection} row differs from the preview-bound archival inventory.",
+            )
+            candidate.setdefault("capacity_archive", []).append(
+                {"source_user_id": int(row["user_id"]), "record_type": record_type, "payload": copy.deepcopy(row)}
+            )
+            rows.remove(row)
     for row in candidate.get("settings", []):
         user_id = int(row["user_id"])
         if user_id in ACCOUNT_MERGES:
@@ -907,6 +1016,62 @@ def _reconcile_capacity(cursor, plan: dict[str, Any], manifest: dict[str, Any]) 
         require(cursor.rowcount == 1, "Capacity source parent did not delete exactly once after package transfer.")
 
 
+def _reconcile_retirement_capacity(cursor, plan: dict[str, Any]) -> None:
+    """Archive reviewed retirement balances, then remove only their operational rows."""
+    inventory = plan["retirement_capacity_inventory"]
+    for package in sorted(inventory["packages"], key=lambda row: int(row["capacity_package_id"])):
+        package_id = int(package["capacity_package_id"])
+        user_id = int(package["user_id"])
+        current = _jsonable_row(
+            cursor, "dbo.capacity_package", "capacity_package_id=? AND user_id=?", package_id, user_id
+        )
+        require(current is not None, f"Retirement capacity package {package_id} disappeared after preview.")
+        for field in ("capacity_id", "package_name", "allowed", "used", "total_allowed"):
+            require(
+                current.get(field) == package.get(field),
+                f"Retirement capacity package {package_id}.{field} changed after preview.",
+            )
+        _archive(
+            cursor,
+            loser=user_id,
+            keeper=None,
+            table="capacity_package",
+            key=str(package_id),
+            record_type="retirement_capacity_package",
+            payload=current,
+            preview_hash=plan["preview_sha256"],
+        )
+        cursor.execute("DELETE dbo.capacity_package WHERE capacity_package_id=? AND user_id=?", package_id, user_id)
+        require(cursor.rowcount == 1, f"Retirement capacity package {package_id} was not removed exactly once.")
+    for parent in sorted(inventory["parents"], key=lambda row: int(row["capacity_id"])):
+        capacity_id, user_id = int(parent["capacity_id"]), int(parent["user_id"])
+        current = _jsonable_row(cursor, "dbo.capacity", "capacity_id=? AND user_id=?", capacity_id, user_id)
+        require(current is not None, f"Retirement capacity parent {capacity_id} disappeared after preview.")
+        require(
+            all(
+                current.get(field) == parent.get(field)
+                for field in ("capacity_id", "user_id", "created_time", "edited_time")
+            ),
+            f"Retirement capacity parent {capacity_id} changed after preview.",
+        )
+        require(
+            not cursor.execute("SELECT 1 FROM dbo.capacity_package WHERE capacity_id=?", capacity_id).fetchone(),
+            f"Retirement capacity parent {capacity_id} still has package rows after archival.",
+        )
+        _archive(
+            cursor,
+            loser=user_id,
+            keeper=None,
+            table="capacity",
+            key=str(capacity_id),
+            record_type="retirement_capacity_parent",
+            payload=current,
+            preview_hash=plan["preview_sha256"],
+        )
+        cursor.execute("DELETE dbo.capacity WHERE capacity_id=? AND user_id=?", capacity_id, user_id)
+        require(cursor.rowcount == 1, f"Retirement capacity parent {capacity_id} was not removed exactly once.")
+
+
 def _evidence_hashes(cursor):
     from helper.db.rebuild_database import digest_cursor
 
@@ -920,6 +1085,12 @@ def _evidence_hashes(cursor):
         "logs": digest_cursor(
             cursor,
             "SELECT id,user_id,capacity_id,capacity_package_id,package_name,allowed,used,[change],created_time,edited_time FROM dbo.capacity_logs ORDER BY id",
+        ),
+        "capacity_archives": digest_cursor(
+            cursor,
+            "SELECT source_user_id,keeper_user_id,source_table,source_key,record_type,payload_json,preview_sha256 "
+            "FROM dbo.account_reconciliation_archive WHERE source_table IN (N'capacity',N'capacity_package') "
+            "ORDER BY archive_id",
         ),
         "settings": digest_cursor(
             cursor,
@@ -1072,6 +1243,7 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
                 require(cursor.rowcount == 1, f"Setting {setting_id} did not transfer exactly once.")
 
         _reconcile_capacity(cursor, plan, manifest)
+        _reconcile_retirement_capacity(cursor, plan)
 
         # Invalidate bearer tokens for removed and phone-corrected identities.
         affected_auth_ids = sorted(REMOVED_ACCOUNT_IDS | set(PHONE_CORRECTION_IDS))
@@ -1186,7 +1358,14 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
             len(REMOVED_ACCOUNT_IDS),
             len(PHONE_CORRECTION_IDS),
             evidence["users"][1],
-            sha256({"capacity": evidence["capacity"], "packages": evidence["packages"], "logs": evidence["logs"]}),
+            sha256(
+                {
+                    "capacity": evidence["capacity"],
+                    "packages": evidence["packages"],
+                    "logs": evidence["logs"],
+                    "archives": evidence["capacity_archives"],
+                }
+            ),
             evidence["settings"][1],
             plan["initial_phone_duplicate_groups_sha256"],
             plan["final_phone_duplicate_groups_sha256"],
@@ -1225,7 +1404,14 @@ def verify_sql_reconciliation(cursor, *, verify_capacity: bool = True, verify_se
     )
     if verify_capacity:
         require(
-            sha256({"capacity": actual["capacity"], "packages": actual["packages"], "logs": actual["logs"]})
+            sha256(
+                {
+                    "capacity": actual["capacity"],
+                    "packages": actual["packages"],
+                    "logs": actual["logs"],
+                    "archives": actual["capacity_archives"],
+                }
+            )
             == str(evidence[6]).strip().casefold(),
             "Capacity balances or historical audit rows changed after reconciliation.",
         )
@@ -1286,6 +1472,14 @@ def read_snapshot(cursor) -> dict[str, Any]:
             ).fetchall()
         }
     capacity_rows = []
+    capacity_parents = []
+    if cursor.execute("SELECT OBJECT_ID(N'dbo.capacity','U')").fetchone()[0]:
+        cur = cursor.execute(
+            f"SELECT capacity_id,user_id,created_time,edited_time FROM dbo.capacity "
+            f"WHERE user_id IN ({','.join('?' for _ in affected)}) ORDER BY user_id,capacity_id",
+            *affected,
+        )
+        capacity_parents = [dict(zip([c[0] for c in cur.description], row)) for row in cur.fetchall()]
     if cursor.execute("SELECT OBJECT_ID(N'dbo.capacity_package','U')").fetchone()[0]:
         cur = cursor.execute(
             f"SELECT capacity_package_id,capacity_id,user_id,package_name,allowed,used,total_allowed "
@@ -1346,6 +1540,7 @@ def read_snapshot(cursor) -> dict[str, Any]:
         "indirect_dependencies": [tuple(row) for row in indirect_dependencies],
         "student_owner_counts": student_owner_counts,
         "capacity_rows": capacity_rows,
+        "capacity_parents": capacity_parents,
         "capacity_audit_rows": logs,
         "settings": settings,
         "setting_duplicate_groups": duplicate_groups,

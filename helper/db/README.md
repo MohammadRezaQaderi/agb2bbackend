@@ -81,9 +81,14 @@ proposal requires explicit owner approval because profile names differ. Five
 accounts have separate retirement decisions: archive school profile and
 settings for 11589 while preserving institute 11561 unchanged; retire 3897,
 3898, 3899, and 1685 only if each is still profile-less `ocon`, has no
-unexpected references, and has no capacity balance. These four are not merged
-into 3896 or 1684. Any capacity balance on any retirement account blocks apply
-for review; no entitlement is transferred or discarded. Protected unresolved groups are
+unexpected references, and has only structural zero capacity rows. These four
+are not merged into 3896 or 1684. Any unreviewed capacity difference blocks
+apply; no entitlement is transferred or silently discarded. The reviewed capacity
+inventory permits only 11589's unused AG=1 and SCL=1 allowances plus zero
+balances on the four `ocon` accounts. Every listed capacity package and parent
+requires explicit preview-bound `archive_remove` approval. Retirement archives
+preserve the complete capacity rows; capacity audit history remains untouched.
+Protected unresolved groups are
 `9241/11468` and `5901/11926`; both accounts and relationships remain. The
 approved institute transfer counts are 3 students, 1 consultant, and 3 student
 access references from 11695; and 1 of each from 6740. Expected final student
@@ -104,6 +109,8 @@ operator explicitly approves it as valid. No free grant is silently summed.
 The private approval JSON contains `format_version`, `preview_sha256`, exact
 `approved_account_removals`, `approved_merge_map`, and exact
 `approved_account_retirements`,
+`retirement_capacity_inventory_sha256` and per-parent/package
+`retirement_capacity_decisions`,
 `approved_unresolved_phone_groups`, `phone_corrections`,
 `phone_account_identity_approvals`, `profile_decisions` (including acknowledged
 differing fields), reference-inventory hashes, explicit ownership/capacity
