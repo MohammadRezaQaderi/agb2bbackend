@@ -497,19 +497,88 @@ def test_duplicate_or_existing_replacement_phone_is_rejected():
         )
 
 
-def test_capacity_collision_preserves_usage_and_requires_explicit_entitlement_decision():
-    source = {"capacity_package_id": 12, "allowed": 2, "used": 3}
-    target = {"capacity_package_id": 10, "allowed": 4, "used": 5}
-    decision = {
-        "source_capacity_package_id": 12,
-        "target_capacity_package_id": 10,
-        "preserve_source_entitlement": False,
-        "resulting_allowed": 8,
-    }
-    assert validate_capacity_decision(source, target, decision) == {"allowed": 8, "used": 8, "total_allowed": 16}
-    decision["preserve_source_entitlement"] = True
-    with pytest.raises(ReconciliationError, match="allowance"):
-        validate_capacity_decision(source, target, {**decision, "resulting_allowed": 5})
+def test_capacity_decision_uses_exact_remaining_allowance_and_summed_usage():
+    def decide(source, target, preserve, resulting_allowed):
+        return validate_capacity_decision(
+            source,
+            target,
+            {
+                "source_capacity_package_id": source["capacity_package_id"],
+                "target_capacity_package_id": target["capacity_package_id"],
+                "preserve_source_entitlement": preserve,
+                "resulting_allowed": resulting_allowed,
+            },
+        )
+
+    # 6740 -> 6739, SCL: preserve the remaining one allowance, not lifetime total.
+    assert decide(
+        {"capacity_package_id": 67401, "allowed": 1, "used": 0, "total_allowed": 1},
+        {"capacity_package_id": 67391, "allowed": 3, "used": 48, "total_allowed": 51},
+        True,
+        4,
+    ) == {"allowed": 4, "used": 48, "total_allowed": 52}
+
+    # 11695 -> 9247, AG: historical usage is retained even with no remaining allowance.
+    assert decide(
+        {"capacity_package_id": 116951, "allowed": 0, "used": 3, "total_allowed": 3},
+        {"capacity_package_id": 92471, "allowed": 0, "used": 1, "total_allowed": 1},
+        False,
+        0,
+    ) == {"allowed": 0, "used": 4, "total_allowed": 4}
+
+    # 6162 -> 6163, AG: the operator must explicitly decide whether to retain one remaining allowance.
+    source = {"capacity_package_id": 61621, "allowed": 1, "used": 0, "total_allowed": 1}
+    target = {"capacity_package_id": 61631, "allowed": 0, "used": 1, "total_allowed": 1}
+    assert decide(source, target, True, 1) == {"allowed": 1, "used": 1, "total_allowed": 2}
+    assert decide(source, target, False, 0) == {"allowed": 0, "used": 1, "total_allowed": 1}
+
+    # A fully structural zero PSY collision remains zero under either approved choice.
+    zero_source = {"capacity_package_id": 7, "allowed": 0, "used": 0, "total_allowed": 0}
+    zero_target = {"capacity_package_id": 8, "allowed": 0, "used": 0, "total_allowed": 0}
+    assert decide(zero_source, zero_target, True, 0) == {"allowed": 0, "used": 0, "total_allowed": 0}
+    assert decide(zero_source, zero_target, False, 0) == {"allowed": 0, "used": 0, "total_allowed": 0}
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "decision", "message"),
+    [
+        (
+            {"capacity_package_id": 1, "allowed": -1, "used": 0, "total_allowed": -1},
+            {"capacity_package_id": 2, "allowed": 0, "used": 0, "total_allowed": 0},
+            {"preserve_source_entitlement": False, "resulting_allowed": 0},
+            "nonnegative",
+        ),
+        (
+            {"capacity_package_id": 1, "allowed": 1, "used": 0, "total_allowed": 2},
+            {"capacity_package_id": 2, "allowed": 0, "used": 0, "total_allowed": 0},
+            {"preserve_source_entitlement": True, "resulting_allowed": 1},
+            "total_allowed",
+        ),
+        (
+            {"capacity_package_id": 1, "allowed": 0, "used": 2_147_483_647, "total_allowed": 2_147_483_647},
+            {"capacity_package_id": 2, "allowed": 0, "used": 1, "total_allowed": 1},
+            {"preserve_source_entitlement": False, "resulting_allowed": 0},
+            "SQL INT range",
+        ),
+        (
+            {"capacity_package_id": 1, "allowed": 1, "used": 0, "total_allowed": 1},
+            {"capacity_package_id": 2, "allowed": 0, "used": 0, "total_allowed": 0},
+            {"preserve_source_entitlement": False, "resulting_allowed": 99},
+            "exactly match",
+        ),
+        (
+            {"capacity_package_id": 1, "allowed": 1, "used": 0, "total_allowed": 1},
+            {"capacity_package_id": 2, "allowed": 0, "used": 0, "total_allowed": 0},
+            {"resulting_allowed": 0},
+            "explicitly classify",
+        ),
+    ],
+)
+def test_capacity_decision_rejects_invalid_counters_and_unapproved_changes(source, target, decision, message):
+    decision.setdefault("source_capacity_package_id", source["capacity_package_id"])
+    decision.setdefault("target_capacity_package_id", target["capacity_package_id"])
+    with pytest.raises(ReconciliationError, match=message):
+        validate_capacity_decision(source, target, decision)
 
 
 def test_unknown_references_and_setting_dependencies_block_approval():

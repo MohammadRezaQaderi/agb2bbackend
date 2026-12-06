@@ -171,7 +171,7 @@ def validate_phone_corrections(users: list[dict[str, Any]], replacements: dict[i
 def validate_capacity_decision(
     source: dict[str, Any], target: dict[str, Any], decision: dict[str, Any]
 ) -> dict[str, int]:
-    """Historical usage is summed; granted allowance requires an explicit reviewed value."""
+    """Sum usage and preserve only explicitly approved remaining source allowance."""
     require(
         decision.get("source_capacity_package_id") == source["capacity_package_id"],
         "Capacity source row differs from preview.",
@@ -180,24 +180,41 @@ def validate_capacity_decision(
         decision.get("target_capacity_package_id") == target["capacity_package_id"],
         "Capacity target row differs from preview.",
     )
-    source_used, target_used = int(source["used"]), int(target["used"])
-    used = source_used + target_used
+    maximum = 2_147_483_647
+    counters = {}
+    for label, row in (("source", source), ("target", target)):
+        values = {key: row.get(key) for key in ("allowed", "used", "total_allowed")}
+        require(
+            all(type(value) is int and 0 <= value <= maximum for value in values.values()),
+            f"Capacity {label} counters must be nonnegative SQL INT values.",
+        )
+        require(
+            values["total_allowed"] == values["allowed"] + values["used"],
+            f"Capacity {label} total_allowed must equal remaining allowed plus recorded used.",
+        )
+        counters[label] = values
     require(
         isinstance(decision.get("preserve_source_entitlement"), bool),
         "Capacity collision must explicitly classify the source allowance.",
     )
-    minimum_allowed = int(target["allowed"]) + (
-        int(source["allowed"]) if decision["preserve_source_entitlement"] else 0
+    used = counters["source"]["used"] + counters["target"]["used"]
+    allowed = counters["target"]["allowed"] + (
+        counters["source"]["allowed"] if decision["preserve_source_entitlement"] else 0
     )
+    total_allowed = allowed + used
     allowed = decision.get("resulting_allowed")
     require(
         type(allowed) is int
-        and allowed <= 2_147_483_647
-        and allowed >= max(used, minimum_allowed)
-        and allowed + used <= 2_147_483_647,
-        "Explicit capacity allowance must cover all usage and every allowance approved as valid.",
+        and allowed
+        == counters["target"]["allowed"]
+        + (counters["source"]["allowed"] if decision["preserve_source_entitlement"] else 0),
+        "Approved resulting allowance must exactly match the reviewed remaining-capacity decision.",
     )
-    return {"allowed": allowed, "used": used, "total_allowed": allowed + used}
+    require(
+        used <= maximum and total_allowed <= maximum,
+        "Merged capacity counters exceed SQL INT range.",
+    )
+    return {"allowed": allowed, "used": used, "total_allowed": total_allowed}
 
 
 def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, str]) -> dict[str, Any]:
