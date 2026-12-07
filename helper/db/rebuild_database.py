@@ -1280,25 +1280,27 @@ def save_capacity_evidence(conn):
 
 
 def capacity_baseline_snapshot(cur):
-    queries = {
-        "capacity": "SELECT capacity_id,user_id,created_time,edited_time FROM dbo.capacity ORDER BY capacity_id",
-        "packages": "SELECT capacity_package_id,capacity_id,user_id,package_name,allowed,used,total_allowed,created_time,edited_time FROM dbo.capacity_package ORDER BY capacity_package_id",
-        "audit": "SELECT id,user_id,capacity_id,capacity_package_id,package_name,allowed,used,[change],created_time,edited_time FROM dbo.capacity_logs ORDER BY id",
-        "archives": "SELECT source_user_id,keeper_user_id,source_table,source_key,record_type,payload_json,preview_sha256 FROM dbo.account_reconciliation_archive WHERE source_table IN (N'capacity',N'capacity_package') ORDER BY archive_id",
-    }
+    from helper.db.capacity_evidence import CAPACITY_BASELINE_PROJECTIONS, CAPACITY_RECONCILIATION_PROJECTIONS
+
     rows = {}
-    digests = {}
-    for name, sql in queries.items():
+    full_digests = {}
+    for name, sql in CAPACITY_BASELINE_PROJECTIONS.items():
         values = [tuple(row) for row in cur.execute(sql).fetchall()]
         rows[name] = values
-        digests[name] = digest_records(values)
-    return rows, digests
+        full_digests[name] = digest_records(values)
+    # The reconciliation-compatible values must come from the canonical
+    # narrow projections, not from the timestamped recovery snapshot.
+    from helper.db.capacity_evidence import projection_digests
+
+    narrow_digests = projection_digests(cur, CAPACITY_RECONCILIATION_PROJECTIONS)
+    return rows, narrow_digests, full_digests
 
 
 def validate_capacity_baseline_schema(columns, check_definition, primary_key, *, check_enabled, check_trusted, pk_enabled):
     expected = {
         "baseline_id": ("tinyint", 1, False),
         "pregrant_capacity_hash": ("char", 64, False),
+        "snapshot_sha256": ("char", 64, False),
         "capacity_rows": ("bigint", 8, False),
         "package_rows": ("bigint", 8, False),
         "audit_rows": ("bigint", 8, False),
@@ -1353,9 +1355,96 @@ def verify_capacity_baseline_schema(cur):
     )
 
 
+def capacity_baseline_upgrade_action(existing_columns, row_count):
+    old_columns = {
+        "baseline_id",
+        "pregrant_capacity_hash",
+        "capacity_rows",
+        "package_rows",
+        "audit_rows",
+        "capacity_archive_rows",
+        "snapshot_json",
+    }
+    if not existing_columns:
+        return "create"
+    if set(existing_columns) == old_columns:
+        require(row_count == 0, "Older baseline has rows but lacks its full-snapshot digest; stop for review.")
+        return "add_snapshot_digest"
+    return "validate_exact_schema"
+
+
+def capacity_baseline_matches(rows, narrow_digests, full_digests, *, reconciliation_hash, snapshot_hash, counts):
+    from helper.db.capacity_evidence import canonical_sha256, combined_capacity_hash
+
+    full_counts = tuple(full_digests[name][0] for name in ("capacity", "packages", "audit", "archives"))
+    narrow_counts = tuple(narrow_digests[name][0] for name in ("capacity", "packages", "logs", "archives"))
+    return (
+        combined_capacity_hash(narrow_digests) == reconciliation_hash
+        and canonical_sha256(full_digests) == snapshot_hash
+        and full_counts == tuple(counts)
+        and narrow_counts == tuple(counts)
+        and set(rows) == {"capacity", "packages", "audit", "archives"}
+    )
+
+
+def verify_capacity_baseline(conn):
+    """Independently verify both baseline digests against live rows and account evidence."""
+    from helper.db.capacity_evidence import canonical_sha256, combined_capacity_hash
+
+    cur = conn.cursor()
+    try:
+        verify_capacity_baseline_schema(cur)
+        stored = cur.execute(
+            f"""SELECT pregrant_capacity_hash,snapshot_sha256,capacity_rows,package_rows,audit_rows,
+                       capacity_archive_rows,snapshot_json
+                FROM dbo.{CAPACITY_BASELINE_TABLE} WHERE baseline_id=1"""
+        ).fetchall()
+        require(len(stored) == 1, "Exactly one committed pre-grant capacity baseline is required.")
+        stored = stored[0]
+        rows = json.loads(stored[6])
+        require(set(rows) == {"capacity", "packages", "audit", "archives"}, "Baseline snapshot keys differ.")
+        stored_rows = {name: [tuple(row) for row in values] for name, values in rows.items()}
+        full_digests = {name: digest_records(values) for name, values in stored_rows.items()}
+        require(
+            canonical_sha256(full_digests) == str(stored[1]).strip().casefold(),
+            "Stored full capacity snapshot digest does not match its row-level inventory.",
+        )
+        current_rows, narrow_digests, current_full_digests = capacity_baseline_snapshot(cur)
+        require(
+            json.dumps(current_rows, ensure_ascii=False, separators=(",", ":"), default=str)
+            == json.dumps(stored_rows, ensure_ascii=False, separators=(",", ":"), default=str)
+            and canonical_sha256(current_full_digests) == str(stored[1]).strip().casefold(),
+            "Live capacity inventory or timestamps changed after baseline capture.",
+        )
+        counts = tuple(int(stored[index]) for index in (2, 3, 4, 5))
+        require(
+            capacity_baseline_matches(
+                stored_rows,
+                narrow_digests,
+                full_digests,
+                reconciliation_hash=str(stored[0]).strip().casefold(),
+                snapshot_hash=str(stored[1]).strip().casefold(),
+                counts=counts,
+            ),
+            "Narrow reconciliation digest or full row-level baseline inventory is inconsistent.",
+        )
+        account_hash = cur.execute(
+            "SELECT capacity_after_hash FROM dbo.account_reconciliation_evidence WHERE evidence_id=1"
+        ).fetchone()
+        require(
+            account_hash is not None
+            and combined_capacity_hash(narrow_digests) == str(account_hash[0]).strip().casefold(),
+            "Pre-grant baseline no longer matches committed account reconciliation evidence.",
+        )
+        return {"counts": counts, "reconciliation_sha256": str(stored[0]).strip().casefold(),
+                "snapshot_sha256": str(stored[1]).strip().casefold()}
+    finally:
+        cur.close()
+
+
 def save_capacity_baseline(conn):
     """Persist the exact post-account, pre-grant capacity inventory once."""
-    from helper.db.account_reconciliation import sha256
+    from helper.db.capacity_evidence import combined_capacity_hash, canonical_sha256
 
     cur = conn.cursor()
     try:
@@ -1364,22 +1453,29 @@ def save_capacity_baseline(conn):
                 CREATE TABLE dbo.{CAPACITY_BASELINE_TABLE} (
                     baseline_id TINYINT NOT NULL PRIMARY KEY CHECK (baseline_id=1),
                     pregrant_capacity_hash CHAR(64) NOT NULL,
+                    snapshot_sha256 CHAR(64) NOT NULL,
                     capacity_rows BIGINT NOT NULL, package_rows BIGINT NOT NULL,
                     audit_rows BIGINT NOT NULL, capacity_archive_rows BIGINT NOT NULL,
                     snapshot_json NVARCHAR(MAX) NOT NULL)"""
         )
+        existing_columns = {
+            str(row[0]).casefold()
+            for row in cur.execute(
+                f"SELECT name FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.{CAPACITY_BASELINE_TABLE}')"
+            ).fetchall()
+        }
+        action = capacity_baseline_upgrade_action(
+            existing_columns,
+            int(scalar(cur, f"SELECT COUNT_BIG(*) FROM dbo.{CAPACITY_BASELINE_TABLE}")) if existing_columns else 0,
+        )
+        if action == "add_snapshot_digest":
+            cur.execute(f"ALTER TABLE dbo.{CAPACITY_BASELINE_TABLE} ADD snapshot_sha256 CHAR(64) NOT NULL")
         verify_capacity_baseline_schema(cur)
         cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
         cur.execute("BEGIN TRANSACTION")
-        rows, digests = capacity_baseline_snapshot(cur)
-        calculated_hash = sha256(
-            {
-                "capacity": digests["capacity"],
-                "packages": digests["packages"],
-                "logs": digests["audit"],
-                "archives": digests["archives"],
-            }
-        )
+        rows, digests, full_digests = capacity_baseline_snapshot(cur)
+        calculated_hash = combined_capacity_hash(digests)
+        full_snapshot_hash = canonical_sha256(full_digests)
         evidence = cur.execute(
             "SELECT capacity_after_hash FROM dbo.account_reconciliation_evidence WHERE evidence_id=1"
         ).fetchone()
@@ -1390,16 +1486,16 @@ def save_capacity_baseline(conn):
         )
         snapshot_json = json.dumps(rows, ensure_ascii=False, separators=(",", ":"), default=str)
         prior = cur.execute(
-            f"""SELECT pregrant_capacity_hash,capacity_rows,package_rows,audit_rows,capacity_archive_rows,snapshot_json
+            f"""SELECT pregrant_capacity_hash,snapshot_sha256,capacity_rows,package_rows,audit_rows,capacity_archive_rows,snapshot_json
                 FROM dbo.{CAPACITY_BASELINE_TABLE} WHERE baseline_id=1"""
         ).fetchone()
-        counts = tuple(digests[name][0] for name in ("capacity", "packages", "audit", "archives"))
-        expected = (calculated_hash, *counts, snapshot_json)
+        counts = tuple(digests[name][0] for name in ("capacity", "packages", "logs", "archives"))
+        expected = (calculated_hash, full_snapshot_hash, *counts, snapshot_json)
         if prior is None:
             cur.execute(
                 f"""INSERT dbo.{CAPACITY_BASELINE_TABLE}
-                    (baseline_id,pregrant_capacity_hash,capacity_rows,package_rows,audit_rows,capacity_archive_rows,snapshot_json)
-                    VALUES (1,?,?,?,?,?,?)""",
+                    (baseline_id,pregrant_capacity_hash,snapshot_sha256,capacity_rows,package_rows,audit_rows,capacity_archive_rows,snapshot_json)
+                    VALUES (1,?,?,?,?,?,?,?)""",
                 *expected,
             )
         else:
@@ -1829,6 +1925,7 @@ def prepare_account_reconciliation(conn, server):
             CREATE TABLE dbo.rebuild_capacity_baseline (
                 baseline_id TINYINT NOT NULL PRIMARY KEY CHECK (baseline_id=1),
                 pregrant_capacity_hash CHAR(64) NOT NULL,
+                snapshot_sha256 CHAR(64) NOT NULL,
                 capacity_rows BIGINT NOT NULL, package_rows BIGINT NOT NULL,
                 audit_rows BIGINT NOT NULL, capacity_archive_rows BIGINT NOT NULL,
                 snapshot_json NVARCHAR(MAX) NOT NULL);
@@ -1887,6 +1984,16 @@ def continue_after_account_reconciliation(args, conn):
     # before the first irreversible grant stage can start.
     save_capacity_baseline(conn)
     conn.close()
+    baseline_conn = connect(args.expected_server)
+    try:
+        baseline_report = verify_capacity_baseline(baseline_conn)
+        print(
+            "PREGRANT_CAPACITY_BASELINE_COMMIT_VERIFIED "
+            + json.dumps(baseline_report, sort_keys=True),
+            flush=True,
+        )
+    finally:
+        baseline_conn.close()
 
     # Initial PSY grants happen only after the account inventory has been approved.
     run_script(args.expected_server, "live_migration.py")

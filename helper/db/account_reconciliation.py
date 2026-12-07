@@ -1141,24 +1141,16 @@ def _reconcile_retirement_capacity(cursor, plan: dict[str, Any]) -> None:
 
 def _evidence_hashes(cursor):
     from helper.db.rebuild_database import digest_cursor
+    from helper.db.capacity_evidence import CAPACITY_RECONCILIATION_PROJECTIONS, projection_digests
+
+    capacity_evidence = projection_digests(cursor, CAPACITY_RECONCILIATION_PROJECTIONS)
 
     return {
         "users": digest_cursor(cursor, "SELECT user_id,phone,password,role FROM dbo.users ORDER BY user_id"),
-        "capacity": digest_cursor(cursor, "SELECT capacity_id,user_id FROM dbo.capacity ORDER BY capacity_id"),
-        "packages": digest_cursor(
-            cursor,
-            "SELECT capacity_package_id,capacity_id,user_id,package_name,allowed,used,total_allowed FROM dbo.capacity_package ORDER BY capacity_package_id",
-        ),
-        "logs": digest_cursor(
-            cursor,
-            "SELECT id,user_id,capacity_id,capacity_package_id,package_name,allowed,used,[change],created_time,edited_time FROM dbo.capacity_logs ORDER BY id",
-        ),
-        "capacity_archives": digest_cursor(
-            cursor,
-            "SELECT source_user_id,keeper_user_id,source_table,source_key,record_type,payload_json,preview_sha256 "
-            "FROM dbo.account_reconciliation_archive WHERE source_table IN (N'capacity',N'capacity_package') "
-            "ORDER BY archive_id",
-        ),
+        "capacity": capacity_evidence["capacity"],
+        "packages": capacity_evidence["packages"],
+        "logs": capacity_evidence["logs"],
+        "capacity_archives": capacity_evidence["archives"],
         "settings": digest_cursor(
             cursor,
             "SELECT setting_id,user_id,package_name,quiz_id,description,voice,editor_id,created_time,edited_time FROM dbo.setting ORDER BY setting_id",
@@ -1411,6 +1403,8 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
             "Account reconciliation changed the reviewed 1072/1073 pair or created another duplicate setting.",
         )
         evidence = _evidence_hashes(cursor)
+        from helper.db.capacity_evidence import combined_capacity_hash
+
         cursor.execute(
             """INSERT dbo.account_reconciliation_evidence
                (evidence_id,preview_sha256,users_before,users_after,removals,phone_corrections,
@@ -1422,14 +1416,7 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
             len(REMOVED_ACCOUNT_IDS),
             len(PHONE_CORRECTION_IDS),
             evidence["users"][1],
-            sha256(
-                {
-                    "capacity": evidence["capacity"],
-                    "packages": evidence["packages"],
-                    "logs": evidence["logs"],
-                    "archives": evidence["capacity_archives"],
-                }
-            ),
+            combined_capacity_hash(evidence),
             evidence["settings"][1],
             plan["initial_phone_duplicate_groups_sha256"],
             plan["final_phone_duplicate_groups_sha256"],
@@ -1637,16 +1624,10 @@ def verify_sql_reconciliation(cursor, *, verify_capacity: bool = True, verify_se
         "User roles, phones, credentials or remaining identities changed after reconciliation.",
     )
     if verify_capacity:
+        from helper.db.capacity_evidence import combined_capacity_hash
+
         require(
-            sha256(
-                {
-                    "capacity": actual["capacity"],
-                    "packages": actual["packages"],
-                    "logs": actual["logs"],
-                    "archives": actual["capacity_archives"],
-                }
-            )
-            == str(evidence[6]).strip().casefold(),
+            combined_capacity_hash(actual) == str(evidence[6]).strip().casefold(),
             "Capacity balances or historical audit rows changed after reconciliation.",
         )
     if verify_settings:

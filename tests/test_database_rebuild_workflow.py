@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import re
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -453,6 +454,7 @@ def test_pregrant_baseline_schema_requires_exact_catalog_shape():
     columns = {
         "baseline_id": ("tinyint", 1, False),
         "pregrant_capacity_hash": ("char", 64, False),
+        "snapshot_sha256": ("char", 64, False),
         "capacity_rows": ("bigint", 8, False),
         "package_rows": ("bigint", 8, False),
         "audit_rows": ("bigint", 8, False),
@@ -465,6 +467,124 @@ def test_pregrant_baseline_schema_requires_exact_catalog_shape():
     )
     assert not rebuild_database.validate_capacity_baseline_schema(
         {**columns, "snapshot_json": ("varchar", -1, False)}, "([baseline_id]=(1))", ("baseline_id",), **flags
+    )
+
+
+def test_pregrant_baseline_continues_from_empty_v3_table_without_reconciliation_rerun():
+    old_columns = {
+        "baseline_id",
+        "pregrant_capacity_hash",
+        "capacity_rows",
+        "package_rows",
+        "audit_rows",
+        "capacity_archive_rows",
+        "snapshot_json",
+    }
+    assert rebuild_database.capacity_baseline_upgrade_action(old_columns, 0) == "add_snapshot_digest"
+    with pytest.raises(RuntimeError, match="lacks its full-snapshot digest"):
+        rebuild_database.capacity_baseline_upgrade_action(old_columns, 1)
+    assert rebuild_database.capacity_baseline_upgrade_action(set(), 0) == "create"
+    assert rebuild_database.capacity_baseline_upgrade_action(old_columns | {"unexpected"}, 0) == "validate_exact_schema"
+
+
+def test_pregrant_baseline_uses_reconciliation_projection_and_protects_full_timestamp_snapshot():
+    from helper.db.capacity_evidence import (
+        CAPACITY_BASELINE_PROJECTIONS,
+        CAPACITY_RECONCILIATION_PROJECTIONS,
+        canonical_sha256,
+        combined_capacity_hash,
+        reconciliation_capacity_hash,
+    )
+
+    created = datetime(2026, 12, 7, 9, 15, 30, 123000)
+    edited = datetime(2026, 12, 7, 9, 16, 45, 456000)
+    full_rows = {
+        "capacity": [(11, 7, created, edited)],
+        "packages": [(21, 11, 7, "PSY_ANX", 2, 1, 3, created, edited)],
+        "audit": [(31, 7, 11, 21, "PSY_ANX", 2, 1, 1, created, edited)],
+        "archives": [(7, None, "capacity", "2341", "retirement_capacity_parent", '{"id":2341}', "a" * 64)],
+    }
+    narrow_rows = {
+        "capacity": [(11, 7)],
+        "packages": [(21, 11, 7, "PSY_ANX", 2, 1, 3)],
+        "logs": full_rows["audit"],
+        "archives": full_rows["archives"],
+    }
+
+    class ProjectionCursor:
+        def __init__(self, rows):
+            self.rows_by_sql = rows
+            self.rows = []
+
+        def execute(self, sql):
+            self.rows = list(self.rows_by_sql[sql])
+            return self
+
+        def fetchall(self):
+            return list(self.rows)
+
+        def fetchmany(self, _size):
+            rows, self.rows = self.rows, []
+            return rows
+
+    query_rows = {query: full_rows[name] for name, query in CAPACITY_BASELINE_PROJECTIONS.items()}
+    query_rows.update({query: narrow_rows[name] for name, query in CAPACITY_RECONCILIATION_PROJECTIONS.items()})
+    cursor = ProjectionCursor(query_rows)
+    rows, narrow_digests, full_digests = rebuild_database.capacity_baseline_snapshot(cursor)
+    stored_narrow_hash = combined_capacity_hash(narrow_digests)
+    stored_full_hash = canonical_sha256(full_digests)
+    counts = (1, 1, 1, 1)
+
+    assert rows["capacity"] == full_rows["capacity"]
+    assert narrow_digests["capacity"] == rebuild_database.digest_cursor(
+        cursor, CAPACITY_RECONCILIATION_PROJECTIONS["capacity"]
+    )
+    assert reconciliation_capacity_hash(cursor) == stored_narrow_hash
+    assert rebuild_database.capacity_baseline_matches(
+        rows,
+        narrow_digests,
+        full_digests,
+        reconciliation_hash=stored_narrow_hash,
+        snapshot_hash=stored_full_hash,
+        counts=counts,
+    )
+
+    changed_balance = dict(full_rows)
+    changed_balance["packages"] = [(21, 11, 7, "PSY_ANX", 3, 1, 4, created, edited)]
+    changed_cursor = ProjectionCursor(
+        {
+            **query_rows,
+            CAPACITY_BASELINE_PROJECTIONS["packages"]: changed_balance["packages"],
+            CAPACITY_RECONCILIATION_PROJECTIONS["packages"]: [(21, 11, 7, "PSY_ANX", 3, 1, 4)],
+        }
+    )
+    changed_rows, changed_narrow, changed_full = rebuild_database.capacity_baseline_snapshot(changed_cursor)
+    assert not rebuild_database.capacity_baseline_matches(
+        changed_rows,
+        changed_narrow,
+        changed_full,
+        reconciliation_hash=stored_narrow_hash,
+        snapshot_hash=stored_full_hash,
+        counts=counts,
+    )
+
+    changed_timestamp = dict(full_rows)
+    changed_timestamp["packages"] = [(21, 11, 7, "PSY_ANX", 2, 1, 3, created, datetime(2026, 12, 7, 9, 17))]
+    timestamp_cursor = ProjectionCursor(
+        {
+            **query_rows,
+            CAPACITY_BASELINE_PROJECTIONS["packages"]: changed_timestamp["packages"],
+        }
+    )
+    timestamp_rows, timestamp_narrow, timestamp_full = rebuild_database.capacity_baseline_snapshot(timestamp_cursor)
+    assert combined_capacity_hash(timestamp_narrow) == stored_narrow_hash
+    assert not rebuild_database.capacity_baseline_matches(
+        timestamp_rows,
+        timestamp_narrow,
+        timestamp_full,
+        reconciliation_hash=stored_narrow_hash,
+        snapshot_hash=stored_full_hash,
+        counts=counts,
     )
 
 

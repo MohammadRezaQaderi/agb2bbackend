@@ -208,8 +208,8 @@ def test_apply_command_passes_live_connection_to_continuation(monkeypatch):
 
 
 def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(monkeypatch):
-    initial, after_grants, *later = [StrictConnection() for _ in range(6)]
-    connections = iter((initial, after_grants, *later))
+    initial, baseline_verify, after_grants, *later = [StrictConnection() for _ in range(7)]
+    connections = iter((initial, baseline_verify, after_grants, *later))
     pregrant = set(
         rebuild.LIVE_MARKERS + (rebuild.REPAIR, rebuild.STARTED, rebuild.PREPARED, rebuild.ACCOUNT_RECONCILIATION)
     )
@@ -232,7 +232,16 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
     monkeypatch.setattr(rebuild, "balance_snapshot", lambda _cursor: {})
     monkeypatch.setattr(rebuild, "grant_audit_snapshot", lambda _cursor: [])
     monkeypatch.setattr(rebuild, "users_requiring_grants", lambda _rows, _markers: [])
-    monkeypatch.setattr(rebuild, "save_capacity_baseline", lambda _conn: None)
+    monkeypatch.setattr(
+        rebuild,
+        "save_capacity_baseline",
+        lambda _conn: durability_events.append("capacity-baseline-commit"),
+    )
+    monkeypatch.setattr(
+        rebuild,
+        "verify_capacity_baseline",
+        lambda _conn: durability_events.append("capacity-baseline-independent-verify") or {"counts": (0, 0, 0, 0)},
+    )
     monkeypatch.setattr(rebuild, "verify_grant_audit_delta", lambda *_args: None)
     monkeypatch.setattr(rebuild, "repair_reviewed_setting", lambda *_args: snapshot)
     monkeypatch.setattr(rebuild, "expected_balances", lambda *_args: {})
@@ -256,6 +265,7 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
         stages.append((name, args))
         if name == "live_migration.py":
             grants_done = True
+            durability_events.append("grants-start")
         if name == "migrate_quiz_answers.py" and args and args[0] == "--verify-only":
             durability_events.append("independent-quiz-verification")
 
@@ -284,7 +294,7 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
 
     rebuild.main()
 
-    assert all(connection.closed for connection in (initial, after_grants, *later))
+    assert all(connection.closed for connection in (initial, baseline_verify, after_grants, *later))
     migration_stages = [stage[0] for stage in stages]
     assert migration_stages.index("live_migration.py") < migration_stages.index("migrate_quiz_answers.py")
     assert [args[0] for name, args in stages if name == "migrate_quiz_answers.py"] == [
@@ -294,6 +304,10 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
         "--verify-only",
     ]
     assert durability_events.index("capacity-evidence-commit") < durability_events.index("completion-marker-transaction")
+    assert durability_events.index("capacity-baseline-commit") < durability_events.index(
+        "capacity-baseline-independent-verify"
+    )
+    assert durability_events.index("capacity-baseline-independent-verify") < durability_events.index("grants-start")
     assert durability_events.index("legacy-evidence-commit") < durability_events.index("completion-marker-transaction")
     assert durability_events.index("independent-quiz-verification") < durability_events.index(
         "completion-marker-transaction"
