@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -317,6 +318,8 @@ def test_generated_setting_repair_batch_has_no_empty_else_and_exact_operator_sub
 
 
 def test_sql_syntax_validation_batches_include_generated_sql_and_unwrapped_triggers():
+    from helper.db.migrate_quiz_answers import BATCH_SQL, DATE_CHECK_SQL, VERIFY_BATCH_SQL
+
     batches = rebuild_database.generated_sql_syntax_batches(compatibility_enabled=True)
     names = [name for name, _sql, _params in batches]
     assert {
@@ -335,6 +338,14 @@ def test_sql_syntax_validation_batches_include_generated_sql_and_unwrapped_trigg
     setting = dict((name, sql) for name, sql, _params in batches)["reviewed_setting_repair"]
     assert "ELSE IF @DuplicateGroups <> 0" in setting
     assert "DECLARE @Apply bit = 1;" in setting
+    by_name = {name: (sql, params) for name, sql, params in batches}
+    for name in ("quiz_batch", "quiz_verify_batch", "quiz_date_check"):
+        sql, params = by_name[name]
+        assert not params
+        assert "CAST(N'[]' AS nvarchar(max))" in sql
+    assert "CAST(? AS nvarchar(max))" in BATCH_SQL
+    assert "CAST(? AS nvarchar(max))" in VERIFY_BATCH_SQL
+    assert "CAST(? AS nvarchar(max))" in DATE_CHECK_SQL
 
 
 def test_legacy_evidence_schema_is_exact_and_rejects_catalog_drift():
@@ -620,16 +631,20 @@ def test_pregrant_baseline_uses_reconciliation_projection_and_protects_full_time
 def test_v3_postgrant_recovery_validates_exact_grant_delta_and_preserves_history():
     created = datetime(2026, 12, 6, 8, 0)
     grant_edited = datetime(2026, 12, 7, 9, 0)
-    baseline = {
+    original_baseline = {
         "capacity": [(1, 7, created, created)],
         "packages": [(2, 1, 7, "AG", 2, 3, 5, created, created)],
         "audit": [(10, 7, 1, 2, "AG", 2, 3, 1, created, created)],
         "archives": [(7, None, "capacity", "retired", "retirement_capacity_parent", '{"id":9}', "a" * 64)],
     }
     for index, name in enumerate(rebuild_database.PSY, 1):
-        baseline["packages"].append((100 + index, 1, 7, name, 0, 0, 0, created, created))
+        original_baseline["packages"].append((100 + index, 1, 7, name, 0, 0, 0, created, created))
 
-    current = {name: list(rows) for name, rows in baseline.items()}
+    # The durable JSON baseline deserializes timestamps as strings; current
+    # pyodbc rows return datetime objects.
+    baseline = json.loads(json.dumps(original_baseline, default=str))
+    baseline = {name: [tuple(row) for row in rows] for name, rows in baseline.items()}
+    current = {name: list(rows) for name, rows in original_baseline.items()}
     current["capacity"].append((50, 8, created, created))
     current_roles = [(7, "ins"), (8, "ocon")]
     package_ids = {(row[2], row[3]): row[0] for row in current["packages"]}
@@ -680,6 +695,166 @@ def test_v3_postgrant_recovery_validates_exact_grant_delta_and_preserves_history
     extra_archive["archives"].append((7, None, "capacity", "surprise", "unexpected", "{}", "b" * 64))
     with pytest.raises(RuntimeError, match="capacity archive records changed"):
         rebuild_database.validate_post_grant_capacity_delta(baseline, extra_archive, current_roles)
+
+
+def test_v3_diagnosis_uses_actual_verified_baseline_snapshot_and_rejects_balance_drift(monkeypatch, capsys):
+    from helper.db.capacity_evidence import (
+        CAPACITY_BASELINE_PROJECTIONS,
+        CAPACITY_RECONCILIATION_PROJECTIONS,
+        canonical_sha256,
+        combined_capacity_hash,
+        reconciliation_digests_from_baseline,
+    )
+
+    created = datetime(2026, 12, 6, 8, 0)
+    package_updated = datetime(2026, 12, 7, 9, 0)
+    audit_created = datetime(2026, 12, 7, 9, 1)
+    baseline = {
+        "capacity": [(101, 7, created, created)],
+        "packages": [
+            (201 + index, 101, 7, name, 0, 0, 0, created, created)
+            for index, name in enumerate(rebuild_database.PSY)
+        ],
+        "audit": [(1, 7, 101, 900, "AG", 2, 3, 1, created, created)],
+        "archives": [(7, None, "capacity", "retired", "retirement_capacity_parent", '{"id":9}', "a" * 64)],
+    }
+    current = {name: list(rows) for name, rows in baseline.items()}
+    current["packages"] = [
+        (row[0], row[1], row[2], row[3], 1, 0, 1, row[7], package_updated) for row in baseline["packages"]
+    ]
+    current["audit"].extend(
+        (100 + index, 7, 101, row[0], row[3], 1, 0, 1, audit_created, audit_created)
+        for index, row in enumerate(current["packages"])
+    )
+    baseline_digest = {name: rebuild_database.digest_records(rows) for name, rows in baseline.items()}
+    narrow_digest = reconciliation_digests_from_baseline(baseline)
+    reconciliation_hash = combined_capacity_hash(narrow_digest)
+    full_hash = canonical_sha256(baseline_digest)
+    counts = (1, len(rebuild_database.PSY), 1, 1)
+    snapshot_json = json.dumps(baseline, separators=(",", ":"), default=str)
+    stored_row = (reconciliation_hash, full_hash, *counts, snapshot_json)
+    projection_rows = {
+        query: baseline[name] for name, query in CAPACITY_BASELINE_PROJECTIONS.items()
+    }
+    projection_rows.update(
+        {query: [tuple(row[index] for index in indexes) for row in baseline[name]]
+         for name, query in CAPACITY_RECONCILIATION_PROJECTIONS.items()
+         for indexes in [
+             {"capacity": (0, 1), "packages": (0, 1, 2, 3, 4, 5, 6), "logs": None, "archives": None}[name]
+         ]
+         if indexes is not None}
+    )
+    projection_rows[CAPACITY_RECONCILIATION_PROJECTIONS["logs"]] = baseline["audit"]
+    projection_rows[CAPACITY_RECONCILIATION_PROJECTIONS["archives"]] = baseline["archives"]
+    current_projection_rows = {
+        query: current[name] for name, query in CAPACITY_BASELINE_PROJECTIONS.items()
+    }
+    current_projection_rows.update(
+        {
+            CAPACITY_RECONCILIATION_PROJECTIONS["capacity"]: [(row[0], row[1]) for row in current["capacity"]],
+            CAPACITY_RECONCILIATION_PROJECTIONS["packages"]: [tuple(row[:7]) for row in current["packages"]],
+            CAPACITY_RECONCILIATION_PROJECTIONS["logs"]: current["audit"],
+            CAPACITY_RECONCILIATION_PROJECTIONS["archives"]: current["archives"],
+        }
+    )
+
+    class FakeCursor:
+        def __init__(self, state):
+            self.state = state
+            self.rows = []
+
+        def execute(self, sql, *_params):
+            normalized = " ".join(sql.casefold().split())
+            if "from sys.columns c" in normalized:
+                self.rows = [
+                    ("baseline_id", "tinyint", 1, False),
+                    ("pregrant_capacity_hash", "char", 64, False),
+                    ("snapshot_sha256", "char", 64, False),
+                    ("capacity_rows", "bigint", 8, False),
+                    ("package_rows", "bigint", 8, False),
+                    ("audit_rows", "bigint", 8, False),
+                    ("capacity_archive_rows", "bigint", 8, False),
+                    ("snapshot_json", "nvarchar", -1, False),
+                ]
+            elif "from sys.check_constraints" in normalized:
+                self.rows = [("([baseline_id]=(1))", False, False)]
+            elif "from sys.key_constraints" in normalized:
+                self.rows = [("baseline_id", False)]
+            elif "from dbo.rebuild_capacity_baseline where baseline_id=1" in normalized:
+                self.rows = [stored_row]
+            elif normalized.startswith("select capacity_after_hash from dbo.account_reconciliation_evidence"):
+                self.rows = [(reconciliation_hash,)]
+            elif sql in current_projection_rows:
+                self.rows = list(current_projection_rows[sql])
+            elif sql in projection_rows:
+                self.rows = list(projection_rows[sql])
+            elif normalized.startswith("select user_id,role from dbo.users"):
+                self.rows = [(7, "ins")]
+            elif normalized.startswith("select u.user_id,u.role,p.package_name"):
+                self.rows = [
+                    (7, "ins", row[3], row[0], row[1], 7, row[4], row[5], row[6])
+                    for row in current["packages"]
+                ]
+            elif normalized.startswith("select l.user_id,l.package_name,l.capacity_id"):
+                self.rows = [
+                    (row[1], row[4], row[2], row[3], row[5], row[6], row[7])
+                    for row in current["audit"] if row[4] in rebuild_database.PSY and row[7] == 1
+                ]
+            else:
+                raise AssertionError(f"Unexpected fake SQL: {sql}")
+            return self
+
+        def fetchall(self):
+            return list(self.rows)
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
+
+        def fetchmany(self, _size):
+            rows, self.rows = self.rows, []
+            return rows
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        def __init__(self, state):
+            self.state = state
+
+        def cursor(self):
+            return FakeCursor(self.state)
+
+    conn = FakeConnection(current)
+    monkeypatch.setattr(rebuild_database, "markers", lambda _cursor: rebuild_database.post_grant_checkpoint_markers())
+    monkeypatch.setattr(
+        rebuild_database,
+        "legacy_duplicate_snapshot",
+        lambda _cursor: {
+            "phone_groups": rebuild_database.EXPECTED_PHONE_GROUPS,
+            "setting_groups": {rebuild_database.EXPECTED_SETTING_GROUP},
+        },
+    )
+    monkeypatch.setattr(rebuild_database, "validate_post_account_inventory", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(rebuild_database, "exists", lambda _cursor, table: table == rebuild_database.CAPACITY_EVIDENCE_TABLE)
+    monkeypatch.setattr(rebuild_database, "scalar", lambda _cursor, _sql, *_args: 0)
+
+    verified = rebuild_database.verify_capacity_baseline(conn, require_live_pregrant=False)
+    assert set(verified["snapshot"]) == {"capacity", "packages", "audit", "archives"}
+    assert isinstance(verified["snapshot"]["capacity"][0][2], str)
+    report = rebuild_database.diagnose_post_grant_checkpoint(conn, compatibility_enabled=True)
+    assert report["status"] == "POST_GRANT_RECOVERY_VALIDATED_NO_WRITES"
+    assert report["writes_performed"] is False
+    output = capsys.readouterr().out
+    assert '"snapshot":' not in output
+    assert '"capacity":' not in output
+
+    current["packages"][0] = (*current["packages"][0][:4], 2, 0, 2, current["packages"][0][7], package_updated)
+    current_projection_rows[CAPACITY_RECONCILIATION_PROJECTIONS["packages"]] = [
+        tuple(row[:7]) for row in current["packages"]
+    ]
+    with pytest.raises(RuntimeError, match="exact migration delta"):
+        rebuild_database.diagnose_post_grant_checkpoint(conn, compatibility_enabled=True)
 
 
 def test_purchase_migration_stops_on_duplicate_entitlements_without_deleting():

@@ -1458,8 +1458,12 @@ def verify_capacity_baseline(conn, *, require_live_pregrant=True):
             and combined_capacity_hash(baseline_narrow_digests) == str(account_hash[0]).strip().casefold(),
             "Pre-grant baseline no longer matches committed account reconciliation evidence.",
         )
-        return {"counts": counts, "reconciliation_sha256": str(stored[0]).strip().casefold(),
-                "snapshot_sha256": str(stored[1]).strip().casefold()}
+        return {
+            "counts": counts,
+            "reconciliation_sha256": str(stored[0]).strip().casefold(),
+            "snapshot_sha256": str(stored[1]).strip().casefold(),
+            "snapshot": stored_rows,
+        }
     finally:
         cur.close()
 
@@ -1826,7 +1830,7 @@ def validate_post_grant_capacity_delta(baseline, current, role_rows):
         "New capacity parents do not exactly cover purchaser users that lacked a pre-grant parent.",
     )
     require(
-        all(after_parents.get(key) == row for key, row in before_parents.items()),
+        all(_record_token(after_parents.get(key, ())) == _record_token(row) for key, row in before_parents.items()),
         "A pre-existing capacity parent was deleted or changed by the grant migrations.",
     )
     require(
@@ -1872,7 +1876,7 @@ def validate_post_grant_capacity_delta(baseline, current, role_rows):
                 and int(before[1]) == int(after[1])
                 and int(before[2]) == int(after[2])
                 and str(before[3]) == str(after[3])
-                and before[7] == after[7],
+                and _record_token((before[7],)) == _record_token((after[7],)),
                 f"Existing granted package identity or creation timestamp changed: {key}.",
             )
             require(
@@ -1909,7 +1913,8 @@ def validate_post_grant_capacity_delta(baseline, current, role_rows):
     before_logs_by_id = keyed(baseline_logs, lambda row: int(row[0]), "pre-grant audit log")
     after_logs_by_id = keyed(current_logs, lambda row: int(row[0]), "post-grant audit log")
     require(
-        all(after_logs_by_id.get(log_id) == row for log_id, row in before_logs_by_id.items()),
+        all(_record_token(after_logs_by_id.get(log_id, ())) == _record_token(row)
+            for log_id, row in before_logs_by_id.items()),
         "Historical capacity audit rows were deleted or changed.",
     )
     new_logs = [row for log_id, row in after_logs_by_id.items() if log_id not in before_logs_by_id]
@@ -2284,11 +2289,19 @@ def continue_after_account_reconciliation(args, conn, *, grants_already_applied=
 def generated_sql_syntax_batches(compatibility_enabled):
     from helper.db.migrate_quiz_answers import BATCH_SQL, DATE_CHECK_SQL, VERIFY_BATCH_SQL
 
+    def literalize_diagnostic_json(sql, expected):
+        token = "CAST(? AS nvarchar(max))"
+        require(sql.count(token) == expected, "SQL syntax diagnostic JSON placeholder count changed.")
+        # PARSEONLY over an ODBC parameterized RPC raised 8180. Parsing an
+        # equivalent Unicode JSON literal avoids RPC parameter metadata while
+        # leaving the real parameterized migration SQL untouched.
+        return sql.replace(token, "CAST(N'[]' AS nvarchar(max))")
+
     batches = [
         ("reviewed_setting_repair", reviewed_setting_repair_batch(compatibility_enabled), ()),
-        ("quiz_batch", BATCH_SQL, ("[]", "[]")),
-        ("quiz_verify_batch", VERIFY_BATCH_SQL, ("[]", "[]")),
-        ("quiz_date_check", DATE_CHECK_SQL, ("[]",)),
+        ("quiz_batch", literalize_diagnostic_json(BATCH_SQL, 2), ()),
+        ("quiz_verify_batch", literalize_diagnostic_json(VERIFY_BATCH_SQL, 2), ()),
+        ("quiz_date_check", literalize_diagnostic_json(DATE_CHECK_SQL, 1), ()),
         ("completion_marker", f"BEGIN TRANSACTION; INSERT dbo.schema_migrations(name) VALUES (N'{COMPLETE}'); COMMIT TRANSACTION;", ()),
     ]
 
