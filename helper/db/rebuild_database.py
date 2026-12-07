@@ -265,6 +265,7 @@ def repair_reviewed_setting(conn, compatibility_enabled):
     cur = conn.cursor()
     snapshot = legacy_duplicate_snapshot(cur)
     if SETTING_REPAIR in markers(cur):
+        verify_setting_old_repair_evidence(cur)
         require(not snapshot["setting_groups"], "Setting repair marker exists but duplicate setting keys remain.")
         expected = index_definition(cur, "setting", "ux_setting_user_package_quiz")
         require(
@@ -279,6 +280,7 @@ def repair_reviewed_setting(conn, compatibility_enabled):
         snapshot["setting_inventory"] = digest_records(snapshot["setting_rows"])
         validate_setting_repair_snapshot(snapshot)
         return snapshot
+    validate_setting_old_identity_exception(cur)
     if compatibility_enabled:
         validate_setting_repair_snapshot(snapshot)
     else:
@@ -294,6 +296,63 @@ def repair_reviewed_setting(conn, compatibility_enabled):
         "Duplicate settings remain after reviewed repair.",
     )
     return snapshot
+
+
+def validate_setting_old_identity_exception(cur):
+    """Permit only the reviewed historical identity column as a name-only hit."""
+    references = cur.execute(
+        """SELECT s.name,t.name,c.name FROM sys.columns c
+           JOIN sys.tables t ON t.object_id=c.object_id
+           JOIN sys.schemas s ON s.schema_id=t.schema_id
+           WHERE t.object_id<>OBJECT_ID(N'dbo.setting')
+             AND c.name IN (N'setting_id',N'settingId') ORDER BY s.name,t.name,c.name"""
+    ).fetchall()
+    normalized = {(str(schema).casefold(), str(table).casefold(), str(column).casefold())
+                  for schema, table, column in references}
+    historical = ("dbo", "setting_old", "setting_id")
+    require(
+        normalized - {historical} == set(),
+        "Unexpected possible setting_id references require manual dependency review.",
+    )
+    require(historical in normalized, "Reviewed dbo.setting_old.setting_id identity is missing.")
+    metadata = cur.execute(
+        """SELECT TYPE_NAME(c.user_type_id),c.is_nullable,ic.column_id,
+                  CASE WHEN EXISTS (
+                    SELECT 1 FROM sys.indexes i
+                    JOIN sys.index_columns ic2 ON ic2.object_id=i.object_id AND ic2.index_id=i.index_id
+                    JOIN sys.columns c2 ON c2.object_id=ic2.object_id AND c2.column_id=ic2.column_id
+                    WHERE i.object_id=c.object_id AND i.is_unique=1 AND i.is_disabled=0
+                      AND i.has_filter=0 AND ic2.key_ordinal=1 AND c2.name=N'setting_id'
+                      AND (SELECT COUNT(*) FROM sys.index_columns all_ic
+                           WHERE all_ic.object_id=i.object_id AND all_ic.index_id=i.index_id
+                             AND all_ic.key_ordinal>0)=1
+                  ) THEN 1 ELSE 0 END
+           FROM sys.columns c JOIN sys.tables t ON t.object_id=c.object_id
+           JOIN sys.schemas s ON s.schema_id=t.schema_id
+           LEFT JOIN sys.identity_columns ic ON ic.object_id=c.object_id AND ic.column_id=c.column_id
+           WHERE s.name=N'dbo' AND t.name=N'setting_old' AND c.name=N'setting_id'"""
+    ).fetchall()
+    require(
+        len(metadata) == 1
+        and str(metadata[0][0]).casefold() == "int"
+        and not bool(metadata[0][1])
+        and metadata[0][2] is not None
+        and bool(metadata[0][3]),
+        "dbo.setting_old.setting_id is not the reviewed NOT NULL int identity with a unique key.",
+    )
+    old_object = cur.execute("SELECT OBJECT_ID(N'dbo.setting_old',N'U')").fetchone()[0]
+    foreign_keys = cur.execute(
+        """SELECT COUNT_BIG(*) FROM sys.foreign_keys
+           WHERE parent_object_id=? OR referenced_object_id=?""",
+        old_object,
+        old_object,
+    ).fetchone()[0]
+    require(not int(foreign_keys), "dbo.setting_old has unexpected foreign-key dependencies.")
+    triggers = cur.execute(
+        "SELECT COUNT_BIG(*) FROM sys.triggers WHERE parent_id=?", old_object
+    ).fetchone()[0]
+    require(not int(triggers), "dbo.setting_old has unexpected triggers.")
+    return True
 
 
 def reviewed_setting_repair_batch(compatibility_enabled):
@@ -1051,6 +1110,33 @@ def verify_legacy_evidence(cur):
     return "PRODUCTION_READY_VERIFICATION"
 
 
+def verify_setting_old_repair_evidence(cur):
+    require(
+        exists(cur, "reviewed_setting_repair_evidence"),
+        "Historical setting preservation evidence table is missing.",
+    )
+    validate_setting_old_identity_exception(cur)
+    evidence = cur.execute(
+        "SELECT evidence_id,historical_rows,historical_sha256 "
+        "FROM dbo.reviewed_setting_repair_evidence ORDER BY evidence_id"
+    ).fetchall()
+    require(len(evidence) == 1, "Exactly one historical setting preservation record is required.")
+    evidence_id, expected_rows, expected_hash = evidence[0]
+    current_rows = int(cur.execute("SELECT COUNT_BIG(*) FROM dbo.setting_old").fetchone()[0])
+    current_json = cur.execute(
+        "SELECT * FROM dbo.setting_old ORDER BY setting_id FOR JSON PATH, INCLUDE_NULL_VALUES"
+    ).fetchone()[0]
+    current_hash = hashlib.sha256(str(current_json or "[]").encode("utf-16le")).hexdigest()
+    require(
+        int(evidence_id) == 1
+        and current_rows == int(expected_rows)
+        and current_hash == str(expected_hash).strip().casefold()
+        and re.fullmatch(r"[0-9a-f]{64}", str(expected_hash).strip().casefold()) is not None,
+        "Historical setting_old row count or content differs from committed repair evidence.",
+    )
+    return current_rows, current_hash
+
+
 def save_legacy_evidence(conn, snapshot, compatibility_enabled):
     cur = conn.cursor()
     try:
@@ -1543,6 +1629,8 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
         require_capacity_evidence = require_complete
     expected_markers = expected_migration_markers(require_complete=require_complete)
     require(markers(cur) == expected_markers, "Migration markers differ from the exact completed rebuild set.")
+    if SETTING_REPAIR in expected_markers:
+        verify_setting_old_repair_evidence(cur)
     from helper.db.account_reconciliation import verify_sql_reconciliation
 
     # Subsequent approved PSY grants and setting duplicate repair have their

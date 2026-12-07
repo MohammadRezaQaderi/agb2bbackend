@@ -13,6 +13,9 @@ DECLARE @AllowReviewedDuplicate bit = 0;
 DECLARE @Marker nvarchar(255) = N'2026_12_06_repair_reviewed_duplicate_setting';
 DECLARE @ArchivePreviewHash char(64);
 DECLARE @ArchivePayload nvarchar(max);
+DECLARE @HistoricalJson nvarchar(max);
+DECLARE @HistoricalRows bigint;
+DECLARE @HistoricalHash char(64);
 
 IF OBJECT_ID(N'dbo.schema_migrations', N'U') IS NULL
 BEGIN
@@ -21,6 +24,100 @@ END;
 
 BEGIN TRANSACTION;
 BEGIN TRY
+    IF OBJECT_ID(N'dbo.setting_old',N'U') IS NULL
+    BEGIN
+        ;THROW 51121, 'Reviewed historical dbo.setting_old table is missing.', 1;
+    END;
+    IF NOT EXISTS (
+        SELECT 1 FROM sys.columns c
+        JOIN sys.tables t ON t.object_id=c.object_id
+        JOIN sys.schemas s ON s.schema_id=t.schema_id
+        LEFT JOIN sys.identity_columns ic ON ic.object_id=c.object_id AND ic.column_id=c.column_id
+        WHERE s.name=N'dbo' AND t.name=N'setting_old' AND c.name=N'setting_id'
+          AND TYPE_NAME(c.user_type_id)=N'int' AND c.is_nullable=0 AND ic.column_id IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM sys.indexes i
+              JOIN sys.index_columns ix ON ix.object_id=i.object_id AND ix.index_id=i.index_id
+              JOIN sys.columns k ON k.object_id=ix.object_id AND k.column_id=ix.column_id
+              WHERE i.object_id=t.object_id AND i.is_unique=1 AND i.is_disabled=0 AND i.has_filter=0
+                AND ix.key_ordinal=1 AND k.name=N'setting_id'
+                AND (SELECT COUNT(*) FROM sys.index_columns all_ix
+                     WHERE all_ix.object_id=i.object_id AND all_ix.index_id=i.index_id
+                       AND all_ix.key_ordinal>0)=1
+          )
+    )
+    BEGIN
+        ;THROW 51122, 'Historical setting_old identity or unique-key semantics differ from reviewed schema.', 1;
+    END;
+    IF EXISTS (
+        SELECT 1 FROM sys.foreign_keys
+        WHERE parent_object_id=OBJECT_ID(N'dbo.setting_old')
+           OR referenced_object_id=OBJECT_ID(N'dbo.setting_old')
+    )
+    BEGIN
+        ;THROW 51123, 'Historical setting_old foreign-key dependencies require manual review.', 1;
+    END;
+    IF EXISTS (SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.setting_old'))
+    BEGIN
+        ;THROW 51124, 'Historical setting_old triggers require manual review.', 1;
+    END;
+    IF EXISTS (
+        SELECT 1 FROM sys.columns c JOIN sys.tables t ON t.object_id=c.object_id
+        JOIN sys.schemas s ON s.schema_id=t.schema_id
+        WHERE t.object_id<>OBJECT_ID(N'dbo.setting')
+          AND c.name IN (N'setting_id',N'settingId')
+          AND NOT (s.name=N'dbo' AND t.name=N'setting_old' AND c.name=N'setting_id')
+    )
+    BEGIN
+        ;THROW 51110, 'Unexpected possible setting_id references require manual dependency review.', 1;
+    END;
+
+    SELECT @HistoricalRows=COUNT_BIG(*) FROM dbo.setting_old WITH (TABLOCKX,HOLDLOCK);
+    SELECT @HistoricalJson=(SELECT * FROM dbo.setting_old ORDER BY setting_id FOR JSON PATH, INCLUDE_NULL_VALUES);
+    SET @HistoricalHash=CONVERT(char(64),HASHBYTES('SHA2_256',CONVERT(varbinary(max),COALESCE(@HistoricalJson,N'[]'))),2);
+
+    IF OBJECT_ID(N'dbo.reviewed_setting_repair_evidence',N'U') IS NULL
+    BEGIN
+        CREATE TABLE dbo.reviewed_setting_repair_evidence (
+            evidence_id tinyint NOT NULL CONSTRAINT PK_reviewed_setting_repair_evidence PRIMARY KEY,
+            historical_rows bigint NOT NULL,
+            historical_sha256 char(64) NOT NULL,
+            CONSTRAINT CK_reviewed_setting_repair_evidence_id CHECK (evidence_id=1),
+            CONSTRAINT CK_reviewed_setting_repair_evidence_rows CHECK (historical_rows>=0)
+        );
+    END;
+    IF (SELECT COUNT(*) FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence'))<>3
+       OR NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
+                      AND name=N'evidence_id' AND TYPE_NAME(user_type_id)=N'tinyint' AND is_nullable=0)
+       OR NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
+                      AND name=N'historical_rows' AND TYPE_NAME(user_type_id)=N'bigint' AND is_nullable=0)
+       OR NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
+                      AND name=N'historical_sha256' AND TYPE_NAME(user_type_id)=N'char' AND max_length=64 AND is_nullable=0)
+       OR NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence') AND type=N'PK')
+       OR (SELECT COUNT(*) FROM sys.check_constraints
+           WHERE parent_object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
+             AND is_disabled=0 AND is_not_trusted=0)<>2
+       OR (SELECT COUNT_BIG(*) FROM dbo.reviewed_setting_repair_evidence)>1
+    BEGIN
+        ;THROW 51125, 'Historical setting repair evidence schema or inventory differs from the required shape.', 1;
+    END;
+    IF EXISTS (SELECT 1 FROM dbo.reviewed_setting_repair_evidence WHERE evidence_id<>1)
+    BEGIN
+        ;THROW 51125, 'Historical setting repair evidence contains an unknown identity.', 1;
+    END;
+    IF EXISTS (SELECT 1 FROM dbo.reviewed_setting_repair_evidence)
+       AND NOT EXISTS (SELECT 1 FROM dbo.reviewed_setting_repair_evidence
+                       WHERE evidence_id=1 AND historical_rows=@HistoricalRows
+                         AND historical_sha256=@HistoricalHash)
+    BEGIN
+        ;THROW 51126, 'Historical setting_old rows differ from their committed preservation digest.', 1;
+    END;
+    IF EXISTS (SELECT 1 FROM dbo.reviewed_setting_repair_evidence)
+       AND NOT EXISTS (SELECT 1 FROM dbo.schema_migrations WHERE name=@Marker)
+    BEGIN
+        ;THROW 51130, 'Historical preservation evidence exists without its atomic setting repair marker.', 1;
+    END;
+
     DECLARE @DuplicateGroups bigint;
     SELECT @DuplicateGroups=COUNT_BIG(*) FROM (
         SELECT user_id,package_name,quiz_id FROM dbo.setting WITH (TABLOCKX,HOLDLOCK)
@@ -37,6 +134,10 @@ BEGIN TRY
 
     IF EXISTS (SELECT 1 FROM dbo.schema_migrations WHERE name=@Marker)
     BEGIN
+        IF NOT EXISTS (SELECT 1 FROM dbo.reviewed_setting_repair_evidence WHERE evidence_id=1)
+        BEGIN
+            ;THROW 51127, 'Setting repair marker exists without historical preservation evidence.', 1;
+        END;
         IF @DuplicateGroups <> 0
         BEGIN
             ;THROW 51103, 'Setting repair marker exists but duplicate keys remain.', 1;
@@ -92,14 +193,6 @@ BEGIN TRY
             ;THROW 51109, 'Setting triggers require manual side-effect review.', 1;
         END;
         IF EXISTS (
-            SELECT 1 FROM sys.columns c JOIN sys.tables t ON t.object_id=c.object_id
-            JOIN sys.schemas s ON s.schema_id=t.schema_id
-            WHERE t.object_id<>OBJECT_ID(N'dbo.setting') AND c.name IN (N'setting_id',N'settingId')
-        )
-        BEGIN
-            ;THROW 51110, 'Possible setting_id references require manual dependency review.', 1;
-        END;
-        IF EXISTS (
             SELECT 1 FROM sys.sql_expression_dependencies
             WHERE referenced_id=OBJECT_ID(N'dbo.setting') AND referencing_id<>OBJECT_ID(N'dbo.setting')
         )
@@ -150,6 +243,22 @@ BEGIN TRY
         IF @@ROWCOUNT <> 1
         BEGIN
             ;THROW 51112, 'Reviewed setting deletion did not remove exactly setting_id 1073.', 1;
+        END;
+    END;
+
+    SELECT @HistoricalJson=(SELECT * FROM dbo.setting_old ORDER BY setting_id FOR JSON PATH, INCLUDE_NULL_VALUES);
+    IF (SELECT COUNT_BIG(*) FROM dbo.setting_old)<>@HistoricalRows
+       OR CONVERT(char(64),HASHBYTES('SHA2_256',CONVERT(varbinary(max),COALESCE(@HistoricalJson,N'[]'))),2)<>@HistoricalHash
+    BEGIN
+        ;THROW 51128, 'Historical setting_old row count or content changed during repair.', 1;
+    END;
+    IF NOT EXISTS (SELECT 1 FROM dbo.reviewed_setting_repair_evidence WHERE evidence_id=1)
+    BEGIN
+        INSERT dbo.reviewed_setting_repair_evidence(evidence_id,historical_rows,historical_sha256)
+        VALUES (1,@HistoricalRows,@HistoricalHash);
+        IF @@ROWCOUNT<>1
+        BEGIN
+            ;THROW 51129, 'Historical setting preservation evidence did not insert exactly once.', 1;
         END;
     END;
 

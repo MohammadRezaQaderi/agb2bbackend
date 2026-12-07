@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
 from datetime import datetime
@@ -307,6 +308,104 @@ def test_setting_repair_sql_has_transactional_marker_and_dependency_guards():
     assert "CREATE UNIQUE INDEX ux_setting_user_package_quiz" in sql
     assert rebuild_database.SETTING_REPAIR in sql
     assert "IF @Apply = 0" in sql and "ROLLBACK TRANSACTION;" in sql
+    assert "setting_old" in sql and "@HistoricalRows" in sql and "@HistoricalHash" in sql
+    assert "FOR JSON PATH, INCLUDE_NULL_VALUES" in sql
+    assert "Historical setting_old row count or content changed during repair." in sql
+    assert "DELETE DBO.SETTING_OLD" not in sql.upper()
+
+
+class SettingOldCatalogCursor:
+    def __init__(self, *, references=None, metadata=None, foreign_keys=0, triggers=0):
+        self.references = references or [("dbo", "setting_old", "setting_id")]
+        self.metadata = metadata or [("int", False, 7, True)]
+        self.foreign_keys = foreign_keys
+        self.triggers = triggers
+
+    def execute(self, sql, *params):
+        normalized = " ".join(sql.casefold().split())
+        if "from sys.columns c" in normalized and "order by s.name,t.name,c.name" in normalized:
+            self.rows = self.references
+        elif "from sys.columns c" in normalized and "case when exists" in normalized:
+            self.rows = self.metadata
+        elif normalized.startswith("select object_id(n'dbo.setting_old'"):
+            self.rows = [(41,)]
+        elif "from sys.foreign_keys" in normalized:
+            assert params == (41, 41)
+            self.rows = [(self.foreign_keys,)]
+        elif "from sys.triggers" in normalized:
+            assert params == (41,)
+            self.rows = [(self.triggers,)]
+        else:
+            raise AssertionError(f"Unexpected SQL: {sql}")
+        return self
+
+    def fetchall(self):
+        return list(self.rows)
+
+    def fetchone(self):
+        return self.rows[0]
+
+
+def test_setting_old_historical_identity_exception_is_exact_and_schema_guarded():
+    assert rebuild_database.validate_setting_old_identity_exception(SettingOldCatalogCursor()) is True
+    with pytest.raises(RuntimeError, match="Unexpected possible setting_id references"):
+        rebuild_database.validate_setting_old_identity_exception(
+            SettingOldCatalogCursor(references=[("dbo", "setting_old", "setting_id"), ("dbo", "custom", "setting_id")])
+        )
+    with pytest.raises(RuntimeError, match="identity with a unique key"):
+        rebuild_database.validate_setting_old_identity_exception(
+            SettingOldCatalogCursor(metadata=[("bigint", False, 7, True)])
+        )
+    with pytest.raises(RuntimeError, match="foreign-key dependencies"):
+        rebuild_database.validate_setting_old_identity_exception(SettingOldCatalogCursor(foreign_keys=1))
+    with pytest.raises(RuntimeError, match="triggers"):
+        rebuild_database.validate_setting_old_identity_exception(SettingOldCatalogCursor(triggers=1))
+
+
+def test_final_verifier_rejects_changed_historical_setting_digest(monkeypatch):
+    historical_json = '[{"setting_id":1,"value":"unchanged"}]'
+    expected_hash = hashlib.sha256(historical_json.encode("utf-16le")).hexdigest()
+
+    class EvidenceCursor:
+        def __init__(self, current_json):
+            self.current_json = current_json
+
+        def execute(self, sql, *_params):
+            normalized = " ".join(sql.casefold().split())
+            if normalized.startswith("select evidence_id,historical_rows,historical_sha256"):
+                self.rows = [(1, 1, expected_hash)]
+            elif normalized.startswith("select count_big(*) from dbo.setting_old"):
+                self.rows = [(1,)]
+            elif "for json path, include_null_values" in normalized:
+                self.rows = [(self.current_json,)]
+            else:
+                raise AssertionError(f"Unexpected SQL: {sql}")
+            return self
+
+        def fetchall(self):
+            return list(self.rows)
+
+        def fetchone(self):
+            return self.rows[0]
+
+    class EvidenceConnection:
+        def __init__(self, current_hash):
+            self.cursor_value = EvidenceCursor(current_hash)
+
+        def cursor(self):
+            return self.cursor_value
+
+    # Catalog inspection is tested separately above; this verifies durable
+    # row-count/content comparison through the actual final verification helper.
+    monkeypatch.setattr(rebuild_database, "exists", lambda *_args: True)
+    monkeypatch.setattr(rebuild_database, "validate_setting_old_identity_exception", lambda _cur: True)
+    assert rebuild_database.verify_setting_old_repair_evidence(
+        EvidenceConnection(historical_json).cursor_value
+    ) == (1, expected_hash)
+    with pytest.raises(RuntimeError, match="differs from committed repair evidence"):
+        rebuild_database.verify_setting_old_repair_evidence(
+            EvidenceConnection('[{"setting_id":1,"value":"changed"}]').cursor_value
+        )
 
 
 def test_generated_setting_repair_batch_has_no_empty_else_and_exact_operator_substitutions():

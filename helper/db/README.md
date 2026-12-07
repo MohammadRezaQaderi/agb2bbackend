@@ -126,12 +126,22 @@ invalidates the preview hash and requires a new preview and approval.
 
 For setting `(4768, AG, 3)`, runtime checks require IDs 1072 and 1073 and equal
 description, voice and editor_id values. The repair inspects incoming foreign
-keys, likely `setting_id` references, SQL dependencies and triggers; any possible
-dependency or changed content stops the transaction. If checks pass, it retains
-1072, deletes only 1073, adds the unique setting index and records an idempotent
-marker in the same transaction. The original two-row and retained-row evidence
-is stored only as private SHA-256 digests and row counts. No setting payload is
-copied into the evidence table.
+keys, likely `setting_id` references, SQL dependencies and triggers. The sole
+name-only column exception is `dbo.setting_old.setting_id`: the migration code
+uses this identity only to copy historical rows into `dbo.setting`, and the
+application has no active reference to the old table. The exception is accepted
+only while that column remains a non-null `int` identity with a single-column
+unique key and no foreign keys or triggers. Any other possible dependency or
+changed content stops the transaction. Before repair, the transaction hashes a
+deterministically ordered full-row JSON projection of `setting_old`; it checks
+the row count and digest again before commit and stores only that digest and
+count as durable evidence. Completed verification recomputes them. Historical
+rows are never updated, deleted, reassigned or dropped. If active setting checks
+pass, the repair retains 1072, archives and deletes only 1073, adds the unique
+setting index and records its idempotent marker in the same transaction. The
+original two-row and retained-row evidence is also stored only as private
+SHA-256 digests and row counts. No setting payload is copied into the evidence
+table.
 
 The legacy evidence also stores digests of the complete phone mapping and of
 all users' IDs, phone values, roles and credential values. Completed
