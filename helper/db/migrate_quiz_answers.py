@@ -281,9 +281,10 @@ def target_counts(cur):
 def verify_existing(cur, rows, batch_size):
     batch = []
     verified_attempts = verified_answers = 0
+    next_progress = 1000
 
     def check_batch():
-        nonlocal verified_attempts, verified_answers
+        nonlocal verified_attempts, verified_answers, next_progress
         if not batch:
             return
         cur.execute(VERIFY_BATCH_SQL, *payload(batch))
@@ -292,6 +293,12 @@ def verify_existing(cur, rows, batch_size):
         verified_attempts += len(batch)
         verified_answers += sum(len(group[2]) for group in batch)
         batch.clear()
+        while verified_attempts >= next_progress:
+            print(
+                f"VERIFY_PROGRESS attempts={next_progress} answers={verified_answers}",
+                flush=True,
+            )
+            next_progress += 1000
 
     for group in scan(rows):
         if not group[2]:

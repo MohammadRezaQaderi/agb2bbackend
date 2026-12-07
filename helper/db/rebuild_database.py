@@ -601,7 +601,7 @@ def purchase_column_manifest(sql):
         columns = {}
         for line in body.splitlines():
             match = re.match(
-                r"\s*\[([^]]+)\]\s+([A-Z]+)\b(?:\((MAX|\d+(?:,\s*\d+)?)\))?.*?\b(NOT NULL|NULL)\b",
+                r"\s*\[([^]]+)\]\s+([A-Z][A-Z0-9_]*)\b(?:\((MAX|\d+(?:,\s*\d+)?)\))?.*?\b(NOT NULL|NULL)\b",
                 line.strip(),
                 re.I,
             )
@@ -619,95 +619,278 @@ def purchase_column_manifest(sql):
 
 
 def verify_purchase_columns(cur, sql):
-    manifest = purchase_column_manifest(sql)
+    manifest, actual_inventory = purchase_table_column_inventory(cur, sql)
     require(set(manifest) == set(TABLES), "Purchase migration column manifest is incomplete.")
     for table, expected in manifest.items():
+        actual = actual_inventory[table]
+        missing = sorted(set(expected) - set(actual))
+        extra = sorted(set(actual) - set(expected))
+        incompatible = {
+            name: {"expected": expected[name], "actual": actual[name]}
+            for name in sorted(set(expected) & set(actual))
+            if expected[name] != actual[name]
+        }
+        require(
+            not missing and not extra and not incompatible,
+            f"Purchase table dbo.{table} column drift: missing={missing}, extra={extra}, incompatible={incompatible}",
+        )
+
+
+def purchase_table_column_inventory(cur, sql):
+    manifest = purchase_column_manifest(sql)
+    actual_inventory = {}
+    for table in sorted(manifest):
         rows = cur.execute(
-            """SELECT c.name, TYPE_NAME(c.user_type_id), c.max_length, c.precision, c.scale, c.is_nullable
-               FROM sys.columns c WHERE c.object_id=OBJECT_ID(?)""",
+            "SELECT c.name,TYPE_NAME(c.user_type_id),c.max_length,c.precision,c.scale,c.is_nullable "
+            "FROM sys.columns c WHERE c.object_id=OBJECT_ID(?)",
             "dbo." + table,
         ).fetchall()
-        actual = {}
-        for name, type_name, max_length, precision, scale, nullable in rows:
-            actual[str(name).casefold()] = physical_column_signature(type_name, max_length, precision, scale, nullable)
-        require(actual == expected, f"Purchase table dbo.{table} columns/types/nullability differ from migration DDL.")
+        actual_inventory[table] = {
+            str(name).casefold(): physical_column_signature(type_name, max_length, precision, scale, nullable)
+            for name, type_name, max_length, precision, scale, nullable in rows
+        }
+    return manifest, actual_inventory
 
 
 def purchase_constraint_manifest(sql):
     result = {}
-    normalized = lambda value: re.sub(r"[\[\]()]|\s+", "", value).casefold()
-    for name, child, parent, referenced in re.findall(
-        r"CONSTRAINT\s+\[([^]]+)\]\s+FOREIGN KEY\s*\(([^)]*)\)\s*REFERENCES\s+\[dbo\]\.\[([^]]+)\]\s*\(([^)]*)\)",
+    for table, body in re.findall(r"CREATE\s+TABLE\s+\[dbo\]\.\[([^]]+)\]\s*\((.*?)\n\);", sql, re.I | re.S):
+        for name, child, parent, referenced in re.findall(
+            r"CONSTRAINT\s+\[([^]]+)\]\s+FOREIGN KEY\s*\(([^)]*)\)\s*REFERENCES\s+\[dbo\]\.\[([^]]+)\]\s*\(([^)]*)\)",
+            body,
+            re.I | re.S,
+        ):
+            result[name] = (
+                "FOREIGN_KEY_CONSTRAINT",
+                table.casefold(),
+                tuple(value.casefold() for value in re.findall(r"\[([^]]+)\]", child)),
+                parent.casefold(),
+                tuple(value.casefold() for value in re.findall(r"\[([^]]+)\]", referenced)),
+            )
+        for name, columns in re.findall(
+            r"CONSTRAINT\s+\[([^]]+)\]\s+UNIQUE\s*\(([^)]*)\)", body, re.I | re.S
+        ):
+            result[name] = (
+                "UNIQUE_CONSTRAINT",
+                table.casefold(),
+                tuple(value.casefold() for value in re.findall(r"\[([^]]+)\]", columns)),
+            )
+        for match in re.finditer(r"CONSTRAINT\s+\[([^]]+)\]\s+CHECK\s*\(", body, re.I):
+            depth = 1
+            end = match.end()
+            while end < len(body) and depth:
+                if body[end] == "(":
+                    depth += 1
+                elif body[end] == ")":
+                    depth -= 1
+                end += 1
+            result[match.group(1)] = (
+                "CHECK_CONSTRAINT",
+                table.casefold(),
+                normalize_purchase_expression(body[match.end() : end - 1]),
+            )
+        for name, expression in re.findall(
+            r"CONSTRAINT\s+\[([^]]+)\]\s+DEFAULT\s+(.+?)(?:,\s*$)", body, re.I | re.M
+        ):
+            result[name] = (
+                "DEFAULT_CONSTRAINT",
+                table.casefold(),
+                normalize_purchase_expression(expression),
+            )
+    return result
+
+
+def normalize_purchase_expression(value):
+    normalized = re.sub(r"[\[\]]|\s+", "", str(value)).casefold()
+    membership = re.fullmatch(r"([a-z_][a-z0-9_]*)in\((.*)\)", normalized)
+    if membership:
+        values = re.findall(r"'(?:''|[^'])*'", membership.group(2))
+        return f"{membership.group(1)}in({','.join(sorted(values))})"
+    normalized = normalized.replace("(", "").replace(")", "")
+    disjunction = re.split(r"or(?=[a-z_][a-z0-9_]*=)", normalized)
+    if len(disjunction) > 1:
+        terms = [re.fullmatch(r"([a-z_][a-z0-9_]*)=('(?:''|[^'])*')", term) for term in disjunction]
+        if all(terms) and len({term.group(1) for term in terms}) == 1:
+            return f"{terms[0].group(1)}in({','.join(sorted(term.group(2) for term in terms))})"
+    return normalized
+
+
+def purchase_index_manifest(sql):
+    result = {}
+    for unique, name, table, columns, filter_expression in re.findall(
+        r"CREATE\s+(UNIQUE\s+)?INDEX\s+\[([^]]+)\]\s+ON\s+\[dbo\]\.\[([^]]+)\]\s*\(([^)]*)\)(?:\s+WHERE\s+([^;]+))?;",
         sql,
         re.I | re.S,
     ):
-        result[name] = (
-            "FOREIGN_KEY_CONSTRAINT",
-            tuple(re.findall(r"\[([^]]+)\]", child)),
-            parent.casefold(),
-            tuple(re.findall(r"\[([^]]+)\]", referenced)),
+        if table.casefold() not in TABLES:
+            continue
+        keys = tuple(
+            (column.casefold(), (direction or "ASC").casefold() == "desc")
+            for column, direction in re.findall(r"\[([^]]+)\](?:\s+(ASC|DESC))?", columns, re.I)
         )
-    for name, columns in re.findall(r"CONSTRAINT\s+\[([^]]+)\]\s+UNIQUE\s*\(([^)]*)\)", sql, re.I | re.S):
-        result[name] = ("UNIQUE_CONSTRAINT", tuple(re.findall(r"\[([^]]+)\]", columns)))
-    for match in re.finditer(r"CONSTRAINT\s+\[([^]]+)\]\s+CHECK\s*\(", sql, re.I):
-        depth = 1
-        end = match.end()
-        while end < len(sql) and depth:
-            if sql[end] == "(":
-                depth += 1
-            elif sql[end] == ")":
-                depth -= 1
-            end += 1
-        result[match.group(1)] = ("CHECK_CONSTRAINT", normalized(sql[match.end() : end - 1]))
-    for name in re.findall(r"CONSTRAINT\s+\[([^]]+)\]\s+DEFAULT\b", sql, re.I):
-        result[name] = ("DEFAULT_CONSTRAINT",)
+        result[name] = (table.casefold(), bool(unique), keys, normalize_purchase_expression(filter_expression or ""))
     return result
 
 
 def verify_purchase_constraints(cur, sql):
     manifest = purchase_constraint_manifest(sql)
+    expected_named = {
+        (expected[1], name.casefold(), expected[0]) for name, expected in manifest.items()
+    }
+    parent_ids = ",".join("OBJECT_ID(?)" for _ in TABLES)
+    actual_named = {
+        (str(table).casefold(), str(name).casefold(), str(type_desc))
+        for table, name, type_desc in cur.execute(
+            f"""SELECT OBJECT_NAME(parent_object_id),name,type_desc FROM sys.objects
+                WHERE parent_object_id IN ({parent_ids}) AND type IN ('F','UQ','C','D')""",
+            *["dbo." + table for table in TABLES],
+        ).fetchall()
+    }
+    require(
+        actual_named == expected_named,
+        f"Purchase constraint inventory differs: missing={sorted(expected_named - actual_named)}, "
+        f"extra={sorted(actual_named - expected_named)}",
+    )
     for name, expected in manifest.items():
-        actual = cur.execute("SELECT type_desc, parent_object_id FROM sys.objects WHERE name=?", name).fetchone()
-        require(
-            actual is not None and str(actual[0]) == expected[0],
-            f"Purchase constraint {name} has the wrong type or is missing.",
-        )
+        table = expected[1]
         if expected[0] == "FOREIGN_KEY_CONSTRAINT":
             rows = cur.execute(
-                """SELECT pc.name, OBJECT_NAME(fkc.referenced_object_id), rc.name, fkc.constraint_column_id
-                   FROM sys.foreign_key_columns fkc
+                """SELECT ps.name,pt.name,pc.name,rs.name,rt.name,rc.name,fkc.constraint_column_id,
+                          fk.is_disabled,fk.is_not_trusted,fk.delete_referential_action,
+                          fk.update_referential_action,fk.is_not_for_replication
+                   FROM sys.foreign_keys fk
+                   JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id=fk.object_id
+                   JOIN sys.tables pt ON pt.object_id=fkc.parent_object_id
+                   JOIN sys.schemas ps ON ps.schema_id=pt.schema_id
+                   JOIN sys.tables rt ON rt.object_id=fkc.referenced_object_id
+                   JOIN sys.schemas rs ON rs.schema_id=rt.schema_id
                    JOIN sys.columns pc ON pc.object_id=fkc.parent_object_id AND pc.column_id=fkc.parent_column_id
                    JOIN sys.columns rc ON rc.object_id=fkc.referenced_object_id AND rc.column_id=fkc.referenced_column_id
-                   WHERE fkc.constraint_object_id=OBJECT_ID(?) ORDER BY fkc.constraint_column_id""",
+                   WHERE fk.name=? AND fk.parent_object_id=OBJECT_ID(?) ORDER BY fkc.constraint_column_id""",
                 "dbo." + name,
+                "dbo." + table,
             ).fetchall()
             require(
-                tuple(str(row[0]).casefold() for row in rows) == tuple(value.casefold() for value in expected[1])
-                and tuple(str(row[1]).casefold() for row in rows) == (expected[2],) * len(rows)
-                and tuple(str(row[2]).casefold() for row in rows) == tuple(value.casefold() for value in expected[3]),
-                f"Purchase foreign key {name} differs from migration DDL.",
+                tuple((str(row[2]).casefold(), str(row[5]).casefold()) for row in rows)
+                == tuple(zip(expected[2], expected[4]))
+                and all(str(row[0]).casefold() == "dbo" and str(row[1]).casefold() == table for row in rows)
+                and all(str(row[3]).casefold() == "dbo" and str(row[4]).casefold() == expected[3] for row in rows)
+                and all(int(row[6]) == index for index, row in enumerate(rows, 1))
+                and all(not bool(row[7]) and not bool(row[8]) for row in rows)
+                and all(int(row[9]) == 0 and int(row[10]) == 0 and not bool(row[11]) for row in rows),
+                f"Purchase foreign key dbo.{table}.{name} has incorrect ownership, columns, target, order or trust.",
             )
         elif expected[0] == "UNIQUE_CONSTRAINT":
             rows = cur.execute(
-                """SELECT c.name, ic.key_ordinal FROM sys.key_constraints k
-                   JOIN sys.index_columns ic ON ic.object_id=k.parent_object_id AND ic.index_id=k.unique_index_id
+                """SELECT OBJECT_NAME(k.parent_object_id),c.name,ic.key_ordinal,i.is_unique,i.is_disabled,i.has_filter
+                   FROM sys.key_constraints k
+                   JOIN sys.indexes i ON i.object_id=k.parent_object_id AND i.index_id=k.unique_index_id
+                   JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id
                    JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
-                   WHERE k.name=? AND ic.key_ordinal>0 ORDER BY ic.key_ordinal""",
+                   WHERE k.name=? AND k.parent_object_id=OBJECT_ID(?) AND ic.key_ordinal>0 ORDER BY ic.key_ordinal""",
                 name,
+                "dbo." + table,
             ).fetchall()
             require(
-                tuple(str(row[0]).casefold() for row in rows) == tuple(value.casefold() for value in expected[1]),
-                f"Purchase unique constraint {name} has different key columns or order.",
+                tuple((str(row[1]).casefold(), int(row[2])) for row in rows)
+                == tuple((column, ordinal) for ordinal, column in enumerate(expected[2], 1))
+                and all(str(row[0]).casefold() == table and bool(row[3]) and not bool(row[4]) and not bool(row[5]) for row in rows),
+                f"Purchase unique constraint dbo.{table}.{name} has different ownership, keys, order or status.",
             )
         elif expected[0] == "CHECK_CONSTRAINT":
             actual_definition = cur.execute(
-                "SELECT definition FROM sys.check_constraints WHERE name=?", name
+                "SELECT OBJECT_NAME(parent_object_id),definition,is_disabled,is_not_trusted "
+                "FROM sys.check_constraints WHERE name=? AND parent_object_id=OBJECT_ID(?)",
+                name,
+                "dbo." + table,
             ).fetchone()
-            normalize = lambda value: re.sub(r"[\[\]()]|\s+", "", str(value)).casefold()
             require(
-                actual_definition is not None and normalize(actual_definition[0]) == expected[1],
-                f"Purchase check constraint {name} definition differs from migration DDL.",
+                actual_definition is not None
+                and str(actual_definition[0]).casefold() == table
+                and normalize_purchase_expression(actual_definition[1]) == expected[2]
+                and not bool(actual_definition[2])
+                and not bool(actual_definition[3]),
+                f"Purchase check constraint dbo.{table}.{name} definition, ownership or trust differs from migration DDL.",
             )
+        elif expected[0] == "DEFAULT_CONSTRAINT":
+            actual_default = cur.execute(
+                """SELECT OBJECT_NAME(d.parent_object_id),c.name,d.definition
+                   FROM sys.default_constraints d JOIN sys.columns c
+                     ON c.object_id=d.parent_object_id AND c.column_id=d.parent_column_id
+                   WHERE d.name=? AND d.parent_object_id=OBJECT_ID(?)""",
+                name,
+                "dbo." + table,
+            ).fetchone()
+            require(
+                actual_default is not None
+                and str(actual_default[0]).casefold() == table
+                and normalize_purchase_expression(actual_default[2]) == expected[2],
+                f"Purchase default dbo.{table}.{name} expression or ownership differs from migration DDL.",
+            )
+
+    primary = cur.execute(
+        f"""SELECT OBJECT_NAME(k.parent_object_id),c.name,ic.key_ordinal,i.is_unique,i.is_disabled
+            FROM sys.key_constraints k JOIN sys.indexes i
+              ON i.object_id=k.parent_object_id AND i.index_id=k.unique_index_id
+            JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id
+            JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
+            WHERE k.type='PK' AND k.parent_object_id IN ({parent_ids}) AND ic.key_ordinal>0
+            ORDER BY OBJECT_NAME(k.parent_object_id),ic.key_ordinal""",
+        *["dbo." + table for table in TABLES],
+    ).fetchall()
+    primary_by_table = {}
+    for table, column, ordinal, unique, disabled in primary:
+        primary_by_table.setdefault(str(table).casefold(), []).append(
+            (str(column).casefold(), int(ordinal), bool(unique), bool(disabled))
+        )
+    require(
+        primary_by_table == {table: [("id", 1, True, False)] for table in TABLES},
+        f"Purchase primary key inventory differs: {primary_by_table}",
+    )
+
+    index_manifest = purchase_index_manifest(sql)
+    actual_indexes = {
+        (str(table).casefold(), str(name).casefold())
+        for table, name in cur.execute(
+            f"""SELECT OBJECT_NAME(i.object_id),i.name FROM sys.indexes i
+                WHERE i.object_id IN ({parent_ids}) AND i.index_id>0
+                  AND NOT EXISTS (SELECT 1 FROM sys.key_constraints k
+                                  WHERE k.parent_object_id=i.object_id AND k.unique_index_id=i.index_id)""",
+            *["dbo." + table for table in TABLES],
+        ).fetchall()
+    }
+    expected_indexes = {(value[0], name.casefold()) for name, value in index_manifest.items()}
+    require(
+        actual_indexes == expected_indexes,
+        f"Purchase index inventory differs: missing={sorted(expected_indexes - actual_indexes)}, "
+        f"extra={sorted(actual_indexes - expected_indexes)}",
+    )
+    for name, (table, unique, expected_keys, expected_filter) in index_manifest.items():
+        rows = cur.execute(
+            """SELECT i.is_unique,i.is_disabled,i.has_filter,i.filter_definition,c.name,ic.key_ordinal,
+                      ic.is_included_column,ic.is_descending_key
+               FROM sys.indexes i LEFT JOIN sys.index_columns ic
+                 ON ic.object_id=i.object_id AND ic.index_id=i.index_id
+               LEFT JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
+               WHERE i.object_id=OBJECT_ID(?) AND i.name=? ORDER BY ic.index_column_id""",
+            "dbo." + table,
+            name,
+        ).fetchall()
+        actual_keys = tuple(
+            (str(row[4]).casefold(), bool(row[7])) for row in rows if int(row[5] or 0) > 0
+        )
+        actual_included = any(bool(row[6]) for row in rows)
+        actual_filter = normalize_purchase_expression(rows[0][3] or "") if rows else None
+        require(
+            rows
+            and bool(rows[0][0]) == unique
+            and not bool(rows[0][1])
+            and bool(rows[0][2]) == bool(expected_filter)
+            and actual_filter == expected_filter
+            and actual_keys == expected_keys
+            and not actual_included,
+            f"Purchase index dbo.{table}.{name} differs in uniqueness, status, filter, key order/direction or includes.",
+        )
 
 
 LEGACY_SCHEMA_EXCEPTIONS = {
@@ -1103,7 +1286,7 @@ def validate_legacy_post_migration_snapshot(cur, snapshot, compatibility_enabled
     )
 
 
-def verify_legacy_evidence(cur):
+def verify_legacy_evidence(cur, *, require_row=True):
     require(exists(cur, LEGACY_EVIDENCE_TABLE), "Durable legacy exception evidence is missing.")
     columns = {
         str(name).casefold(): (str(type_name).casefold(), int(max_length), bool(nullable))
@@ -1135,6 +1318,13 @@ def verify_legacy_evidence(cur):
             pk_enabled=bool(primary) and not any(bool(item[1]) for item in primary),
         ),
         "Durable legacy evidence table schema differs from the expected private digest inventory.",
+    )
+    if not require_row:
+        return None
+    require(
+        int(scalar(cur, f"SELECT COUNT_BIG(*) FROM dbo.{LEGACY_EVIDENCE_TABLE}")) == 1
+        and int(scalar(cur, f"SELECT COUNT_BIG(*) FROM dbo.{LEGACY_EVIDENCE_TABLE} WHERE evidence_id=1")) == 1,
+        "Durable legacy evidence must contain exactly the single reviewed evidence_id=1 row.",
     )
     row = cur.execute(
         "SELECT compatibility_mode,phone_group_count,phone_account_count,phone_rows,phone_hash,"
@@ -1229,9 +1419,7 @@ def save_legacy_evidence(conn, snapshot, compatibility_enabled):
     try:
         cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
         cur.execute("BEGIN TRANSACTION")
-        existing = cur.execute(
-            "SELECT COUNT_BIG(*) FROM dbo.rebuild_legacy_evidence WHERE evidence_id=1"
-        ).fetchone()[0]
+        existing = cur.execute("SELECT COUNT_BIG(*) FROM dbo.rebuild_legacy_evidence").fetchone()[0]
         if existing:
             require(bool(verify_legacy_evidence(cur)), "Existing durable legacy evidence failed verification.")
             cur.execute("COMMIT TRANSACTION")
@@ -1366,7 +1554,7 @@ def validate_legacy_evidence_schema(
     )
 
 
-def verify_capacity_evidence(cur):
+def verify_capacity_evidence(cur, *, require_row=True):
     require(exists(cur, CAPACITY_EVIDENCE_TABLE), "Durable capacity rebuild evidence is missing.")
     columns = {
         str(name).casefold(): (str(type_name).casefold(), int(max_length), bool(nullable))
@@ -1399,6 +1587,13 @@ def verify_capacity_evidence(cur):
         ),
         "Durable capacity evidence table schema differs from the expected private digest inventory.",
     )
+    if not require_row:
+        return None
+    require(
+        int(scalar(cur, f"SELECT COUNT_BIG(*) FROM dbo.{CAPACITY_EVIDENCE_TABLE}")) == 1
+        and int(scalar(cur, f"SELECT COUNT_BIG(*) FROM dbo.{CAPACITY_EVIDENCE_TABLE} WHERE evidence_id=1")) == 1,
+        "Durable capacity evidence must contain exactly the single reviewed evidence_id=1 row.",
+    )
     stored_rows = cur.execute(
         """SELECT capacity_rows,capacity_hash,package_rows,package_hash,audit_rows,audit_hash,
                   ins_ocon_grant_rows,ins_ocon_grant_hash,sch_grant_rows,sch_grant_hash
@@ -1423,9 +1618,7 @@ def save_capacity_evidence(conn):
     try:
         cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
         cur.execute("BEGIN TRANSACTION")
-        existing = cur.execute(
-            "SELECT COUNT_BIG(*) FROM dbo.rebuild_capacity_evidence WHERE evidence_id=1"
-        ).fetchone()[0]
+        existing = cur.execute("SELECT COUNT_BIG(*) FROM dbo.rebuild_capacity_evidence").fetchone()[0]
         if existing:
             verify_capacity_evidence(cur)
             cur.execute("COMMIT TRANSACTION")
@@ -1853,6 +2046,175 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
     )
 
 
+def rebuild_legacy_snapshot_after_setting_repair(cur, compatibility_enabled):
+    from helper.db.account_reconciliation import verify_sql_reconciliation
+
+    verify_sql_reconciliation(cur, verify_capacity=False, verify_settings=False)
+    snapshot = legacy_duplicate_snapshot(cur)
+    validate_post_account_inventory(
+        snapshot["phone_groups"],
+        {EXPECTED_SETTING_GROUP} if compatibility_enabled else snapshot["setting_groups"],
+        compatibility_enabled=compatibility_enabled,
+    )
+    settings_after_hash = cur.execute(
+        "SELECT settings_after_hash,preview_sha256 FROM dbo.account_reconciliation_evidence WHERE evidence_id=1"
+    ).fetchone()
+    require(settings_after_hash is not None, "Committed account reconciliation setting evidence is missing.")
+    if compatibility_enabled:
+        archived_preview = cur.execute(
+            """SELECT preview_sha256 FROM dbo.account_reconciliation_archive
+               WHERE source_table=N'setting' AND source_key=N'1073'
+                 AND record_type=N'reviewed_setting_duplicate' ORDER BY archive_id"""
+        ).fetchall()
+        require(
+            len(archived_preview) == 1
+            and str(archived_preview[0][0]).strip().casefold() == str(settings_after_hash[1]).strip().casefold(),
+            "Archived setting 1073 is not bound to committed account reconciliation evidence.",
+        )
+        survivor, archived = reviewed_setting_archive_rows(cur)
+        current_survivor = next(
+            (row for row in snapshot["setting_rows"] if int(row[0]) == 1072), None
+        )
+        require(
+            current_survivor is not None
+            and int(archived[0]) == 1073
+            and digest_records([tuple(current_survivor)]) == digest_records([tuple(survivor)]),
+            "Active setting 1072 or its archived duplicate differs from reviewed source evidence.",
+        )
+        require(
+            not any(int(row[0]) == 1073 for row in snapshot["setting_rows"]),
+            "Archived setting 1073 is still active.",
+        )
+        snapshot["setting_rows"] = sorted(snapshot["setting_rows"] + [archived], key=lambda row: int(row[0]))
+        snapshot["setting_groups"] = {EXPECTED_SETTING_GROUP}
+    reconstructed_settings = digest_records(snapshot["setting_rows"])
+    require(
+        reconstructed_settings[1] == str(settings_after_hash[0]).strip().casefold(),
+        "Reconstructed pre-repair setting inventory differs from committed account reconciliation evidence.",
+    )
+    snapshot["setting_inventory"] = reconstructed_settings
+    validate_setting_repair_snapshot(snapshot) if compatibility_enabled else None
+    validate_legacy_post_migration_snapshot(cur, snapshot, compatibility_enabled)
+    return snapshot
+
+
+def validate_post_backfill_state(args, conn):
+    current = markers(conn.cursor())
+    require(
+        current == expected_migration_markers(require_complete=False),
+        "Post-backfill finalization requires the exact pre-completion migration marker inventory.",
+    )
+    require(args.legacy_rehearsal_compatibility, "Post-backfill continuation requires reviewed rehearsal compatibility mode.")
+    counts = quiz_plan(conn.cursor())
+    supplied = (args.expected_attempts, args.expected_answers, args.expected_skipped, args.expected_duplicates)
+    require(supplied == counts, "Finalization requires the approved exact quiz inventory counts.")
+    from helper.db.account_reconciliation import verify_sql_reconciliation
+
+    verify_sql_reconciliation(conn.cursor(), verify_capacity=False, verify_settings=False)
+    baseline = verify_capacity_baseline(conn, require_live_pregrant=False)
+    grant_inventory, capacity_delta = verify_post_grant_capacity_state(conn.cursor(), baseline["snapshot"])
+    legacy_snapshot = rebuild_legacy_snapshot_after_setting_repair(
+        conn.cursor(), args.legacy_rehearsal_compatibility
+    )
+    verify_setting_old_repair_evidence(conn.cursor())
+    evidence_cursor = conn.cursor()
+    require(
+        exists(evidence_cursor, CAPACITY_EVIDENCE_TABLE) and exists(evidence_cursor, LEGACY_EVIDENCE_TABLE),
+        "Expected migration-internal evidence tables are missing at the post-backfill checkpoint.",
+    )
+    capacity_evidence_count = int(scalar(evidence_cursor, f"SELECT COUNT_BIG(*) FROM dbo.{CAPACITY_EVIDENCE_TABLE}"))
+    legacy_evidence_count = int(scalar(evidence_cursor, f"SELECT COUNT_BIG(*) FROM dbo.{LEGACY_EVIDENCE_TABLE}"))
+    verify_capacity_evidence(evidence_cursor, require_row=bool(capacity_evidence_count))
+    verify_legacy_evidence(evidence_cursor, require_row=bool(legacy_evidence_count))
+    verify(
+        conn,
+        counts,
+        require_complete=False,
+        require_capacity_evidence=False,
+        legacy_snapshot={"compatibility_enabled": True, "snapshot": legacy_snapshot},
+    )
+    return {
+        "counts": counts,
+        "legacy_snapshot": legacy_snapshot,
+        "baseline": {key: value for key, value in baseline.items() if key != "snapshot"},
+        "grant_inventory": grant_inventory,
+        "capacity_delta": capacity_delta,
+    }
+
+
+def diagnose_post_backfill(args, conn):
+    state = validate_post_backfill_state(args, conn)
+    run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(state["counts"]))
+    report = {
+        "status": "POST_BACKFILL_FINALIZATION_VALIDATED_NO_WRITES",
+        "markers": sorted(expected_migration_markers(require_complete=False)),
+        "quiz_counts": state["counts"],
+        "baseline": state["baseline"],
+        "grant_inventory": state["grant_inventory"],
+        "capacity_delta": state["capacity_delta"],
+        "writes_performed": False,
+    }
+    print(json.dumps(report, sort_keys=True), flush=True)
+    return report
+
+
+def finalize_post_backfill(args, conn):
+    state = validate_post_backfill_state(args, conn)
+    counts = state["counts"]
+    legacy_snapshot = state["legacy_snapshot"]
+    run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
+    save_capacity_evidence(conn)
+    save_legacy_evidence(conn, legacy_snapshot, args.legacy_rehearsal_compatibility)
+
+    independent = connect(args.expected_server)
+    try:
+        require(
+            markers(independent.cursor()) == expected_migration_markers(require_complete=False),
+            "Migration markers changed before evidence verification.",
+        )
+        verify(
+            independent,
+            counts,
+            require_complete=False,
+            require_capacity_evidence=True,
+            legacy_snapshot={"compatibility_enabled": True, "snapshot": legacy_snapshot},
+        )
+    finally:
+        independent.close()
+
+    commit_error = None
+    writer = connect(args.expected_server)
+    try:
+        require(
+            markers(writer.cursor()) == expected_migration_markers(require_complete=False),
+            "Completion marker commit requires the exact pre-completion marker inventory.",
+        )
+        execute_batch(
+            writer,
+            f"BEGIN TRANSACTION; INSERT dbo.schema_migrations(name) VALUES (N'{COMPLETE}'); COMMIT TRANSACTION;",
+        )
+    except BaseException as exc:
+        commit_error = exc
+    finally:
+        writer.close()
+
+    final_conn = connect(args.expected_server)
+    try:
+        verify(final_conn, counts)
+    except BaseException as verify_error:
+        if commit_error is not None:
+            raise RuntimeError(
+                "Post-backfill completion marker outcome is uncertain; independent verification failed. "
+                "Do not rerun grants, repairs, DDL, or quiz backfill."
+            ) from commit_error
+        raise verify_error
+    finally:
+        final_conn.close()
+    if commit_error is not None:
+        print("REBUILD_COMPLETION_COMMIT_CONFIRMED_BY_FRESH_CONNECTION", flush=True)
+    print("POST_BACKFILL_FINALIZATION_PASS; no prior migrations or quiz backfill were run.", flush=True)
+
+
 def expected_migration_markers(*, require_complete=True):
     required = set(
         LIVE_MARKERS + GRANTS + (REPAIR, SETTING_REPAIR, PRODUCT, PAYMENT, STARTED, PREPARED, ACCOUNT_RECONCILIATION)
@@ -1886,6 +2248,8 @@ def classify_rebuild_checkpoint(current):
         return "partial_grant_recovery_required"
     if current == post_grant_checkpoint_markers():
         return "post_grant_pre_setting"
+    if current == expected_migration_markers(require_complete=False):
+        return "post_backfill_pre_finalization"
     return "unknown_checkpoint"
 
 
@@ -2142,28 +2506,7 @@ def diagnose_post_grant_checkpoint(conn, *, compatibility_enabled):
         legacy["phone_groups"], legacy["setting_groups"], compatibility_enabled=compatibility_enabled
     )
     baseline_evidence = verify_capacity_baseline(conn, require_live_pregrant=False)
-    baseline = baseline_evidence["snapshot"]
-    current_rows, _narrow, _full = capacity_baseline_snapshot(cur)
-    role_rows = cur.execute("SELECT user_id,role FROM dbo.users WHERE role IN ('ins','sch','ocon') ORDER BY user_id").fetchall()
-    delta_inventory = validate_post_grant_capacity_delta(baseline, current_rows, role_rows)
-    values = ",".join("(?)" for _ in PSY)
-    package_rows = cur.execute(
-        f"""SELECT u.user_id,u.role,p.package_name,p.capacity_package_id,p.capacity_id,c.user_id,
-                   p.allowed,p.used,p.total_allowed
-            FROM dbo.users u CROSS JOIN (VALUES {values}) q(package_name)
-            LEFT JOIN dbo.capacity_package p ON p.user_id=u.user_id AND p.package_name=q.package_name
-            LEFT JOIN dbo.capacity c ON c.capacity_id=p.capacity_id
-            WHERE u.role IN ('ins','ocon','sch') ORDER BY u.user_id,q.package_name""",
-        *PSY,
-    ).fetchall()
-    grant_rows = cur.execute(
-        f"""SELECT l.user_id,l.package_name,l.capacity_id,l.capacity_package_id,l.allowed,l.used,l.[change]
-            FROM dbo.capacity_logs l
-            WHERE l.package_name IN ({','.join('?' for _ in PSY)})
-              AND l.[change]=1 ORDER BY l.user_id,l.package_name,l.id""",
-        *PSY,
-    ).fetchall()
-    grant_inventory = validate_grant_inventory(role_rows, package_rows, grant_rows)
+    grant_inventory, delta_inventory = verify_post_grant_capacity_state(cur, baseline_evidence["snapshot"])
     target_counts = (int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_attempt")),
                      int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer")))
     require(target_counts == (0, 0), "Post-grant checkpoint has nonempty quiz destinations; stage differs.")
@@ -2187,6 +2530,33 @@ def diagnose_post_grant_checkpoint(conn, *, compatibility_enabled):
     }
     print(json.dumps(report, sort_keys=True), flush=True)
     return report
+
+
+def verify_post_grant_capacity_state(cur, baseline):
+    current_rows, _narrow, _full = capacity_baseline_snapshot(cur)
+    role_rows = cur.execute(
+        "SELECT user_id,role FROM dbo.users WHERE role IN ('ins','sch','ocon') ORDER BY user_id"
+    ).fetchall()
+    delta_inventory = validate_post_grant_capacity_delta(baseline, current_rows, role_rows)
+    values = ",".join("(?)" for _ in PSY)
+    package_rows = cur.execute(
+        f"""SELECT u.user_id,u.role,p.package_name,p.capacity_package_id,p.capacity_id,c.user_id,
+                   p.allowed,p.used,p.total_allowed
+            FROM dbo.users u CROSS JOIN (VALUES {values}) q(package_name)
+            LEFT JOIN dbo.capacity_package p ON p.user_id=u.user_id AND p.package_name=q.package_name
+            LEFT JOIN dbo.capacity c ON c.capacity_id=p.capacity_id
+            WHERE u.role IN ('ins','ocon','sch') ORDER BY u.user_id,q.package_name""",
+        *PSY,
+    ).fetchall()
+    grant_rows = cur.execute(
+        f"""SELECT l.user_id,l.package_name,l.capacity_id,l.capacity_package_id,l.allowed,l.used,l.[change]
+            FROM dbo.capacity_logs l
+            WHERE l.package_name IN ({','.join('?' for _ in PSY)})
+              AND l.[change]=1 ORDER BY l.user_id,l.package_name,l.id""",
+        *PSY,
+    ).fetchall()
+    grant_inventory = validate_grant_inventory(role_rows, package_rows, grant_rows)
+    return grant_inventory, delta_inventory
 
 
 def diagnose_partial_grant_checkpoint(conn):
@@ -2561,6 +2931,8 @@ def main():
     modes.add_argument("--apply", action="store_true")
     modes.add_argument("--verify", action="store_true")
     modes.add_argument("--diagnose-post-grant", action="store_true")
+    modes.add_argument("--diagnose-post-backfill", action="store_true")
+    modes.add_argument("--finalize-post-backfill", action="store_true")
     modes.add_argument("--validate-sql-syntax", action="store_true")
     parser.add_argument(
         "--target-database", required=True, help="Must be the newly restored AGB2B_REHEARSAL_COPY target."
@@ -2580,6 +2952,21 @@ def main():
     try:
         cur = conn.cursor()
         current = markers(cur)
+        if args.diagnose_post_backfill:
+            diagnose_post_backfill(args, conn)
+            return
+        if args.finalize_post_backfill:
+            require(
+                args.legacy_rehearsal_compatibility,
+                "Post-backfill finalization requires reviewed rehearsal compatibility mode.",
+            )
+            require(args.confirm_offline_and_verified_backup, "Explicit offline/backup confirmation required.")
+            require(
+                classify_rebuild_checkpoint(current) == "post_backfill_pre_finalization",
+                "Finalization requires the exact post-backfill/pre-completion checkpoint.",
+            )
+            finalize_post_backfill(args, conn)
+            return
         if args.verify or COMPLETE in current:
             require(
                 current == expected_migration_markers(),

@@ -353,6 +353,29 @@ audit drift. Do not rerun account reconciliation or grant migrations. For any
 other interrupted checkpoint, stop and collect read-only diagnostics; do not
 remove markers or restore automatically.
 
+If the exact post-backfill/pre-finalization checkpoint is reached, do not use
+`--apply`. The product and purchase schemas, setting repair, and quiz rows are
+already committed. The following diagnostic validates the exact marker set,
+account reconciliation evidence, reconstructed setting inventory, historical
+`setting_old` digest, pre-grant baseline, grant delta, product/purchase schema,
+empty payment tables, quiz counts, and full quiz row integrity. Quiz verification
+prints `VERIFY_PROGRESS` every 1,000 verified attempts. Finalization repeats the
+checks, persists capacity and legacy evidence only if absent (and verifies it
+without overwriting if already present), then independently verifies that
+evidence before committing the completion marker.
+
+```bat
+python helper\db\rebuild_database.py --diagnose-post-backfill --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --expected-attempts 64881 --expected-answers 5084474 --expected-skipped 1 --expected-duplicates 30
+python helper\db\rebuild_database.py --finalize-post-backfill --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup --expected-attempts 64881 --expected-answers 5084474 --expected-skipped 1 --expected-duplicates 30
+python helper\db\rebuild_database.py --verify --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
+```
+
+For the reported checkpoint, the available verified backup is
+`AGB2B_REHEARSAL_V3_POSTBACKFILL_20261207.bak`. Confirm the backup and stop if
+the marker inventory differs. The finalization command invokes only read-only
+quiz verification; it does not rerun grants, account reconciliation, setting
+repair, product/purchase DDL, or quiz backfill.
+
 The purchase smoke uses mock payment evidence and rolls its transaction back.
 Capture the server/version query, all command output, marker inventory, and
 schema inventory in the rehearsal record. Durable `rehearsal_rebuild_started`,

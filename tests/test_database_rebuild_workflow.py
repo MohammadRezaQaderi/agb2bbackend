@@ -140,21 +140,116 @@ def test_purchase_schema_manifest_captures_types_and_nullability_from_canonical_
     sql = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
     manifest = rebuild_database.purchase_column_manifest(sql)
     assert set(manifest) == set(rebuild_database.TABLES)
+    assert {table: len(columns) for table, columns in manifest.items()} == {
+        "purchase_order": 16,
+        "purchase_order_item": 13,
+        "payment_attempt": 15,
+        "payment_verification": 13,
+        "capacity_allocation": 11,
+    }
+    assert {
+        table: sum(type_name == "datetime2" for type_name, _size, _nullable in columns.values())
+        for table, columns in manifest.items()
+    } == {
+        "purchase_order": 5,
+        "purchase_order_item": 2,
+        "payment_attempt": 4,
+        "payment_verification": 3,
+        "capacity_allocation": 2,
+    }
     assert manifest["payment_verification"]["verified"] == ("bit", None, False)
     assert manifest["payment_attempt"]["provider"] == ("varchar", "50", True)
     assert manifest["capacity_allocation"]["quantity"] == ("int", None, False)
     constraints = rebuild_database.purchase_constraint_manifest(sql)
     assert constraints["fk_payment_verification_attempt_order"] == (
         "FOREIGN_KEY_CONSTRAINT",
+        "payment_verification",
         ("order_id", "payment_attempt_id"),
         "payment_attempt",
         ("order_id", "id"),
     )
     assert constraints["uq_capacity_allocation_order_item"] == (
         "UNIQUE_CONSTRAINT",
+        "capacity_allocation",
         ("order_item_id",),
     )
-    assert constraints["ck_capacity_allocation_quantity_positive"] == ("CHECK_CONSTRAINT", "quantity>0")
+    assert constraints["ck_capacity_allocation_quantity_positive"] == (
+        "CHECK_CONSTRAINT",
+        "capacity_allocation",
+        "quantity>0",
+    )
+    assert constraints["df_purchase_order_created"] == (
+        "DEFAULT_CONSTRAINT",
+        "purchase_order",
+        "sysutcdatetime",
+    )
+    indexes = rebuild_database.purchase_index_manifest(sql)
+    assert indexes["ix_purchase_order_purchaser_created"] == (
+        "purchase_order",
+        False,
+        (("purchaser_user_id", False), ("created_time", True)),
+        "",
+    )
+    assert indexes["uq_payment_attempt_provider_payment"][1:] == (
+        True,
+        (("provider", False), ("provider_payment_id", False)),
+        "providerisnotnullandprovider_payment_idisnotnull",
+    )
+    assert rebuild_database.normalize_purchase_expression(
+        "([purchaser_role]='ins' OR [purchaser_role]='sch' OR [purchaser_role]='ocon')"
+    ) == rebuild_database.normalize_purchase_expression("[purchaser_role] IN ('ins','sch','ocon')")
+    assert rebuild_database.purchase_column_manifest(
+        "CREATE TABLE [dbo].[sample] (\n [at] DATETIME2(3) NOT NULL,\n [defaulted] DATETIME2 NULL\n);"
+    )["sample"] == {"at": ("datetime2", "3", False), "defaulted": ("datetime2", "7", True)}
+
+
+def test_purchase_column_verifier_reports_exact_missing_extra_and_type_drift():
+    sql = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
+    manifest = rebuild_database.purchase_column_manifest(sql)
+
+    class ColumnCursor:
+        def __init__(self, rows):
+            self.rows_by_table = rows
+
+        def execute(self, _sql, table):
+            self.rows = self.rows_by_table[table.removeprefix("dbo.")]
+            return self
+
+        def fetchall(self):
+            return list(self.rows)
+
+    def to_catalog_rows(columns):
+        rows = {}
+        for table, expected in columns.items():
+            table_rows = []
+            for name, (type_name, size, nullable) in expected.items():
+                if type_name in {"nvarchar", "nchar"}:
+                    length = -1 if size == "max" else int(size) * 2
+                elif type_name in {"varchar", "char", "varbinary"}:
+                    length = -1 if size == "max" else int(size)
+                elif type_name == "datetime2":
+                    length = 8
+                else:
+                    length = {"int": 4, "bigint": 8, "bit": 1}[type_name]
+                precision = 0
+                scale = int(size) if type_name == "datetime2" else 0
+                table_rows.append((name, type_name, length, precision, scale, nullable))
+            rows[table] = table_rows
+        return rows
+
+    correct = to_catalog_rows(manifest)
+    rebuild_database.verify_purchase_columns(ColumnCursor(correct), sql)
+    changed = {table: list(rows) for table, rows in correct.items()}
+    changed["purchase_order"] = [row for row in changed["purchase_order"] if row[0] != "paid_at"]
+    changed["purchase_order"].append(("unexpected_col", "int", 4, 10, 0, False))
+    with pytest.raises(RuntimeError, match=r"missing=\['paid_at'\].*extra=\['unexpected_col'\]"):
+        rebuild_database.verify_purchase_columns(ColumnCursor(changed), sql)
+    incompatible = {table: list(rows) for table, rows in correct.items()}
+    incompatible["purchase_order"] = [
+        (*row[:4], 6, *row[5:]) if row[0] == "paid_at" else row for row in incompatible["purchase_order"]
+    ]
+    with pytest.raises(RuntimeError, match="incompatible=.*paid_at"):
+        rebuild_database.verify_purchase_columns(ColumnCursor(incompatible), sql)
 
 
 def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exceptions():

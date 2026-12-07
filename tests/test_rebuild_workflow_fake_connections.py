@@ -518,3 +518,148 @@ def test_parseonly_validator_uses_separate_read_only_batch_and_checks_state(monk
         "SET PARSEONLY OFF"
     )
     assert not any(sql.lstrip().casefold().startswith(("insert", "update", "delete", "create", "alter")) for sql in statements)
+
+
+def test_post_backfill_finalization_resumes_exact_checkpoint_without_replaying_stages(monkeypatch, capsys):
+    state = set(rebuild.expected_migration_markers(require_complete=False))
+    events = []
+
+    class Connection:
+        def cursor(self):
+            return object()
+
+        def close(self):
+            events.append("connection-close")
+
+    monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
+    monkeypatch.setattr("sys.argv", [
+        "rebuild_database.py", "--finalize-post-backfill",
+        "--target-database", rebuild.TARGET,
+        "--expected-server", "offline-fake",
+        "--confirm-offline-and-verified-backup",
+        "--legacy-rehearsal-compatibility",
+        "--expected-attempts", "64881",
+        "--expected-answers", "5084474",
+        "--expected-skipped", "1",
+        "--expected-duplicates", "30",
+    ])
+    monkeypatch.setattr(rebuild, "connect", lambda _server: Connection())
+    monkeypatch.setattr(rebuild, "markers", lambda _cursor: set(state))
+    monkeypatch.setattr(
+        rebuild,
+        "validate_post_backfill_state",
+        lambda _args, _conn: events.append("preflight-verified") or {
+            "counts": (64881, 5084474, 1, 30),
+            "legacy_snapshot": {"phone_groups": rebuild.EXPECTED_PHONE_GROUPS},
+        },
+    )
+    monkeypatch.setattr(
+        rebuild,
+        "run_script",
+        lambda _server, name, *args: events.append(("subprocess", name, tuple(args))),
+    )
+    monkeypatch.setattr(rebuild, "save_capacity_evidence", lambda _conn: events.append("save-capacity-evidence"))
+    monkeypatch.setattr(
+        rebuild,
+        "save_legacy_evidence",
+        lambda _conn, _snapshot, _compat: events.append("save-legacy-evidence"),
+    )
+
+    def fake_verify(_conn, counts, *, require_complete=True, **_kwargs):
+        events.append(("independent-verify", require_complete, tuple(state)))
+        assert counts == (64881, 5084474, 1, 30)
+
+    monkeypatch.setattr(rebuild, "verify", fake_verify)
+
+    def fake_execute_batch(_conn, sql):
+        assert f"VALUES (N'{rebuild.COMPLETE}')" in sql
+        events.append("completion-marker-commit")
+        state.add(rebuild.COMPLETE)
+
+    monkeypatch.setattr(rebuild, "execute_batch", fake_execute_batch)
+
+    rebuild.main()
+
+    subprocess_stages = [event for event in events if isinstance(event, tuple) and event[0] == "subprocess"]
+    assert len(subprocess_stages) == 1
+    assert subprocess_stages[0][1:] == (
+        "migrate_quiz_answers.py",
+        ("--verify-only", "--expected-attempts", "64881", "--expected-answers", "5084474",
+         "--expected-skipped", "1", "--expected-duplicates", "30"),
+    )
+    assert events.index("preflight-verified") < events.index("save-capacity-evidence")
+    assert events.index("save-capacity-evidence") < events.index("save-legacy-evidence")
+    assert events.index("save-legacy-evidence") < events.index("completion-marker-commit")
+    assert state == rebuild.expected_migration_markers()
+    assert "POST_BACKFILL_FINALIZATION_PASS; no prior migrations or quiz backfill were run." in capsys.readouterr().out
+
+
+def test_post_backfill_diagnostic_is_read_only(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    stages = []
+    monkeypatch.setattr(
+        rebuild,
+        "validate_post_backfill_state",
+        lambda _args, _conn: {
+            "counts": (64881, 5084474, 1, 30),
+            "legacy_snapshot": {},
+            "baseline": {"snapshot_sha256": "a" * 64},
+            "grant_inventory": {"purchasers": 1982, "package_rows": 27748},
+            "capacity_delta": {"new_grant_audit_rows": 27748},
+        },
+    )
+    monkeypatch.setattr(
+        rebuild,
+        "run_script",
+        lambda _server, name, *args: stages.append((name, args)),
+    )
+    report = rebuild.diagnose_post_backfill(
+        SimpleNamespace(expected_server="offline-fake"),
+        object(),
+    )
+    assert report["status"] == "POST_BACKFILL_FINALIZATION_VALIDATED_NO_WRITES"
+    assert report["writes_performed"] is False
+    assert stages == [(
+        "migrate_quiz_answers.py",
+        ("--verify-only", "--expected-attempts", "64881", "--expected-answers", "5084474",
+         "--expected-skipped", "1", "--expected-duplicates", "30"),
+    )]
+    assert "POST_BACKFILL_FINALIZATION_VALIDATED_NO_WRITES" in capsys.readouterr().out
+
+
+def test_quiz_verify_only_reports_progress_each_thousand_attempts(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from helper.db import migrate_quiz_answers
+
+    groups = [
+        (
+            (index, "AG", index),
+            SimpleNamespace(
+                user_id=index,
+                quiz_id=index,
+                state="{}",
+                ins_id=None,
+                con_id=None,
+                created_time=None,
+                edited_time=None,
+            ),
+            {1: "answer"},
+            1,
+        )
+        for index in range(2100)
+    ]
+    monkeypatch.setattr(migrate_quiz_answers, "scan", lambda _rows: iter(groups))
+
+    class Cursor:
+        def execute(self, *_args):
+            return self
+
+        def nextset(self):
+            return False
+
+    verified = migrate_quiz_answers.verify_existing(Cursor(), object(), batch_size=100)
+    assert verified == (2100, 2100)
+    progress = [line for line in capsys.readouterr().out.splitlines() if line.startswith("VERIFY_PROGRESS")]
+    assert progress == ["VERIFY_PROGRESS attempts=1000 answers=1000", "VERIFY_PROGRESS attempts=2000 answers=2000"]
