@@ -88,15 +88,47 @@ BEGIN TRY
     END;
     IF (SELECT COUNT(*) FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence'))<>3
        OR NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
-                      AND name=N'evidence_id' AND TYPE_NAME(user_type_id)=N'tinyint' AND is_nullable=0)
+                      AND name=N'evidence_id' AND TYPE_NAME(user_type_id)=N'tinyint' AND is_nullable=0
+                      AND is_identity=0 AND is_computed=0 AND default_object_id=0)
        OR NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
-                      AND name=N'historical_rows' AND TYPE_NAME(user_type_id)=N'bigint' AND is_nullable=0)
+                      AND name=N'historical_rows' AND TYPE_NAME(user_type_id)=N'bigint' AND is_nullable=0
+                      AND is_identity=0 AND is_computed=0 AND default_object_id=0)
        OR NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
-                      AND name=N'historical_sha256' AND TYPE_NAME(user_type_id)=N'char' AND max_length=64 AND is_nullable=0)
-       OR NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence') AND type=N'PK')
+                      AND name=N'historical_sha256' AND TYPE_NAME(user_type_id)=N'char' AND max_length=64 AND is_nullable=0
+                      AND is_identity=0 AND is_computed=0 AND default_object_id=0)
+       OR NOT EXISTS (
+           SELECT 1 FROM sys.key_constraints k
+           JOIN sys.indexes i ON i.object_id=k.parent_object_id AND i.index_id=k.unique_index_id
+           JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id
+           JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
+           WHERE k.parent_object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
+             AND k.name=N'PK_reviewed_setting_repair_evidence' AND k.type=N'PK'
+             AND i.is_unique=1 AND i.is_disabled=0 AND c.name=N'evidence_id' AND ic.key_ordinal=1
+             AND (SELECT COUNT(*) FROM sys.index_columns all_ic
+                  WHERE all_ic.object_id=i.object_id AND all_ic.index_id=i.index_id
+                    AND all_ic.key_ordinal>0)=1
+       )
+       OR (SELECT COUNT(*) FROM sys.indexes
+           WHERE object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
+             AND index_id>0 AND is_hypothetical=0)<>1
        OR (SELECT COUNT(*) FROM sys.check_constraints
+           WHERE parent_object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence'))<>2
+       OR NOT EXISTS (
+           SELECT 1 FROM sys.check_constraints
            WHERE parent_object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
-             AND is_disabled=0 AND is_not_trusted=0)<>2
+             AND name=N'CK_reviewed_setting_repair_evidence_id' AND is_disabled=0 AND is_not_trusted=0
+             AND LOWER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(definition,N'[',N''),N']',N''),N'(',N''),N')',N''),N' ',N''))=N'evidence_id=1'
+       )
+       OR NOT EXISTS (
+           SELECT 1 FROM sys.check_constraints
+           WHERE parent_object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
+             AND name=N'CK_reviewed_setting_repair_evidence_rows' AND is_disabled=0 AND is_not_trusted=0
+             AND LOWER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(definition,N'[',N''),N']',N''),N'(',N''),N')',N''),N' ',N''))=N'historical_rows>=0'
+       )
+       OR EXISTS (SELECT 1 FROM sys.foreign_keys
+                  WHERE parent_object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence')
+                     OR referenced_object_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence'))
+       OR EXISTS (SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.reviewed_setting_repair_evidence'))
        OR (SELECT COUNT_BIG(*) FROM dbo.reviewed_setting_repair_evidence)>1
     BEGIN
         ;THROW 51125, 'Historical setting repair evidence schema or inventory differs from the required shape.', 1;

@@ -169,6 +169,7 @@ def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exce
         "rebuild_capacity_evidence",
         "rebuild_capacity_baseline",
         "rebuild_legacy_evidence",
+        "reviewed_setting_repair_evidence",
         "account_reconciliation_archive",
         "account_reconciliation_evidence",
     }
@@ -310,6 +311,10 @@ def test_setting_repair_sql_has_transactional_marker_and_dependency_guards():
     assert "IF @Apply = 0" in sql and "ROLLBACK TRANSACTION;" in sql
     assert "setting_old" in sql and "@HistoricalRows" in sql and "@HistoricalHash" in sql
     assert "FOR JSON PATH, INCLUDE_NULL_VALUES" in sql
+    assert "PK_reviewed_setting_repair_evidence" in sql
+    assert "CK_reviewed_setting_repair_evidence_id" in sql
+    assert "CK_reviewed_setting_repair_evidence_rows" in sql
+    assert "is_hypothetical=0)<>1" in sql
     assert "Historical setting_old row count or content changed during repair." in sql
     assert "DELETE DBO.SETTING_OLD" not in sql.upper()
 
@@ -363,7 +368,7 @@ def test_setting_old_historical_identity_exception_is_exact_and_schema_guarded()
 
 
 def test_final_verifier_rejects_changed_historical_setting_digest(monkeypatch):
-    historical_json = '[{"setting_id":1,"value":"unchanged"}]'
+    historical_json = '[{"setting_id":1,"value":"' + ("large-historical-value," * 10000) + '"}]'
     expected_hash = hashlib.sha256(historical_json.encode("utf-16le")).hexdigest()
 
     class EvidenceCursor:
@@ -374,10 +379,10 @@ def test_final_verifier_rejects_changed_historical_setting_digest(monkeypatch):
             normalized = " ".join(sql.casefold().split())
             if normalized.startswith("select evidence_id,historical_rows,historical_sha256"):
                 self.rows = [(1, 1, expected_hash)]
-            elif normalized.startswith("select count_big(*) from dbo.setting_old"):
-                self.rows = [(1,)]
-            elif "for json path, include_null_values" in normalized:
-                self.rows = [(self.current_json,)]
+            elif normalized.startswith("select count_big(*),") and "hashbytes" in normalized:
+                # The JSON is deliberately much larger than an ODBC JSON result
+                # chunk; production receives only this server-computed scalar.
+                self.rows = [(1, hashlib.sha256(self.current_json.encode("utf-16le")).hexdigest())]
             else:
                 raise AssertionError(f"Unexpected SQL: {sql}")
             return self
@@ -399,6 +404,7 @@ def test_final_verifier_rejects_changed_historical_setting_digest(monkeypatch):
     # row-count/content comparison through the actual final verification helper.
     monkeypatch.setattr(rebuild_database, "exists", lambda *_args: True)
     monkeypatch.setattr(rebuild_database, "validate_setting_old_identity_exception", lambda _cur: True)
+    monkeypatch.setattr(rebuild_database, "verify_setting_repair_evidence_schema", lambda _cur: None)
     assert rebuild_database.verify_setting_old_repair_evidence(
         EvidenceConnection(historical_json).cursor_value
     ) == (1, expected_hash)
@@ -406,6 +412,69 @@ def test_final_verifier_rejects_changed_historical_setting_digest(monkeypatch):
         rebuild_database.verify_setting_old_repair_evidence(
             EvidenceConnection('[{"setting_id":1,"value":"changed"}]').cursor_value
         )
+
+
+class SettingEvidenceParityCursor:
+    def __init__(self, *, extra_table=False, extra_evidence_column=False):
+        self.extra_table = extra_table
+        self.extra_evidence_column = extra_evidence_column
+
+    def execute(self, sql, *params):
+        normalized = " ".join(sql.casefold().split())
+        if normalized.startswith("select name from sys.tables"):
+            names = {"users", *rebuild_database.TABLES, *rebuild_database.LEGACY_SCHEMA_EXCEPTIONS}
+            if self.extra_table:
+                names.add("unexpected_table")
+            self.rows = [(name,) for name in sorted(names)]
+        elif "from sys.columns c where c.object_id=?" in normalized:
+            self.rows = [
+                ("evidence_id", "tinyint", 1, False, False, False, 0, 1),
+                ("historical_rows", "bigint", 8, False, False, False, 0, 2),
+                ("historical_sha256", "char", 64, False, False, False, 0, 3),
+            ]
+            if self.extra_evidence_column:
+                self.rows.append(("unexpected", "int", 4, True, False, False, 0, 4))
+        elif normalized.startswith("select c.name, type_name(c.user_type_id), c.max_length"):
+            table = params[0].casefold()
+            if table == "dbo.users":
+                self.rows = [("id", "int", 4, 10, 0, False, False)]
+            else:
+                raise AssertionError(f"Unexpected schema table query: {params}")
+        elif normalized.startswith("select object_id(n'dbo.reviewed_setting_repair_evidence'"):
+            self.rows = [(73,)]
+        elif "from sys.key_constraints k" in normalized:
+            self.rows = [("PK_reviewed_setting_repair_evidence", "evidence_id", 1, True, False)]
+        elif normalized.startswith("select count(*) from sys.indexes"):
+            self.rows = [(1,)]
+        elif "from sys.check_constraints where parent_object_id=?" in normalized:
+            self.rows = [
+                ("CK_reviewed_setting_repair_evidence_id", "([evidence_id]=(1))", False, False),
+                ("CK_reviewed_setting_repair_evidence_rows", "([historical_rows]>=(0))", False, False),
+            ]
+        elif "from sys.foreign_keys" in normalized or "from sys.triggers" in normalized:
+            self.rows = []
+        else:
+            raise AssertionError(f"Unexpected SQL: {sql}")
+        return self
+
+    def fetchall(self):
+        return list(self.rows)
+
+    def fetchone(self):
+        return self.rows[0]
+
+
+def test_schema_parity_accepts_exact_setting_evidence_and_rejects_unknown_table_or_shape(monkeypatch):
+    monkeypatch.setattr(
+        rebuild_database,
+        "fresh_schema_column_manifest",
+        lambda: {"users": {"id": ("int", None, False, False)}},
+    )
+    rebuild_database.verify_fresh_schema_parity(SettingEvidenceParityCursor())
+    with pytest.raises(RuntimeError, match="Unexpected migrated tables"):
+        rebuild_database.verify_fresh_schema_parity(SettingEvidenceParityCursor(extra_table=True))
+    with pytest.raises(RuntimeError, match="evidence columns differ"):
+        rebuild_database.verify_fresh_schema_parity(SettingEvidenceParityCursor(extra_evidence_column=True))
 
 
 def test_generated_setting_repair_batch_has_no_empty_else_and_exact_operator_substitutions():

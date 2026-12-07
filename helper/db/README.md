@@ -373,13 +373,17 @@ constraints, check definitions, capacity indexes, and trigger ownership/status
 are checked separately. The documented legacy exceptions are retained
 `dbo.quiz_answer`, optional `dbo.capacity_old`, the workflow table
 `dbo.schema_migrations`, `dbo.rebuild_capacity_evidence`,
-`dbo.rebuild_legacy_evidence`, `dbo.account_reconciliation_archive`,
+`dbo.rebuild_capacity_baseline`, `dbo.rebuild_legacy_evidence`,
+`dbo.reviewed_setting_repair_evidence`, `dbo.account_reconciliation_archive`,
 `dbo.account_reconciliation_evidence`, and pre-existing
 archived tables whose names end in `_old`. Unknown additional tables or columns
 fail verification. A fresh empty
 database is created from the same `db_creator.py` and purchase DDL, so this
 manifest comparison checks the migrated target against that canonical fresh
-schema without modifying either database.
+schema without modifying either database. The setting repair evidence exception
+has a separate strict catalog check for its three columns, primary key, two
+trusted check constraints, and absence of unexpected indexes, foreign keys or
+triggers; it is not a general parity bypass.
 
 The final rehearsal output must be
 `REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS`, with the explicitly reported missing

@@ -55,6 +55,7 @@ ACCOUNT_RECONCILIATION = "2026_12_06_reconcile_reviewed_accounts"
 CAPACITY_EVIDENCE_TABLE = "rebuild_capacity_evidence"
 CAPACITY_BASELINE_TABLE = "rebuild_capacity_baseline"
 LEGACY_EVIDENCE_TABLE = "rebuild_legacy_evidence"
+SETTING_REPAIR_EVIDENCE_TABLE = "reviewed_setting_repair_evidence"
 EXPECTED_PARENT_GROUPS = {(1684, 2), (3896, 4)}
 EXPECTED_PACKAGE_GROUPS = {(1684, "AG", 2), (1684, "SCL", 2), (3896, "AG", 4), (3896, "SCL", 4)}
 EXPECTED_INITIAL_PHONE_GROUPS = {
@@ -716,6 +717,7 @@ LEGACY_SCHEMA_EXCEPTIONS = {
     CAPACITY_EVIDENCE_TABLE,
     CAPACITY_BASELINE_TABLE,
     LEGACY_EVIDENCE_TABLE,
+    SETTING_REPAIR_EVIDENCE_TABLE,
     "account_reconciliation_archive",
     "account_reconciliation_evidence",
 }
@@ -798,6 +800,7 @@ def verify_fresh_schema_parity(cur):
     }
     require(not missing, f"Migrated schema is missing fresh-creator tables: {sorted(missing)}")
     require(not extras, f"Unexpected migrated tables outside documented legacy exceptions: {sorted(extras)}")
+    verify_setting_repair_evidence_schema(cur)
     for table, expected_columns in manifest.items():
         rows = cur.execute(
             """SELECT c.name, TYPE_NAME(c.user_type_id), c.max_length, c.precision, c.scale, c.is_nullable,
@@ -823,6 +826,89 @@ def verify_fresh_schema_parity(cur):
             if actual_columns.get(name) != signature
         }
         require(not mismatches, f"Migrated dbo.{table} differs from fresh db_creator schema: {mismatches}")
+
+
+def verify_setting_repair_evidence_schema(cur):
+    table = SETTING_REPAIR_EVIDENCE_TABLE
+    table_id = cur.execute("SELECT OBJECT_ID(N'dbo.reviewed_setting_repair_evidence',N'U')").fetchone()[0]
+    require(table_id is not None, "Migration-internal setting preservation evidence table is missing.")
+    columns = cur.execute(
+        """SELECT c.name,TYPE_NAME(c.user_type_id),c.max_length,c.is_nullable,c.is_identity,
+                  c.is_computed,c.default_object_id,c.column_id
+           FROM sys.columns c WHERE c.object_id=? ORDER BY c.column_id""",
+        table_id,
+    ).fetchall()
+    expected_columns = (
+        ("evidence_id", "tinyint", 1, False, False, False, 0, 1),
+        ("historical_rows", "bigint", 8, False, False, False, 0, 2),
+        ("historical_sha256", "char", 64, False, False, False, 0, 3),
+    )
+    normalized_columns = tuple(
+        (
+            str(name).casefold(),
+            str(type_name).casefold(),
+            int(max_length),
+            bool(nullable),
+            bool(identity),
+            bool(computed),
+            int(default_id),
+            int(ordinal),
+        )
+        for name, type_name, max_length, nullable, identity, computed, default_id, ordinal in columns
+    )
+    require(
+        normalized_columns == expected_columns,
+        "Migration-internal setting evidence columns differ from the required catalog shape.",
+    )
+    primary = cur.execute(
+        """SELECT k.name,c.name,ic.key_ordinal,i.is_unique,i.is_disabled
+           FROM sys.key_constraints k
+           JOIN sys.indexes i ON i.object_id=k.parent_object_id AND i.index_id=k.unique_index_id
+           JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id
+           JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
+           WHERE k.parent_object_id=? AND k.type=N'PK' AND ic.key_ordinal>0
+           ORDER BY ic.key_ordinal""",
+        table_id,
+    ).fetchall()
+    require(
+        len(primary) == 1
+        and tuple(str(item).casefold() for item in primary[0][:2])
+        == ("pk_reviewed_setting_repair_evidence", "evidence_id")
+        and int(primary[0][2]) == 1
+        and bool(primary[0][3])
+        and not bool(primary[0][4]),
+        "Migration-internal setting evidence primary key differs from the required catalog shape.",
+    )
+    indexes = cur.execute(
+        "SELECT COUNT(*) FROM sys.indexes WHERE object_id=? AND index_id>0 AND is_hypothetical=0", table_id
+    ).fetchone()[0]
+    require(int(indexes) == 1, "Migration-internal setting evidence has unexpected indexes.")
+    constraints = cur.execute(
+        """SELECT name,definition,is_disabled,is_not_trusted
+           FROM sys.check_constraints WHERE parent_object_id=? ORDER BY name""",
+        table_id,
+    ).fetchall()
+    normalize = lambda value: re.sub(r"[\[\]()]|\s+", "", str(value)).casefold()
+    actual_constraints = {
+        str(name).casefold(): (normalize(definition), bool(disabled), bool(untrusted))
+        for name, definition, disabled, untrusted in constraints
+    }
+    require(
+        actual_constraints
+        == {
+            "ck_reviewed_setting_repair_evidence_id": ("evidence_id=1", False, False),
+            "ck_reviewed_setting_repair_evidence_rows": ("historical_rows>=0", False, False),
+        },
+        "Migration-internal setting evidence check constraints differ from the required catalog shape.",
+    )
+    require(
+        not cur.execute(
+            "SELECT 1 FROM sys.foreign_keys WHERE parent_object_id=? OR referenced_object_id=?", table_id, table_id
+        ).fetchall()
+        and not cur.execute("SELECT 1 FROM sys.triggers WHERE parent_id=?", table_id).fetchall(),
+        "Migration-internal setting evidence has unexpected foreign keys or triggers.",
+    )
+    return table
 
 
 def digest_records(rows):
@@ -1111,10 +1197,7 @@ def verify_legacy_evidence(cur):
 
 
 def verify_setting_old_repair_evidence(cur):
-    require(
-        exists(cur, "reviewed_setting_repair_evidence"),
-        "Historical setting preservation evidence table is missing.",
-    )
+    verify_setting_repair_evidence_schema(cur)
     validate_setting_old_identity_exception(cur)
     evidence = cur.execute(
         "SELECT evidence_id,historical_rows,historical_sha256 "
@@ -1122,11 +1205,15 @@ def verify_setting_old_repair_evidence(cur):
     ).fetchall()
     require(len(evidence) == 1, "Exactly one historical setting preservation record is required.")
     evidence_id, expected_rows, expected_hash = evidence[0]
-    current_rows = int(cur.execute("SELECT COUNT_BIG(*) FROM dbo.setting_old").fetchone()[0])
-    current_json = cur.execute(
-        "SELECT * FROM dbo.setting_old ORDER BY setting_id FOR JSON PATH, INCLUDE_NULL_VALUES"
-    ).fetchone()[0]
-    current_hash = hashlib.sha256(str(current_json or "[]").encode("utf-16le")).hexdigest()
+    current = cur.execute(
+        """SELECT COUNT_BIG(*),
+                  CONVERT(char(64),HASHBYTES('SHA2_256',CONVERT(varbinary(max),
+                    COALESCE((SELECT * FROM dbo.setting_old ORDER BY setting_id
+                              FOR JSON PATH, INCLUDE_NULL_VALUES),N'[]'))),2)
+           FROM dbo.setting_old"""
+    ).fetchone()
+    current_rows = int(current[0])
+    current_hash = str(current[1]).strip().casefold()
     require(
         int(evidence_id) == 1
         and current_rows == int(expected_rows)
