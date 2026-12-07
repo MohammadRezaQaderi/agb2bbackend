@@ -109,6 +109,14 @@ class ReconciliationError(RuntimeError):
     """The preview, approval, or current data failed a reviewed invariant."""
 
 
+class ReconciliationRolledBack(ReconciliationError):
+    """Apply failed before commit and the driver confirmed rollback."""
+
+
+class ReconciliationCommitUncertain(ReconciliationError):
+    """The commit call failed or rollback could not establish the durable outcome."""
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ReconciliationError(message)
@@ -1198,9 +1206,15 @@ def _invalidate_phone_recovery_state(old_and_new_phones: set[str]) -> None:
 def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any]) -> None:
     validate_approval_manifest(plan, manifest)
     cursor = conn.cursor()
+    commit_attempted = False
+    cursor_closed = False
     try:
-        cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRANSACTION;")
+        # With pyodbc autocommit=False, the driver owns the transaction. An
+        # explicit BEGIN here nests a second SQL Server transaction; one COMMIT
+        # then only decrements @@TRANCOUNT and leaves durability to later rollback.
+        _start_reconciliation_transaction(cursor)
         cursor.execute("SELECT user_id FROM dbo.users WITH (TABLOCKX,HOLDLOCK) ORDER BY user_id").fetchall()
+        _require_reconciliation_transaction(cursor)
         current = build_preview(read_snapshot(cursor), manifest["phone_corrections"])
         require(
             current["preview_sha256"] == plan["preview_sha256"],
@@ -1421,12 +1435,182 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
             plan["final_phone_duplicate_groups_sha256"],
         )
         cursor.execute("INSERT dbo.schema_migrations(name) VALUES (?)", MARKER)
+        _require_reconciliation_transaction(cursor)
+        cursor.close()
+        cursor_closed = True
+        commit_attempted = True
         conn.commit()
-    except BaseException:
-        conn.rollback()
+    except BaseException as exc:
+        if not commit_attempted:
+            try:
+                conn.rollback()
+            except BaseException as rollback_error:
+                raise ReconciliationCommitUncertain(
+                    "Apply failed and the driver could not confirm rollback; inspect durable state independently."
+                ) from rollback_error
+            raise ReconciliationRolledBack(
+                "Apply failed before commit; driver rollback completed and the SQL transaction was discarded."
+            ) from exc
+        raise ReconciliationCommitUncertain(
+            "The commit call failed; durable outcome requires independent verification."
+        ) from exc
+    finally:
+        if not cursor_closed:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
+
+def _start_reconciliation_transaction(cursor) -> None:
+    """Set isolation inside the single implicit transaction owned by pyodbc."""
+    cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+
+
+def _require_reconciliation_transaction(cursor) -> None:
+    transaction_count, transaction_state = cursor.execute("SELECT @@TRANCOUNT,XACT_STATE()").fetchone()
+    require(
+        int(transaction_count) == 1 and int(transaction_state) == 1,
+        f"Expected one committable driver-owned transaction, got @@TRANCOUNT={transaction_count}, XACT_STATE()={transaction_state}.",
+    )
+
+
+def _verify_on_fresh_connection(server: str) -> None:
+    conn = connect_expected(server)
+    cursor = None
+    try:
+        cursor = conn.cursor()
+        current_markers = {row[0] for row in cursor.execute("SELECT name FROM dbo.schema_migrations").fetchall()}
+        from helper.db.rebuild_database import GRANTS, SETTING_REPAIR
+
+        verify_sql_reconciliation(
+            cursor,
+            verify_capacity=not bool(current_markers.intersection(GRANTS)),
+            verify_settings=SETTING_REPAIR not in current_markers,
+        )
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _inspect_durable_outcome(server: str, plan: dict[str, Any], manifest: dict[str, Any]) -> str:
+    """Classify an uncertain commit from a new guarded SQL Server session."""
+    try:
+        conn = connect_expected(server)
+    except Exception:
+        return "uncertain"
+    cursor = None
+    try:
+        cursor = conn.cursor()
+        marker_present = cursor.execute("SELECT 1 FROM dbo.schema_migrations WHERE name=?", MARKER).fetchone()
+        if marker_present:
+            from helper.db.rebuild_database import GRANTS, SETTING_REPAIR
+
+            current_markers = {row[0] for row in cursor.execute("SELECT name FROM dbo.schema_migrations").fetchall()}
+            verify_sql_reconciliation(
+                cursor,
+                verify_capacity=not bool(current_markers.intersection(GRANTS)),
+                verify_settings=SETTING_REPAIR not in current_markers,
+            )
+            return "committed"
+
+        evidence_exists = cursor.execute(
+            "SELECT CASE WHEN OBJECT_ID(N'dbo.account_reconciliation_evidence',N'U') IS NULL THEN 0 "
+            "WHEN EXISTS(SELECT 1 FROM dbo.account_reconciliation_evidence) THEN 1 ELSE 0 END"
+        ).fetchone()[0]
+        archive_exists = cursor.execute(
+            "SELECT CASE WHEN OBJECT_ID(N'dbo.account_reconciliation_archive',N'U') IS NULL THEN 0 "
+            "WHEN EXISTS(SELECT 1 FROM dbo.account_reconciliation_archive) THEN 1 ELSE 0 END"
+        ).fetchone()[0]
+        users_count = int(cursor.execute("SELECT COUNT_BIG(*) FROM dbo.users").fetchone()[0])
+        present_removals = int(
+            cursor.execute(
+                f"SELECT COUNT_BIG(*) FROM dbo.users WHERE user_id IN ({','.join('?' for _ in REMOVED_ACCOUNT_IDS)})",
+                *sorted(REMOVED_ACCOUNT_IDS),
+            ).fetchone()[0]
+        )
+        current_preview = build_preview(read_snapshot(cursor), manifest["phone_corrections"])
+        if (
+            not evidence_exists
+            and not archive_exists
+            and users_count == EXPECTED_USERS_BEFORE
+            and present_removals == len(REMOVED_ACCOUNT_IDS)
+            and current_preview["preview_sha256"] == plan["preview_sha256"]
+        ):
+            return "rolled_back"
+        return "uncertain"
+    except Exception:
+        return "uncertain"
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _apply_and_verify(server: str, plan: dict[str, Any], manifest: dict[str, Any]) -> None:
+    """Apply on one connection, then confirm durable state on a new connection."""
+    apply_conn = connect_expected(server)
+    try:
+        apply_sql_reconciliation(apply_conn, plan, manifest)
+    except ReconciliationRolledBack:
+        print("ACCOUNT_RECONCILIATION_ROLLBACK_CONFIRMED", flush=True)
+        raise
+    except ReconciliationCommitUncertain as exc:
+        try:
+            apply_conn.close()
+        except Exception:
+            pass
+        apply_conn = None
+        outcome = _inspect_durable_outcome(server, plan, manifest)
+        if outcome == "committed":
+            _verify_on_fresh_connection(server)
+            print("ACCOUNT_RECONCILIATION_COMMIT_CONFIRMED", flush=True)
+            print("ACCOUNT_RECONCILIATION_APPLY_PASS", flush=True)
+            return
+        if outcome == "rolled_back":
+            print("ACCOUNT_RECONCILIATION_ROLLBACK_CONFIRMED", flush=True)
+            raise ReconciliationRolledBack(
+                "Commit response was uncertain, but independent verification confirmed the original state."
+            ) from exc
+        print("ACCOUNT_RECONCILIATION_OUTCOME_UNCERTAIN", flush=True)
         raise
     finally:
-        cursor.close()
+        if apply_conn is not None:
+            try:
+                apply_conn.close()
+            except Exception:
+                pass
+
+    # conn.commit() returned, but success is reported only if an independent,
+    # target-guarded connection verifies the committed marker and evidence.
+    try:
+        _verify_on_fresh_connection(server)
+    except Exception:
+        print("ACCOUNT_RECONCILIATION_COMMIT_CONFIRMED_VERIFY_FAILED", flush=True)
+        raise
+    print("ACCOUNT_RECONCILIATION_COMMIT_CONFIRMED", flush=True)
+    print("ACCOUNT_RECONCILIATION_APPLY_PASS", flush=True)
 
 
 def verify_sql_reconciliation(cursor, *, verify_capacity: bool = True, verify_settings: bool = True) -> None:
@@ -2025,11 +2209,13 @@ def cli() -> None:
         validate_approval_manifest(plan, manifest)
         cursor.close()
         conn.rollback()
-        apply_sql_reconciliation(conn, plan, manifest)
-        print("ACCOUNT_RECONCILIATION_APPLY_PASS", flush=True)
-    finally:
-        conn.rollback()
         conn.close()
+        conn = None
+        _apply_and_verify(args.expected_server, plan, manifest)
+    finally:
+        if conn is not None:
+            conn.rollback()
+            conn.close()
 
 
 if __name__ == "__main__":

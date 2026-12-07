@@ -29,6 +29,10 @@ from helper.db.account_reconciliation import (
     _reconcile_retirement_capacity,
     _scan_profile_identity_references,
     _apply_profile_identity_references,
+    _start_reconciliation_transaction,
+    _require_reconciliation_transaction,
+    ReconciliationCommitUncertain,
+    ReconciliationRolledBack,
 )
 
 
@@ -705,12 +709,12 @@ def test_apply_cli_ends_read_snapshot_before_starting_approved_transaction(monke
     monkeypatch.setattr(reconciliation, "build_preview", lambda *_args: {"preview_sha256": "preview-hash"})
     monkeypatch.setattr(reconciliation, "validate_approval_manifest", lambda *_args: None)
 
-    def apply_after_rollback(connection, _plan, _manifest):
-        assert connection is conn
-        assert connection.rollbacks == 1
-        assert connection.current_cursor.closed
+    def apply_after_rollback(server, _plan, _manifest):
+        assert server == "offline-fake"
+        assert conn.rollbacks == 1
+        assert conn.current_cursor.closed and conn.closed
 
-    monkeypatch.setattr(reconciliation, "apply_sql_reconciliation", apply_after_rollback)
+    monkeypatch.setattr(reconciliation, "_apply_and_verify", apply_after_rollback)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -729,8 +733,229 @@ def test_apply_cli_ends_read_snapshot_before_starting_approved_transaction(monke
 
     reconciliation.cli()
 
-    assert conn.rollbacks == 2
+    assert conn.rollbacks == 1
     assert conn.closed
+
+
+def test_driver_managed_transaction_is_single_level_and_diagnostics_require_committable_state():
+    class DriverManagedCursor:
+        def __init__(self):
+            self.transaction_count = 0
+            self.statements = []
+            self.result = None
+
+        def execute(self, sql, *_params):
+            self.statements.append(sql)
+            normalized = sql.casefold()
+            if normalized.startswith("set transaction"):
+                # Simulate pyodbc autocommit=False starting its transaction at first SQL.
+                self.transaction_count = self.transaction_count or 1
+            elif "@@trancount" in normalized:
+                self.result = (self.transaction_count, 1 if self.transaction_count else 0)
+            return self
+
+        def fetchone(self):
+            return self.result
+
+    cursor = DriverManagedCursor()
+    _start_reconciliation_transaction(cursor)
+    _require_reconciliation_transaction(cursor)
+    assert cursor.transaction_count == 1
+    assert not any("begin transaction" in sql.casefold() for sql in cursor.statements)
+
+    cursor.transaction_count = 2  # A manual BEGIN would have produced this nested state.
+    with pytest.raises(ReconciliationError, match="@@TRANCOUNT=2"):
+        _require_reconciliation_transaction(cursor)
+
+
+def test_nested_sql_server_commit_reproduction_leaves_outer_transaction_open():
+    class SqlServerTransactionModel:
+        def __init__(self):
+            self.trancount = 0
+
+        def driver_execute(self):
+            self.trancount = self.trancount or 1
+
+        def manual_begin(self):
+            self.trancount += 1
+
+        def commit(self):
+            self.trancount -= 1
+
+    nested = SqlServerTransactionModel()
+    nested.driver_execute()
+    nested.manual_begin()
+    nested.commit()
+    assert nested.trancount == 1  # SQL Server nested COMMIT only decrements @@TRANCOUNT.
+
+    driver_owned = SqlServerTransactionModel()
+    driver_owned.driver_execute()
+    driver_owned.commit()
+    assert driver_owned.trancount == 0
+
+
+def test_apply_and_verify_reports_pass_only_after_fresh_independent_verification(monkeypatch, capsys):
+    from helper.db import account_reconciliation as reconciliation
+
+    class FakeConnection:
+        def __init__(self, identity):
+            self.identity = identity
+            self.closed = False
+            self.commits = 0
+            self.rollbacks = 0
+            self.fake_cursor = FakeCursor()
+
+        def cursor(self):
+            return self.fake_cursor
+
+        def close(self):
+            self.closed = True
+
+        def rollback(self):
+            self.rollbacks += 1
+
+        def commit(self):
+            self.commits += 1
+
+    class FakeCursor:
+        def execute(self, *_args):
+            return self
+
+        def fetchall(self):
+            from helper.db.account_reconciliation import MARKER
+
+            return [(MARKER,)]
+
+        def close(self):
+            pass
+
+    apply_conn = FakeConnection("apply")
+    verify_conn = FakeConnection("independent-verify")
+    supplied = iter((apply_conn, verify_conn))
+    monkeypatch.setattr(reconciliation, "connect_expected", lambda _server: next(supplied))
+
+    def apply(connection, plan, _manifest):
+        assert plan["preview_sha256"] == "a6a762aa73fc00b3b4b26514ba0077a7b8bc09e8510a7441ea41d61475273d14"
+        connection.commit()
+
+    monkeypatch.setattr(reconciliation, "apply_sql_reconciliation", apply)
+
+    def verify_sql(cursor, **kwargs):
+        assert cursor is verify_conn.fake_cursor
+        assert kwargs == {"verify_capacity": True, "verify_settings": True}
+
+    monkeypatch.setattr(reconciliation, "verify_sql_reconciliation", verify_sql)
+    reconciliation._apply_and_verify(
+        "physical-server",
+        {"preview_sha256": "a6a762aa73fc00b3b4b26514ba0077a7b8bc09e8510a7441ea41d61475273d14"},
+        {},
+    )
+    assert apply_conn.closed and apply_conn.commits == 1
+    assert verify_conn.closed and verify_conn.rollbacks == 1
+    assert "ACCOUNT_RECONCILIATION_APPLY_PASS" in capsys.readouterr().out
+
+
+def test_uncertain_commit_is_confirmed_only_by_durable_fresh_verification(monkeypatch, capsys):
+    from helper.db import account_reconciliation as reconciliation
+
+    class FakeConnection:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    apply_conn = FakeConnection()
+    monkeypatch.setattr(reconciliation, "connect_expected", lambda _server: apply_conn)
+    monkeypatch.setattr(
+        reconciliation,
+        "apply_sql_reconciliation",
+        lambda *_args: (_ for _ in ()).throw(ReconciliationCommitUncertain("commit response lost")),
+    )
+    monkeypatch.setattr(reconciliation, "_inspect_durable_outcome", lambda *_args: "committed")
+    monkeypatch.setattr(reconciliation, "_verify_on_fresh_connection", lambda _server: None)
+    reconciliation._apply_and_verify("physical-server", {}, {})
+    assert apply_conn.closed
+    assert "ACCOUNT_RECONCILIATION_APPLY_PASS" in capsys.readouterr().out
+
+
+def test_uncertain_commit_can_be_classified_as_rollback_only_after_full_preview_matches(monkeypatch, capsys):
+    from helper.db import account_reconciliation as reconciliation
+
+    class FakeConnection:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(reconciliation, "connect_expected", lambda _server: FakeConnection())
+    monkeypatch.setattr(
+        reconciliation,
+        "apply_sql_reconciliation",
+        lambda *_args: (_ for _ in ()).throw(ReconciliationCommitUncertain("commit response lost")),
+    )
+    monkeypatch.setattr(reconciliation, "_inspect_durable_outcome", lambda *_args: "rolled_back")
+    with pytest.raises(ReconciliationRolledBack, match="original state"):
+        reconciliation._apply_and_verify("physical-server", {}, {})
+    output = capsys.readouterr().out
+    assert "ACCOUNT_RECONCILIATION_ROLLBACK_CONFIRMED" in output
+    assert "ACCOUNT_RECONCILIATION_APPLY_PASS" not in output
+
+
+def test_apply_and_verify_does_not_report_pass_when_independent_verification_fails(monkeypatch, capsys):
+    from helper.db import account_reconciliation as reconciliation
+
+    class FakeConnection:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    apply_conn = FakeConnection()
+    verify_conn = FakeConnection()
+    supplied = iter((apply_conn, verify_conn))
+    monkeypatch.setattr(reconciliation, "connect_expected", lambda _server: next(supplied))
+    monkeypatch.setattr(reconciliation, "apply_sql_reconciliation", lambda *_args: None)
+
+    def failed_verify(_server):
+        raise ReconciliationError("marker absent on fresh connection")
+
+    monkeypatch.setattr(reconciliation, "_verify_on_fresh_connection", failed_verify)
+    with pytest.raises(ReconciliationError, match="marker absent"):
+        reconciliation._apply_and_verify("physical-server", {}, {})
+    output = capsys.readouterr().out
+    assert "ACCOUNT_RECONCILIATION_COMMIT_CONFIRMED_VERIFY_FAILED" in output
+    assert "ACCOUNT_RECONCILIATION_APPLY_PASS" not in output
+    assert apply_conn.closed
+
+
+def test_apply_and_verify_distinguishes_confirmed_rollback_and_uncertain_commit(monkeypatch, capsys):
+    from helper.db import account_reconciliation as reconciliation
+
+    class FakeConnection:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(reconciliation, "connect_expected", lambda _server: FakeConnection())
+    monkeypatch.setattr(
+        reconciliation,
+        "apply_sql_reconciliation",
+        lambda *_args: (_ for _ in ()).throw(ReconciliationRolledBack("rollback confirmed")),
+    )
+    with pytest.raises(ReconciliationRolledBack):
+        reconciliation._apply_and_verify("server", {}, {})
+    assert "ACCOUNT_RECONCILIATION_ROLLBACK_CONFIRMED" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        reconciliation,
+        "apply_sql_reconciliation",
+        lambda *_args: (_ for _ in ()).throw(ReconciliationCommitUncertain("commit response lost")),
+    )
+    monkeypatch.setattr(reconciliation, "_inspect_durable_outcome", lambda *_args: "uncertain")
+    with pytest.raises(ReconciliationCommitUncertain):
+        reconciliation._apply_and_verify("server", {}, {})
+    output = capsys.readouterr().out
+    assert "ACCOUNT_RECONCILIATION_OUTCOME_UNCERTAIN" in output
+    assert "ACCOUNT_RECONCILIATION_APPLY_PASS" not in output
 
 
 def test_cross_organization_profile_context_blocks_ownership_changes():
