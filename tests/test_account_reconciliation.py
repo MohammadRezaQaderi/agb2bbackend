@@ -27,6 +27,8 @@ from helper.db.account_reconciliation import (
     validate_reconciliation_target,
     _invalidate_phone_recovery_state,
     _reconcile_retirement_capacity,
+    _scan_profile_identity_references,
+    _apply_profile_identity_references,
 )
 
 
@@ -741,6 +743,60 @@ def test_cross_organization_profile_context_blocks_ownership_changes():
     assert plan["cross_organization_blockers"]
     with pytest.raises(ReconciliationError, match="blockers"):
         validate_approval_manifest(plan, approved_manifest(plan))
+
+
+def test_reviewed_sch_old_identity_is_previewed_and_preserved_while_unknown_operational_ref_blocks():
+    class ScannerCursor:
+        def __init__(self, historical_has_foreign_key=False):
+            self.result = []
+            self.historical_has_foreign_key = historical_has_foreign_key
+
+        def execute(self, sql, *params):
+            normalized = " ".join(sql.casefold().split())
+            if "from sys.tables t join sys.schemas" in normalized:
+                self.result = [
+                    ("dbo", "sch_old", "sch_id", int(self.historical_has_foreign_key)),
+                    ("dbo", "sch_archive", "sch_id", 0),
+                ]
+            elif normalized.startswith("select [sch_id],count_big(*)"):
+                table = "sch_old" if "[sch_old]" in normalized else "sch_archive"
+                self.result = [(params[0], 2 if table == "sch_old" else 1)]
+            else:
+                raise AssertionError(f"Unexpected scanner SQL: {sql}")
+            return self
+
+        def fetchall(self):
+            return self.result
+
+    profiles = {"sch": [{"user_id": 11589, "sch_id": 215589}]}
+    references = _scan_profile_identity_references(ScannerCursor(), profiles)
+    historical = next(ref for ref in references if ref["table"] == "dbo.sch_old")
+    unknown = next(ref for ref in references if ref["table"] == "dbo.sch_archive")
+    assert historical["supported"] is True
+    assert historical["preserve_historical"] is True
+    assert historical["count"] == 2
+    assert unknown["supported"] is False
+    assert unknown["preserve_historical"] is False
+    fk_reference = _scan_profile_identity_references(ScannerCursor(historical_has_foreign_key=True), profiles)[0]
+    assert fk_reference["supported"] is False
+    assert fk_reference["preserve_historical"] is False
+
+    snapshot = make_snapshot()
+    snapshot["profile_id_references"] = [historical]
+    preview = make_plan(snapshot)
+    assert not preview["blockers"]
+
+    class ApplyCursor:
+        def execute(self, sql, *params):
+            raise AssertionError(f"Historical identity must never be updated: {sql} {params}")
+
+    _apply_profile_identity_references(ApplyCursor(), [historical], "sch", 215589, 999999)
+
+    snapshot["profile_id_references"] = [unknown]
+    blocked_preview = make_plan(snapshot)
+    assert blocked_preview["blockers"]
+    with pytest.raises(ReconciliationError, match="Unsupported profile reference"):
+        _apply_profile_identity_references(ApplyCursor(), [unknown], "sch", 215589, 999999)
 
 
 def test_failed_execution_rolls_back_synthetic_state_and_approval_is_preview_bound():

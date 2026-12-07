@@ -98,6 +98,11 @@ ORGANIZATION_CONTEXT_FIELDS = {
     "school_user_id",
     "owner_user_id",
 }
+# This legacy snapshot table is retained for audit/history and its sch_id values
+# are identities from the old school profile table, not operational foreign keys.
+# Keep the exception exact; other *_old references still require review.
+REVIEWED_PROFILE_HISTORY_REFERENCES = {("dbo", "sch_old", "sch", "sch_id")}
+PROFILE_IDENTITY_COLUMNS = {"ins": "ins_id", "sch": "sch_id", "ocon": "ocon_id", "con": "con_id", "stu": "stu_id"}
 
 
 class ReconciliationError(RuntimeError):
@@ -499,9 +504,11 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
     retirement_profile_reference_blockers = [
         ref
         for ref in snapshot.get("profile_id_references", [])
+        if not ref.get("preserve_historical")
         if any(
             int(profile.get("user_id", -1)) in ACCOUNT_RETIREMENTS
-            and int(profile.get("identity_id", -2)) == ref.get("source_profile_id")
+            and PROFILE_IDENTITY_COLUMNS.get(ref.get("profile_table"))
+            and int(profile.get(PROFILE_IDENTITY_COLUMNS[ref["profile_table"]], -2)) == ref.get("source_profile_id")
             for rows in profiles.values()
             for profile in rows
         )
@@ -576,7 +583,8 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
             if not ref.get("supported")
             and any(
                 int(profile.get("user_id", -1)) in REMOVED_ACCOUNT_IDS
-                and int(profile.get("identity_id", -2)) == ref["source_profile_id"]
+                and int(profile.get(PROFILE_IDENTITY_COLUMNS.get(ref.get("profile_table"), ""), -2))
+                == ref["source_profile_id"]
                 for rows in profiles.values()
                 for profile in rows
             )
@@ -1329,16 +1337,7 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
             table, loser, keeper = item["table"], item["source_user_id"], item["keeper_user_id"]
             source_id = profile_by_user[table][loser][profile_identity[table]]
             keeper_id = profile_by_user[table][keeper][profile_identity[table]]
-            for ref in plan["profile_id_references"]:
-                if ref["profile_table"] == table and ref["source_profile_id"] == int(source_id):
-                    if not ref["supported"]:
-                        raise ReconciliationError(f"Unsupported profile reference {ref['table']}.{ref['column']}.")
-                    cursor.execute(
-                        f"UPDATE {_quote(ref['table'].split('.')[0])}.{_quote(ref['table'].split('.')[1])} "
-                        f"SET {_quote(ref['column'])}=? WHERE {_quote(ref['column'])}=?",
-                        keeper_id,
-                        source_id,
-                    )
+            _apply_profile_identity_references(cursor, plan["profile_id_references"], table, source_id, keeper_id)
 
         # Transfer profiles which had no keeper collision. Source rows that were
         # archived above no longer exist and are skipped by the predicate.
@@ -1740,10 +1739,9 @@ def _json_account_ids(value: Any, affected_ids: set[int]) -> set[int]:
 
 
 def _scan_profile_identity_references(cursor, profiles: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    identity_column = {"ins": "ins_id", "sch": "sch_id", "ocon": "ocon_id", "con": "con_id", "stu": "stu_id"}
     refs = []
     for table, profile_rows in profiles.items():
-        identity = identity_column[table]
+        identity = PROFILE_IDENTITY_COLUMNS[table]
         if profile_rows and identity not in profile_rows[0]:
             raise ReconciliationError(f"dbo.{table}.{identity} is required to preserve profile references.")
         source_ids = [
@@ -1754,21 +1752,31 @@ def _scan_profile_identity_references(cursor, profiles: dict[str, list[dict[str,
         if not source_ids:
             continue
         children = cursor.execute(
-            """SELECT s.name,t.name,c.name FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id
+            """SELECT s.name,t.name,c.name,
+                      CASE WHEN EXISTS (
+                          SELECT 1 FROM sys.foreign_key_columns fkc
+                          WHERE fkc.parent_object_id=t.object_id AND fkc.parent_column_id=c.column_id
+                      ) THEN 1 ELSE 0 END AS has_foreign_key
+               FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id
                JOIN sys.columns c ON c.object_id=t.object_id
                WHERE c.name=? AND t.name<>?
                ORDER BY t.name""",
             identity,
             table,
         ).fetchall()
-        for schema, child_table, column in children:
+        for schema, child_table, column, has_foreign_key in children:
             qualified = f"[{schema}].[{child_table}]"
             for profile_id, count in cursor.execute(
                 f"SELECT [{column}],COUNT_BIG(*) FROM {qualified} WHERE [{column}] IN ({','.join('?' for _ in source_ids)}) "
                 f"GROUP BY [{column}] ORDER BY [{column}]",
                 *source_ids,
             ).fetchall():
-                historical = str(child_table).endswith("_old")
+                historical = (
+                    str(schema),
+                    str(child_table),
+                    table,
+                    str(column),
+                ) in REVIEWED_PROFILE_HISTORY_REFERENCES and not bool(has_foreign_key)
                 refs.append(
                     {
                         "profile_table": table,
@@ -1777,11 +1785,28 @@ def _scan_profile_identity_references(cursor, profiles: dict[str, list[dict[str,
                         "table": f"{schema}.{child_table}",
                         "column": str(column),
                         "count": int(count),
-                        "supported": child_table in {"quiz_answer", "quiz_attempt"} and not historical,
+                        "supported": historical
+                        or (child_table in {"quiz_answer", "quiz_attempt"} and not has_foreign_key),
                         "preserve_historical": historical,
                     }
                 )
     return refs
+
+
+def _apply_profile_identity_references(cursor, references, profile_table, source_id, keeper_id) -> None:
+    for ref in references:
+        if ref["profile_table"] != profile_table or ref["source_profile_id"] != int(source_id):
+            continue
+        if ref.get("preserve_historical"):
+            continue
+        if not ref["supported"]:
+            raise ReconciliationError(f"Unsupported profile reference {ref['table']}.{ref['column']}.")
+        schema, table = ref["table"].split(".", 1)
+        cursor.execute(
+            f"UPDATE {_quote(schema)}.{_quote(table)} SET {_quote(ref['column'])}=? WHERE {_quote(ref['column'])}=?",
+            keeper_id,
+            source_id,
+        )
 
 
 def _scan_capacity_dependencies(cursor) -> list[dict[str, Any]]:
