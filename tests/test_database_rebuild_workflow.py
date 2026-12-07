@@ -181,6 +181,7 @@ def test_purchase_schema_manifest_captures_types_and_nullability_from_canonical_
     assert constraints["df_purchase_order_created"] == (
         "DEFAULT_CONSTRAINT",
         "purchase_order",
+        "created_time",
         "sysutcdatetime",
     )
     indexes = rebuild_database.purchase_index_manifest(sql)
@@ -201,6 +202,57 @@ def test_purchase_schema_manifest_captures_types_and_nullability_from_canonical_
     assert rebuild_database.purchase_column_manifest(
         "CREATE TABLE [dbo].[sample] (\n [at] DATETIME2(3) NOT NULL,\n [defaulted] DATETIME2 NULL\n);"
     )["sample"] == {"at": ("datetime2", "3", False), "defaulted": ("datetime2", "7", True)}
+
+
+def test_purchase_foreign_key_catalog_uses_unqualified_name_and_checks_real_catalog_rows():
+    expected = rebuild_database.purchase_constraint_manifest(
+        "CREATE TABLE [dbo].[purchase_order] (\n"
+        "[purchaser_user_id] INT NOT NULL,\n"
+        "CONSTRAINT [fk_purchase_order_purchaser] FOREIGN KEY ([purchaser_user_id]) "
+        "REFERENCES [dbo].[users]([user_id])\n);"
+    )["fk_purchase_order_purchaser"]
+    catalog_rows = [
+        (
+            "dbo", "purchase_order", "purchaser_user_id", "dbo", "users", "user_id", 1,
+            False, False, 0, 0, False,
+        )
+    ]
+
+    class CatalogCursor:
+        def execute(self, query, *params):
+            assert "WHERE fk.name=? AND fk.parent_object_id=OBJECT_ID(?)" in query
+            self.params = params
+            return self
+
+        def fetchall(self):
+            # SQL Server catalog names are unqualified; the parent is scoped by
+            # OBJECT_ID(N'dbo.<table>') in the second parameter.
+            return catalog_rows if self.params == ("fk_purchase_order_purchaser", "dbo.purchase_order") else []
+
+    cursor = CatalogCursor()
+    rows = rebuild_database.purchase_foreign_key_catalog_rows(
+        cursor, "fk_purchase_order_purchaser", "purchase_order"
+    )
+    assert cursor.params == ("fk_purchase_order_purchaser", "dbo.purchase_order")
+    assert rows == catalog_rows
+    assert rebuild_database.valid_purchase_foreign_key_rows(rows, expected, "purchase_order")
+    assert not rebuild_database.valid_purchase_foreign_key_rows(
+        [(*catalog_rows[0][:7], True, *catalog_rows[0][8:])], expected, "purchase_order"
+    )
+
+
+def test_purchase_default_constraint_is_bound_to_the_expected_column():
+    sql = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
+    expected = rebuild_database.purchase_constraint_manifest(sql)["df_purchase_order_created"]
+    assert expected == ("DEFAULT_CONSTRAINT", "purchase_order", "created_time", "sysutcdatetime")
+    assert rebuild_database.valid_purchase_default(
+        ("purchase_order", "created_time", "sysutcdatetime()"),
+        expected[1], expected[2], expected[3],
+    )
+    assert not rebuild_database.valid_purchase_default(
+        ("purchase_order", "edited_time", "sysutcdatetime()"),
+        expected[1], expected[2], expected[3],
+    )
 
 
 def test_purchase_column_verifier_reports_exact_missing_extra_and_type_drift():

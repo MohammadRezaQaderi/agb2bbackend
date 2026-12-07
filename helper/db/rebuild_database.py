@@ -689,12 +689,19 @@ def purchase_constraint_manifest(sql):
                 table.casefold(),
                 normalize_purchase_expression(body[match.end() : end - 1]),
             )
-        for name, expression in re.findall(
-            r"CONSTRAINT\s+\[([^]]+)\]\s+DEFAULT\s+(.+?)(?:,\s*$)", body, re.I | re.M
-        ):
+        for column_line in body.splitlines():
+            default_match = re.match(
+                r"\s*\[([^]]+)\].*?CONSTRAINT\s+\[([^]]+)\]\s+DEFAULT\s+(.+?),\s*$",
+                column_line,
+                re.I,
+            )
+            if not default_match:
+                continue
+            column, name, expression = default_match.groups()
             result[name] = (
                 "DEFAULT_CONSTRAINT",
                 table.casefold(),
+                column.casefold(),
                 normalize_purchase_expression(expression),
             )
     return result
@@ -732,6 +739,46 @@ def purchase_index_manifest(sql):
     return result
 
 
+def purchase_foreign_key_catalog_rows(cur, name, table):
+    return cur.execute(
+        """SELECT ps.name,pt.name,pc.name,rs.name,rt.name,rc.name,fkc.constraint_column_id,
+                  fk.is_disabled,fk.is_not_trusted,fk.delete_referential_action,
+                  fk.update_referential_action,fk.is_not_for_replication
+           FROM sys.foreign_keys fk
+           JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id=fk.object_id
+           JOIN sys.tables pt ON pt.object_id=fkc.parent_object_id
+           JOIN sys.schemas ps ON ps.schema_id=pt.schema_id
+           JOIN sys.tables rt ON rt.object_id=fkc.referenced_object_id
+           JOIN sys.schemas rs ON rs.schema_id=rt.schema_id
+           JOIN sys.columns pc ON pc.object_id=fkc.parent_object_id AND pc.column_id=fkc.parent_column_id
+           JOIN sys.columns rc ON rc.object_id=fkc.referenced_object_id AND rc.column_id=fkc.referenced_column_id
+           WHERE fk.name=? AND fk.parent_object_id=OBJECT_ID(?) ORDER BY fkc.constraint_column_id""",
+        name,
+        "dbo." + table,
+    ).fetchall()
+
+
+def valid_purchase_foreign_key_rows(rows, expected, table):
+    return (
+        tuple((str(row[2]).casefold(), str(row[5]).casefold()) for row in rows)
+        == tuple(zip(expected[2], expected[4]))
+        and all(str(row[0]).casefold() == "dbo" and str(row[1]).casefold() == table for row in rows)
+        and all(str(row[3]).casefold() == "dbo" and str(row[4]).casefold() == expected[3] for row in rows)
+        and all(int(row[6]) == index for index, row in enumerate(rows, 1))
+        and all(not bool(row[7]) and not bool(row[8]) for row in rows)
+        and all(int(row[9]) == 0 and int(row[10]) == 0 and not bool(row[11]) for row in rows)
+    )
+
+
+def valid_purchase_default(actual, table, column, expression):
+    return (
+        actual is not None
+        and str(actual[0]).casefold() == table
+        and str(actual[1]).casefold() == column
+        and normalize_purchase_expression(actual[2]) == expression
+    )
+
+
 def verify_purchase_constraints(cur, sql):
     manifest = purchase_constraint_manifest(sql)
     expected_named = {
@@ -754,30 +801,9 @@ def verify_purchase_constraints(cur, sql):
     for name, expected in manifest.items():
         table = expected[1]
         if expected[0] == "FOREIGN_KEY_CONSTRAINT":
-            rows = cur.execute(
-                """SELECT ps.name,pt.name,pc.name,rs.name,rt.name,rc.name,fkc.constraint_column_id,
-                          fk.is_disabled,fk.is_not_trusted,fk.delete_referential_action,
-                          fk.update_referential_action,fk.is_not_for_replication
-                   FROM sys.foreign_keys fk
-                   JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id=fk.object_id
-                   JOIN sys.tables pt ON pt.object_id=fkc.parent_object_id
-                   JOIN sys.schemas ps ON ps.schema_id=pt.schema_id
-                   JOIN sys.tables rt ON rt.object_id=fkc.referenced_object_id
-                   JOIN sys.schemas rs ON rs.schema_id=rt.schema_id
-                   JOIN sys.columns pc ON pc.object_id=fkc.parent_object_id AND pc.column_id=fkc.parent_column_id
-                   JOIN sys.columns rc ON rc.object_id=fkc.referenced_object_id AND rc.column_id=fkc.referenced_column_id
-                   WHERE fk.name=? AND fk.parent_object_id=OBJECT_ID(?) ORDER BY fkc.constraint_column_id""",
-                "dbo." + name,
-                "dbo." + table,
-            ).fetchall()
+            rows = purchase_foreign_key_catalog_rows(cur, name, table)
             require(
-                tuple((str(row[2]).casefold(), str(row[5]).casefold()) for row in rows)
-                == tuple(zip(expected[2], expected[4]))
-                and all(str(row[0]).casefold() == "dbo" and str(row[1]).casefold() == table for row in rows)
-                and all(str(row[3]).casefold() == "dbo" and str(row[4]).casefold() == expected[3] for row in rows)
-                and all(int(row[6]) == index for index, row in enumerate(rows, 1))
-                and all(not bool(row[7]) and not bool(row[8]) for row in rows)
-                and all(int(row[9]) == 0 and int(row[10]) == 0 and not bool(row[11]) for row in rows),
+                valid_purchase_foreign_key_rows(rows, expected, table),
                 f"Purchase foreign key dbo.{table}.{name} has incorrect ownership, columns, target, order or trust.",
             )
         elif expected[0] == "UNIQUE_CONSTRAINT":
@@ -822,10 +848,8 @@ def verify_purchase_constraints(cur, sql):
                 "dbo." + table,
             ).fetchone()
             require(
-                actual_default is not None
-                and str(actual_default[0]).casefold() == table
-                and normalize_purchase_expression(actual_default[2]) == expected[2],
-                f"Purchase default dbo.{table}.{name} expression or ownership differs from migration DDL.",
+                valid_purchase_default(actual_default, table, expected[2], expected[3]),
+                f"Purchase default dbo.{table}.{name} column, expression or ownership differs from migration DDL.",
             )
 
     primary = cur.execute(
