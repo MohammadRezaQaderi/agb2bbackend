@@ -48,11 +48,7 @@ BEGIN TRY
             ;THROW 51116, 'Setting repair marker exists without its exact archived source row.', 1;
         END;
     END
-    ELSE IF @DuplicateGroups = 0
-    BEGIN
-        /* Clean databases still receive the required unique index and marker. */
-    END
-    ELSE
+    ELSE IF @DuplicateGroups <> 0
     BEGIN
         IF @Apply <> 1 OR @AllowReviewedDuplicate <> 1 OR @DuplicateGroups <> 1
         BEGIN

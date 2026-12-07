@@ -320,15 +320,40 @@ python helper\db\rebuild_database.py --verify --target-database AGB2B_REHEARSAL_
 python helper\db\sqlserver_purchase_smoke.py --expected-server "%AG_DB_SERVER%"
 ```
 
+For the confirmed V3 post-grant/pre-setting checkpoint, validate the exact
+generated SQL on SQL Server before any continuation writes. This uses a fresh,
+target-guarded connection and `SET PARSEONLY`; it does not execute the batches
+and does not prove that migrations will succeed when physically executed. Then
+run the read-only inventory check. Only if both pass, `--apply` resumes after
+the already committed grants and does not invoke either grant migration again:
+
+```bat
+python helper\db\rebuild_database.py --validate-sql-syntax --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
+python helper\db\rebuild_database.py --diagnose-post-grant --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
+python helper\db\rebuild_database.py --apply --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup --expected-attempts "%QUIZ_ATTEMPTS%" --expected-answers "%QUIZ_ANSWERS%" --expected-skipped "%QUIZ_SKIPPED%" --expected-duplicates "%QUIZ_DUPLICATES%"
+python helper\db\rebuild_database.py --verify --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
+python helper\db\sqlserver_purchase_smoke.py --expected-server "%AG_DB_SERVER%"
+```
+
+The resume path requires the exact two-grant/pre-setting marker inventory,
+matching reconciliation and pre-grant baseline digests, unchanged historical
+capacity logs and archives, and exactly the expected per-purchaser grant
+changes. It stops on any additional insertion, deletion, balance change, or
+audit drift. Do not rerun account reconciliation or grant migrations. For any
+other interrupted checkpoint, stop and collect read-only diagnostics; do not
+remove markers or restore automatically.
+
 The purchase smoke uses mock payment evidence and rolls its transaction back.
 Capture the server/version query, all command output, marker inventory, and
 schema inventory in the rehearsal record. Durable `rehearsal_rebuild_started`,
 pre-grant preparation, account reconciliation, grant, repair, purchase and
-completion markers are preserved. If any stage fails after the started marker,
-do not rerun apply or delete markers; stop application writers, inspect
-the failure and committed quiz batches, and restore the original verified
-backup to a new disposable target before another rehearsal. A completed rerun
-is verification-only and makes no schema or capacity writes.
+completion markers are preserved. The exact V3 post-grant/pre-setting checkpoint
+can resume only through the syntax-validation, diagnostic, and guarded apply
+sequence above. For any other incomplete checkpoint, stop application writers,
+retain markers, collect read-only diagnostics, and obtain operator review
+before considering a separately restored rehearsal target. Never rerun grant
+migrations manually or delete markers. A completed rerun is verification-only
+and makes no schema or capacity writes.
 
 The final verifier compares every table and column produced by
 `db_creator.py` against the migrated database, including SQL type, length,

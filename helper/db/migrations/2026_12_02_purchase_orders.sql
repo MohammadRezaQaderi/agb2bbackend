@@ -41,6 +41,7 @@ IF @capacity_index_id IS NOT NULL AND (
         SELECT 1 FROM sys.indexes
         WHERE [object_id] = OBJECT_ID(N'[dbo].[capacity_package]')
           AND [index_id] = @capacity_index_id AND [is_unique] = 1
+          AND [is_disabled] = 0
           AND (
               [filter_definition] IS NULL OR LOWER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                   [filter_definition], '[', ''), ']', ''), '(', ''), ')', ''), ' ', ''))

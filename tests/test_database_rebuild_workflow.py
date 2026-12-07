@@ -308,6 +308,35 @@ def test_setting_repair_sql_has_transactional_marker_and_dependency_guards():
     assert "IF @Apply = 0" in sql and "ROLLBACK TRANSACTION;" in sql
 
 
+def test_generated_setting_repair_batch_has_no_empty_else_and_exact_operator_substitutions():
+    batch = rebuild_database.reviewed_setting_repair_batch(compatibility_enabled=True)
+    assert "DECLARE @Apply bit = 1;" in batch
+    assert "DECLARE @AllowReviewedDuplicate bit = 1;" in batch
+    assert not re.search(r"ELSE\s+IF\s+@DuplicateGroups\s*=\s*0\s+BEGIN\s*/\*.*?\*/\s*END\s+ELSE", batch, re.S)
+    assert "ELSE IF @DuplicateGroups <> 0" in batch
+
+
+def test_sql_syntax_validation_batches_include_generated_sql_and_unwrapped_triggers():
+    batches = rebuild_database.generated_sql_syntax_batches(compatibility_enabled=True)
+    names = [name for name, _sql, _params in batches]
+    assert {
+        "reviewed_setting_repair",
+        "reviewed_capacity_repair",
+        "product_schema",
+        "purchase_schema",
+        "purchase_trigger_1",
+        "purchase_trigger_2",
+        "purchase_trigger_3",
+        "quiz_batch",
+        "quiz_verify_batch",
+        "quiz_date_check",
+        "completion_marker",
+    } <= set(names)
+    setting = dict((name, sql) for name, sql, _params in batches)["reviewed_setting_repair"]
+    assert "ELSE IF @DuplicateGroups <> 0" in setting
+    assert "DECLARE @Apply bit = 1;" in setting
+
+
 def test_legacy_evidence_schema_is_exact_and_rejects_catalog_drift():
     expected = {
         "evidence_id": ("tinyint", 1, False),
@@ -586,6 +615,71 @@ def test_pregrant_baseline_uses_reconciliation_projection_and_protects_full_time
         snapshot_hash=stored_full_hash,
         counts=counts,
     )
+
+
+def test_v3_postgrant_recovery_validates_exact_grant_delta_and_preserves_history():
+    created = datetime(2026, 12, 6, 8, 0)
+    grant_edited = datetime(2026, 12, 7, 9, 0)
+    baseline = {
+        "capacity": [(1, 7, created, created)],
+        "packages": [(2, 1, 7, "AG", 2, 3, 5, created, created)],
+        "audit": [(10, 7, 1, 2, "AG", 2, 3, 1, created, created)],
+        "archives": [(7, None, "capacity", "retired", "retirement_capacity_parent", '{"id":9}', "a" * 64)],
+    }
+    for index, name in enumerate(rebuild_database.PSY, 1):
+        baseline["packages"].append((100 + index, 1, 7, name, 0, 0, 0, created, created))
+
+    current = {name: list(rows) for name, rows in baseline.items()}
+    current["capacity"].append((50, 8, created, created))
+    current_roles = [(7, "ins"), (8, "ocon")]
+    package_ids = {(row[2], row[3]): row[0] for row in current["packages"]}
+    for user_id, role in current_roles:
+        capacity_id = 1 if user_id == 7 else 50
+        for index, name in enumerate(rebuild_database.PSY, 1):
+            key = (user_id, name)
+            if user_id == 7:
+                before = next(row for row in baseline["packages"] if row[2:4] == key)
+                current["packages"] = [
+                    (row[0], row[1], row[2], row[3], 1, 0, 1, row[7], grant_edited)
+                    if row[2:4] == key
+                    else row
+                    for row in current["packages"]
+                ]
+                package_id = before[0]
+            else:
+                package_id = 1000 + index
+                current["packages"].append((package_id, capacity_id, user_id, name, 1, 0, 1, grant_edited, grant_edited))
+            package_ids[key] = package_id
+            current["audit"].append((2000 + user_id * 20 + index, user_id, capacity_id, package_id, name, 1, 0, 1, grant_edited, grant_edited))
+
+    report = rebuild_database.validate_post_grant_capacity_delta(baseline, current, current_roles)
+    assert report == {
+        "purchasers": 2,
+        "grant_packages": 2 * len(rebuild_database.PSY),
+        "new_capacity_parents": 1,
+        "new_capacity_packages": len(rebuild_database.PSY),
+        "new_grant_audit_rows": 2 * len(rebuild_database.PSY),
+    }
+
+    changed_balance = {name: list(rows) for name, rows in current.items()}
+    changed_balance["packages"][0] = (*changed_balance["packages"][0][:4], 99, 3, 102, *changed_balance["packages"][0][7:])
+    with pytest.raises(RuntimeError, match="Unrelated capacity package changed"):
+        rebuild_database.validate_post_grant_capacity_delta(baseline, changed_balance, current_roles)
+
+    deleted_history = {name: list(rows) for name, rows in current.items()}
+    deleted_history["audit"].pop(0)
+    with pytest.raises(RuntimeError, match="Historical capacity audit rows"):
+        rebuild_database.validate_post_grant_capacity_delta(baseline, deleted_history, current_roles)
+
+    extra_grant = {name: list(rows) for name, rows in current.items()}
+    extra_grant["audit"].append(current["audit"][1])
+    with pytest.raises(RuntimeError, match="Duplicate post-grant audit log"):
+        rebuild_database.validate_post_grant_capacity_delta(baseline, extra_grant, current_roles)
+
+    extra_archive = {name: list(rows) for name, rows in current.items()}
+    extra_archive["archives"].append((7, None, "capacity", "surprise", "unexpected", "{}", "b" * 64))
+    with pytest.raises(RuntimeError, match="capacity archive records changed"):
+        rebuild_database.validate_post_grant_capacity_delta(baseline, extra_archive, current_roles)
 
 
 def test_purchase_migration_stops_on_duplicate_entitlements_without_deleting():

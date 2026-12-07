@@ -32,6 +32,13 @@ CAPACITY_BASELINE_PROJECTIONS = {
     "archives": CAPACITY_RECONCILIATION_PROJECTIONS["archives"],
 }
 
+BASELINE_TO_RECONCILIATION_COLUMNS = {
+    "capacity": (0, 1),
+    "packages": (0, 1, 2, 3, 4, 5, 6),
+    "audit": None,
+    "archives": None,
+}
+
 
 def digest_records(rows):
     digest = hashlib.sha256()
@@ -59,6 +66,14 @@ def digest_query(cursor, sql):
 
 def projection_digests(cursor, projections):
     return {name: digest_query(cursor, query) for name, query in projections.items()}
+
+
+def reconciliation_digests_from_baseline(rows):
+    result = {}
+    for name, indexes in BASELINE_TO_RECONCILIATION_COLUMNS.items():
+        projected = rows[name] if indexes is None else [tuple(row[index] for index in indexes) for row in rows[name]]
+        result["logs" if name == "audit" else name] = digest_records(projected)
+    return result
 
 
 def canonical_sha256(value):

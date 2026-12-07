@@ -285,13 +285,7 @@ def repair_reviewed_setting(conn, compatibility_enabled):
         validate_legacy_duplicate_inventory(
             snapshot["phone_groups"], snapshot["setting_groups"], compatibility_enabled=False
         )
-    sql = (DB_DIR / "repair_reviewed_duplicate_settings.sql").read_text(encoding="utf-8-sig")
-    require(sql.count("DECLARE @Apply bit = 0;") == 1, "Unexpected reviewed setting repair script.")
-    sql = sql.replace("DECLARE @Apply bit = 0;", "DECLARE @Apply bit = 1;")
-    sql = sql.replace(
-        "DECLARE @AllowReviewedDuplicate bit = 0;",
-        f"DECLARE @AllowReviewedDuplicate bit = {int(compatibility_enabled)};",
-    )
+    sql = reviewed_setting_repair_batch(compatibility_enabled)
     execute_batch(conn, sql)
     require(
         not cur.execute(
@@ -300,6 +294,19 @@ def repair_reviewed_setting(conn, compatibility_enabled):
         "Duplicate settings remain after reviewed repair.",
     )
     return snapshot
+
+
+def reviewed_setting_repair_batch(compatibility_enabled):
+    sql = (DB_DIR / "repair_reviewed_duplicate_settings.sql").read_text(encoding="utf-8-sig")
+    require(
+        sql.count("DECLARE @Apply bit = 0;") == 1
+        and sql.count("DECLARE @AllowReviewedDuplicate bit = 0;") == 1,
+        "Unexpected reviewed setting repair script.",
+    )
+    return sql.replace("DECLARE @Apply bit = 0;", "DECLARE @Apply bit = 1;").replace(
+        "DECLARE @AllowReviewedDuplicate bit = 0;",
+        f"DECLARE @AllowReviewedDuplicate bit = {int(compatibility_enabled)};",
+    )
 
 
 def reviewed_setting_archive_rows(cur):
@@ -1280,7 +1287,11 @@ def save_capacity_evidence(conn):
 
 
 def capacity_baseline_snapshot(cur):
-    from helper.db.capacity_evidence import CAPACITY_BASELINE_PROJECTIONS, CAPACITY_RECONCILIATION_PROJECTIONS
+    from helper.db.capacity_evidence import (
+        CAPACITY_BASELINE_PROJECTIONS,
+        CAPACITY_RECONCILIATION_PROJECTIONS,
+        reconciliation_digests_from_baseline,
+    )
 
     rows = {}
     full_digests = {}
@@ -1288,11 +1299,15 @@ def capacity_baseline_snapshot(cur):
         values = [tuple(row) for row in cur.execute(sql).fetchall()]
         rows[name] = values
         full_digests[name] = digest_records(values)
-    # The reconciliation-compatible values must come from the canonical
-    # narrow projections, not from the timestamped recovery snapshot.
+    # Query both canonical projections and prove that the narrow view derived
+    # from the saved full rows is byte-for-byte identical.
     from helper.db.capacity_evidence import projection_digests
 
     narrow_digests = projection_digests(cur, CAPACITY_RECONCILIATION_PROJECTIONS)
+    require(
+        narrow_digests == reconciliation_digests_from_baseline(rows),
+        "Canonical reconciliation projection differs from the row-level baseline projection.",
+    )
     return rows, narrow_digests, full_digests
 
 
@@ -1387,9 +1402,13 @@ def capacity_baseline_matches(rows, narrow_digests, full_digests, *, reconciliat
     )
 
 
-def verify_capacity_baseline(conn):
-    """Independently verify both baseline digests against live rows and account evidence."""
-    from helper.db.capacity_evidence import canonical_sha256, combined_capacity_hash
+def verify_capacity_baseline(conn, *, require_live_pregrant=True):
+    """Verify stored row data, reconciliation hash, and optionally pre-grant live equality."""
+    from helper.db.capacity_evidence import (
+        canonical_sha256,
+        combined_capacity_hash,
+        reconciliation_digests_from_baseline,
+    )
 
     cur = conn.cursor()
     try:
@@ -1405,22 +1424,25 @@ def verify_capacity_baseline(conn):
         require(set(rows) == {"capacity", "packages", "audit", "archives"}, "Baseline snapshot keys differ.")
         stored_rows = {name: [tuple(row) for row in values] for name, values in rows.items()}
         full_digests = {name: digest_records(values) for name, values in stored_rows.items()}
+        baseline_narrow_digests = reconciliation_digests_from_baseline(stored_rows)
         require(
             canonical_sha256(full_digests) == str(stored[1]).strip().casefold(),
             "Stored full capacity snapshot digest does not match its row-level inventory.",
         )
-        current_rows, narrow_digests, current_full_digests = capacity_baseline_snapshot(cur)
-        require(
-            json.dumps(current_rows, ensure_ascii=False, separators=(",", ":"), default=str)
-            == json.dumps(stored_rows, ensure_ascii=False, separators=(",", ":"), default=str)
-            and canonical_sha256(current_full_digests) == str(stored[1]).strip().casefold(),
-            "Live capacity inventory or timestamps changed after baseline capture.",
-        )
+        if require_live_pregrant:
+            current_rows, current_narrow, current_full = capacity_baseline_snapshot(cur)
+            require(
+                json.dumps(current_rows, ensure_ascii=False, separators=(",", ":"), default=str)
+                == json.dumps(stored_rows, ensure_ascii=False, separators=(",", ":"), default=str)
+                and canonical_sha256(current_full) == str(stored[1]).strip().casefold()
+                and current_narrow == baseline_narrow_digests,
+                "Live capacity inventory or timestamps changed after baseline capture.",
+            )
         counts = tuple(int(stored[index]) for index in (2, 3, 4, 5))
         require(
             capacity_baseline_matches(
                 stored_rows,
-                narrow_digests,
+                baseline_narrow_digests,
                 full_digests,
                 reconciliation_hash=str(stored[0]).strip().casefold(),
                 snapshot_hash=str(stored[1]).strip().casefold(),
@@ -1433,7 +1455,7 @@ def verify_capacity_baseline(conn):
         ).fetchone()
         require(
             account_hash is not None
-            and combined_capacity_hash(narrow_digests) == str(account_hash[0]).strip().casefold(),
+            and combined_capacity_hash(baseline_narrow_digests) == str(account_hash[0]).strip().casefold(),
             "Pre-grant baseline no longer matches committed account reconciliation evidence.",
         )
         return {"counts": counts, "reconciliation_sha256": str(stored[0]).strip().casefold(),
@@ -1557,6 +1579,8 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
     if require_capacity_evidence:
         verify_capacity_evidence(cur)
     require(all(exists(cur, t) for t in TABLES), "Purchase schema incomplete.")
+    require(PRODUCT in markers(cur), "Canonical product migration marker is missing.")
+    verify_product_schema(cur)
     purchase_sql = (DB_DIR / "migrations" / "2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
     verify_purchase_columns(cur, purchase_sql)
     verify_purchase_constraints(cur, purchase_sql)
@@ -1748,8 +1772,182 @@ def validate_grant_inventory(role_rows, package_rows, audit_rows):
     }
 
 
+def _record_token(row):
+    return json.dumps(tuple(row), ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _baseline_datetime(value):
+    from datetime import datetime
+
+    return datetime.fromisoformat(value) if isinstance(value, str) else value
+
+
+def validate_post_grant_capacity_delta(baseline, current, role_rows):
+    """Prove the two grant migrations are the only changes from the durable baseline."""
+    baseline_parents = [tuple(row) for row in baseline["capacity"]]
+    current_parents = [tuple(row) for row in current["capacity"]]
+    baseline_packages = [tuple(row) for row in baseline["packages"]]
+    current_packages = [tuple(row) for row in current["packages"]]
+    baseline_logs = [tuple(row) for row in baseline["audit"]]
+    current_logs = [tuple(row) for row in current["audit"]]
+    baseline_archives = [tuple(row) for row in baseline["archives"]]
+    current_archives = [tuple(row) for row in current["archives"]]
+
+    purchasers = {}
+    for user_id, raw_role in role_rows:
+        role = str(raw_role).casefold()
+        if role == "wcon":
+            role = "ocon"
+        require(role in ROLES, f"Unexpected purchaser role {role!r} in post-grant comparison.")
+        require(int(user_id) not in purchasers, "Duplicate purchaser identity in post-grant comparison.")
+        purchasers[int(user_id)] = role
+    grant_keys = {(user_id, package) for user_id in purchasers for package in PSY}
+
+    def keyed(rows, key_fn, label):
+        result = {}
+        for row in rows:
+            key = key_fn(row)
+            require(key not in result, f"Duplicate {label} inventory key: {key}.")
+            result[key] = row
+        return result
+
+    before_parents = keyed(baseline_parents, lambda row: int(row[0]), "pre-grant capacity parent")
+    after_parents = keyed(current_parents, lambda row: int(row[0]), "post-grant capacity parent")
+    before_parent_users = {int(row[1]) for row in baseline_parents}
+    require(len(before_parent_users) == len(baseline_parents), "Pre-grant capacity parents are duplicated by user.")
+    current_parent_users = {int(row[1]) for row in current_parents}
+    require(len(current_parent_users) == len(current_parents), "Post-grant capacity parents are duplicated by user.")
+    expected_new_parent_users = set(purchasers) - before_parent_users
+    new_parent_rows = [row for key, row in after_parents.items() if key not in before_parents]
+    require(
+        {int(row[1]) for row in new_parent_rows} == expected_new_parent_users
+        and len(new_parent_rows) == len(expected_new_parent_users)
+        and all(row[2] is not None and row[3] is not None for row in new_parent_rows),
+        "New capacity parents do not exactly cover purchaser users that lacked a pre-grant parent.",
+    )
+    require(
+        all(after_parents.get(key) == row for key, row in before_parents.items()),
+        "A pre-existing capacity parent was deleted or changed by the grant migrations.",
+    )
+    require(
+        set(after_parents) == set(before_parents) | {int(row[0]) for row in new_parent_rows},
+        "Unexpected capacity parent insertion or deletion.",
+    )
+    parent_owner = {int(row[0]): int(row[1]) for row in current_parents}
+
+    before_by_key = keyed(baseline_packages, lambda row: (int(row[2]), str(row[3])), "pre-grant package")
+    after_by_key = keyed(current_packages, lambda row: (int(row[2]), str(row[3])), "post-grant package")
+    require(
+        len({int(row[0]) for row in baseline_packages}) == len(baseline_packages)
+        and len({int(row[0]) for row in current_packages}) == len(current_packages),
+        "Capacity package identity is duplicated.",
+    )
+    require(
+        all(
+            parent_owner.get(int(row[1])) == int(row[2])
+            for row in current_packages
+        ),
+        "A capacity package refers to a missing or differently owned capacity parent.",
+    )
+    expected_keys = set(before_by_key) | grant_keys
+    require(set(after_by_key) == expected_keys, "Unexpected package insertion or deletion after grants.")
+    before_package_ids = {int(row[0]) for row in baseline_packages}
+    expected_grants = {}
+    for key in sorted(grant_keys):
+        after = after_by_key[key]
+        require(
+            int(after[1]) in parent_owner and parent_owner[int(after[1])] == key[0],
+            f"Post-grant package has an unexpected parent: {key}.",
+        )
+        before = before_by_key.get(key)
+        if before is None:
+            require(
+                int(after[4]) == 1 and int(after[5]) == 0 and int(after[6]) == 1
+                and after[7] is not None and after[8] is not None,
+                f"New purchaser package does not match the exact initial grant: {key}.",
+            )
+        else:
+            require(
+                int(before[0]) == int(after[0])
+                and int(before[1]) == int(after[1])
+                and int(before[2]) == int(after[2])
+                and str(before[3]) == str(after[3])
+                and before[7] == after[7],
+                f"Existing granted package identity or creation timestamp changed: {key}.",
+            )
+            require(
+                before[4] is not None and before[5] is not None and before[6] is not None
+                and int(before[4]) >= 0 and int(before[5]) >= 0 and int(before[6]) >= 0,
+                f"Pre-grant package counters are invalid: {key}.",
+            )
+            expected_allowed = int(before[4]) + 1
+            expected_total = max(int(before[6]), int(before[4]) + int(before[5])) + 1
+            require(
+                expected_allowed <= 2**31 - 1 and expected_total <= 2**31 - 1
+                and
+                int(after[4]) == expected_allowed
+                and int(after[5]) == int(before[5])
+                and int(after[6]) == expected_total
+                and after[8] is not None,
+                f"Granted package balance differs from the exact migration delta: {key}.",
+            )
+            require(
+                before[8] is not None and _baseline_datetime(after[8]) >= _baseline_datetime(before[8]),
+                f"Granted package edited timestamp moved backwards or is missing: {key}.",
+            )
+        expected_grants[key] = after
+
+    for key, before in before_by_key.items():
+        if key not in grant_keys:
+            require(
+                _record_token(after_by_key[key]) == _record_token(before),
+                f"Unrelated capacity package changed during grants: {key}.",
+            )
+    new_package_ids = {int(row[0]) for key, row in after_by_key.items() if key not in before_by_key}
+    require(new_package_ids.isdisjoint(before_package_ids), "New capacity package reused a historical identity.")
+
+    before_logs_by_id = keyed(baseline_logs, lambda row: int(row[0]), "pre-grant audit log")
+    after_logs_by_id = keyed(current_logs, lambda row: int(row[0]), "post-grant audit log")
+    require(
+        all(after_logs_by_id.get(log_id) == row for log_id, row in before_logs_by_id.items()),
+        "Historical capacity audit rows were deleted or changed.",
+    )
+    new_logs = [row for log_id, row in after_logs_by_id.items() if log_id not in before_logs_by_id]
+    logs_by_key = keyed(new_logs, lambda row: (int(row[1]), str(row[4])), "new grant audit")
+    require(set(logs_by_key) == grant_keys, "New capacity audit rows do not exactly cover purchaser/package grants.")
+    for key, log in logs_by_key.items():
+        package = expected_grants[key]
+        require(
+            int(log[2]) == int(package[1])
+            and int(log[3]) == int(package[0])
+            and int(log[5]) == int(package[4])
+            and int(log[6]) == int(package[5])
+            and int(log[7]) == 1,
+            f"New audit record does not match its granted package: {key}.",
+        )
+        require(
+            log[8] is not None and log[9] is not None
+            and _baseline_datetime(log[8]) >= _baseline_datetime(package[8])
+            and _baseline_datetime(log[9]) >= _baseline_datetime(package[8]),
+            f"Grant audit timestamp predates its package update: {key}.",
+        )
+    require(len(new_logs) == len(grant_keys), "Additional or missing capacity audit records were found.")
+    require(
+        [_record_token(row) for row in current_archives]
+        == [_record_token(row) for row in baseline_archives],
+        "Historical capacity archive records changed during grants.",
+    )
+    return {
+        "purchasers": len(purchasers),
+        "grant_packages": len(grant_keys),
+        "new_capacity_parents": len(new_parent_rows),
+        "new_capacity_packages": len(new_package_ids),
+        "new_grant_audit_rows": len(new_logs),
+    }
+
+
 def diagnose_post_grant_checkpoint(conn, *, compatibility_enabled):
-    """Read-only validation; stop when row-level pre-grant evidence cannot be reconstructed."""
+    """Read-only validation of the exact post-grant/pre-setting continuation point."""
     cur = conn.cursor()
     current = markers(cur)
     require(
@@ -1763,7 +1961,11 @@ def diagnose_post_grant_checkpoint(conn, *, compatibility_enabled):
     validate_post_account_inventory(
         legacy["phone_groups"], legacy["setting_groups"], compatibility_enabled=compatibility_enabled
     )
+    baseline_evidence = verify_capacity_baseline(conn, require_live_pregrant=False)
+    baseline = baseline_evidence["snapshot"]
+    current_rows, _narrow, _full = capacity_baseline_snapshot(cur)
     role_rows = cur.execute("SELECT user_id,role FROM dbo.users WHERE role IN ('ins','sch','ocon') ORDER BY user_id").fetchall()
+    delta_inventory = validate_post_grant_capacity_delta(baseline, current_rows, role_rows)
     values = ",".join("(?)" for _ in PSY)
     package_rows = cur.execute(
         f"""SELECT u.user_id,u.role,p.package_name,p.capacity_package_id,p.capacity_id,c.user_id,
@@ -1792,36 +1994,19 @@ def diagnose_post_grant_checkpoint(conn, *, compatibility_enabled):
         if exists(cur, CAPACITY_EVIDENCE_TABLE)
         else None
     )
-    baseline_exists = exists(cur, CAPACITY_BASELINE_TABLE)
-    if baseline_exists:
-        verify_capacity_baseline_schema(cur)
-    baseline_rows = (
-        int(scalar(cur, f"SELECT COUNT_BIG(*) FROM dbo.{CAPACITY_BASELINE_TABLE}")) if baseline_exists else None
-    )
-    reconciliation_hash = scalar(
-        cur, "SELECT capacity_after_hash FROM dbo.account_reconciliation_evidence WHERE evidence_id=1"
-    )
-    # The account record stores a one-way digest. Grant audit rows prove the
-    # post-grant values, but do not distinguish inserted package/parent rows
-    # from incremented rows or restore the pre-grant edited timestamps.
     report = {
-        "status": "RECOVERY_BLOCKED_PREGRANT_CAPACITY_INVENTORY_NOT_RECONSTRUCTIBLE",
+        "status": "POST_GRANT_RECOVERY_VALIDATED_NO_WRITES",
         "markers": sorted(current),
-        "account_evidence_capacity_sha256": str(reconciliation_hash).strip().casefold(),
+        "account_evidence_capacity_sha256": baseline_evidence["reconciliation_sha256"],
+        "baseline_snapshot_sha256": baseline_evidence["snapshot_sha256"],
         "grant_inventory": grant_inventory,
+        "capacity_delta_inventory": delta_inventory,
         "quiz_destination_counts": target_counts,
         "capacity_evidence_rows": capacity_evidence_rows,
-        "pregrant_row_inventory_available": baseline_rows == 1,
-        "pregrant_baseline_rows": baseline_rows,
         "writes_performed": False,
     }
     print(json.dumps(report, sort_keys=True), flush=True)
-    raise RuntimeError(
-        "Safe continuation stopped: the committed account-reconciliation evidence has only a one-way "
-        "pre-grant capacity digest and no durable pre-grant row-level inventory. Exact package/parent rows "
-        "and edited timestamps cannot be reconstructed from grant logs; no repair, product, payment, or quiz "
-        "stages were run."
-    )
+    return report
 
 
 def diagnose_partial_grant_checkpoint(conn):
@@ -1961,13 +2146,19 @@ def prepare_account_reconciliation(conn, server):
         conn.close()
 
 
-def continue_after_account_reconciliation(args, conn):
+def continue_after_account_reconciliation(args, conn, *, grants_already_applied=False):
     from helper.db.account_reconciliation import verify_sql_reconciliation
 
     cur = conn.cursor()
     current = markers(cur)
-    validate_pre_grant_checkpoint(current)
-    verify_sql_reconciliation(cur)
+    if grants_already_applied:
+        require(classify_rebuild_checkpoint(current) == "post_grant_pre_setting",
+                "Resume requires the exact two-grant/pre-setting checkpoint.")
+        diagnose_post_grant_checkpoint(conn, compatibility_enabled=args.legacy_rehearsal_compatibility)
+        verify_sql_reconciliation(cur, verify_capacity=False, verify_settings=True)
+    else:
+        validate_pre_grant_checkpoint(current)
+        verify_sql_reconciliation(cur)
     snapshot = legacy_duplicate_snapshot(cur)
     validate_post_account_inventory(
         snapshot["phone_groups"],
@@ -1976,40 +2167,43 @@ def continue_after_account_reconciliation(args, conn):
     )
     if args.legacy_rehearsal_compatibility:
         validate_setting_repair_snapshot(snapshot)
-    before = balance_snapshot(cur)
-    audit_before = grant_audit_snapshot(cur)
-    role_rows = cur.execute("SELECT user_id,role FROM dbo.users WHERE role IN ('ins','sch','ocon')").fetchall()
-    grant_users = users_requiring_grants(role_rows, current)
-    # A row-level baseline is committed and matched to the account evidence
-    # before the first irreversible grant stage can start.
-    save_capacity_baseline(conn)
-    conn.close()
-    baseline_conn = connect(args.expected_server)
-    try:
-        baseline_report = verify_capacity_baseline(baseline_conn)
-        print(
-            "PREGRANT_CAPACITY_BASELINE_COMMIT_VERIFIED "
-            + json.dumps(baseline_report, sort_keys=True),
-            flush=True,
-        )
-    finally:
-        baseline_conn.close()
+    if grants_already_applied:
+        legacy_snapshot = snapshot
+    else:
+        before = balance_snapshot(cur)
+        audit_before = grant_audit_snapshot(cur)
+        role_rows = cur.execute("SELECT user_id,role FROM dbo.users WHERE role IN ('ins','sch','ocon')").fetchall()
+        grant_users = users_requiring_grants(role_rows, current)
+        # A row-level baseline is committed and independently matched to
+        # account evidence before the first irreversible grant stage can start.
+        save_capacity_baseline(conn)
+        conn.close()
+        baseline_conn = connect(args.expected_server)
+        try:
+            baseline_report = verify_capacity_baseline(baseline_conn)
+            print(
+                "PREGRANT_CAPACITY_BASELINE_COMMIT_VERIFIED "
+                + json.dumps({key: value for key, value in baseline_report.items() if key != "snapshot"}, sort_keys=True),
+                flush=True,
+            )
+        finally:
+            baseline_conn.close()
 
-    # Initial PSY grants happen only after the account inventory has been approved.
-    run_script(args.expected_server, "live_migration.py")
-    conn = connect(args.expected_server)
-    cur = conn.cursor()
-    require(set(GRANTS).issubset(markers(cur)), "Both purchaser grant migrations must be present.")
-    verify_grant_audit_delta(audit_before, grant_audit_snapshot(cur), grant_users)
-    legacy_snapshot = legacy_duplicate_snapshot(cur)
+        run_script(args.expected_server, "live_migration.py")
+        conn = connect(args.expected_server)
+        cur = conn.cursor()
+        require(set(GRANTS).issubset(markers(cur)), "Both purchaser grant migrations must be present.")
+        verify_grant_audit_delta(audit_before, grant_audit_snapshot(cur), grant_users)
+        legacy_snapshot = legacy_duplicate_snapshot(cur)
     repaired_setting_snapshot = repair_reviewed_setting(conn, args.legacy_rehearsal_compatibility)
-    expected = expected_balances(before, grant_users)
-    observed = balance_snapshot(cur)
-    require(
-        all(observed.get(key) == value for key, value in expected.items())
-        and all(value == (0, 0) for key, value in observed.items() if key not in expected),
-        "Capacity aggregate changed beyond the approved grants; stop.",
-    )
+    if not grants_already_applied:
+        expected = expected_balances(before, grant_users)
+        observed = balance_snapshot(cur)
+        require(
+            all(observed.get(key) == value for key, value in expected.items())
+            and all(value == (0, 0) for key, value in observed.items() if key not in expected),
+            "Capacity aggregate changed beyond the approved grants; stop.",
+        )
     ensure_product_schema(conn)
     purchase_schema(conn)
     verify_fresh_schema_parity(cur)
@@ -2087,6 +2281,90 @@ def continue_after_account_reconciliation(args, conn):
     print("REBUILD_COMPLETE; run rollback-only purchase smoke separately.", flush=True)
 
 
+def generated_sql_syntax_batches(compatibility_enabled):
+    from helper.db.migrate_quiz_answers import BATCH_SQL, DATE_CHECK_SQL, VERIFY_BATCH_SQL
+
+    batches = [
+        ("reviewed_setting_repair", reviewed_setting_repair_batch(compatibility_enabled), ()),
+        ("quiz_batch", BATCH_SQL, ("[]", "[]")),
+        ("quiz_verify_batch", VERIFY_BATCH_SQL, ("[]", "[]")),
+        ("quiz_date_check", DATE_CHECK_SQL, ("[]",)),
+        ("completion_marker", f"BEGIN TRANSACTION; INSERT dbo.schema_migrations(name) VALUES (N'{COMPLETE}'); COMMIT TRANSACTION;", ()),
+    ]
+
+    capacity_sql = (DB_DIR / "repair_reviewed_capacity_duplicates.sql").read_text(encoding="utf-8-sig")
+    require(capacity_sql.count("DECLARE @Apply bit = 0;") == 1, "Unexpected capacity repair script.")
+    capacity_sql = capacity_sql.replace("DECLARE @Apply bit = 0;", "DECLARE @Apply bit = 1;")
+    require(capacity_sql.count("DECLARE @SclPolicy nvarchar(20) = NULL;") == 1,
+            "Unexpected capacity repair policy declaration.")
+    capacity_sql = capacity_sql.replace(
+        "DECLARE @SclPolicy nvarchar(20) = NULL;", "DECLARE @SclPolicy nvarchar(20) = N'preserve_sum';"
+    )
+    batches.append(("reviewed_capacity_repair", add_marker_before_commit(capacity_sql, REPAIR), ()))
+
+    product_sql = product_table_ddl()
+    batches.append(
+        (
+            "product_schema",
+            f"BEGIN TRANSACTION; {product_sql}; INSERT dbo.schema_migrations(name) VALUES (N'{PRODUCT}'); COMMIT TRANSACTION;",
+            (),
+        )
+    )
+    purchase_sql = (DB_DIR / "migrations" / "2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
+    batches.append(("purchase_schema", add_marker_before_commit(purchase_sql, PAYMENT), ()))
+    # PARSEONLY sees EXEC(N'...') as an opaque string, so parse each exact
+    # dynamic trigger body separately after applying SQL string unescaping.
+    dynamic_bodies = re.findall(r"EXEC\(N'((?:''|[^'])*)'\);", purchase_sql, re.S | re.I)
+    require(len(dynamic_bodies) == 3, "Expected the three canonical purchase trigger bodies.")
+    batches.extend((f"purchase_trigger_{index}", body.replace("''", "'"), ()) for index, body in enumerate(dynamic_bodies, 1))
+    return batches
+
+
+def syntax_validation_state(cur):
+    return (
+        tuple(sorted(markers(cur))),
+        int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.setting")),
+        int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_attempt")),
+        int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer")),
+        int(scalar(cur, "SELECT @@TRANCOUNT")),
+    )
+
+
+def validate_sql_syntax(conn, compatibility_enabled):
+    """Use SQL Server PARSEONLY on generated batches; this does not execute them."""
+    cur = conn.cursor()
+    before = syntax_validation_state(cur)
+    validated = []
+    parse_only_enabled = False
+    try:
+        cur.execute("SET PARSEONLY ON")
+        parse_only_enabled = True
+        for name, sql, params in generated_sql_syntax_batches(compatibility_enabled):
+            cur.execute(sql, *params)
+            validated.append(name)
+            print(f"SQL_PARSEONLY_PASS {name}", flush=True)
+        cur.execute("SET PARSEONLY OFF")
+        parse_only_enabled = False
+    finally:
+        if parse_only_enabled:
+            try:
+                cur.execute("SET PARSEONLY OFF")
+            except Exception:
+                pass
+        cur.close()
+    after_cur = conn.cursor()
+    try:
+        after = syntax_validation_state(after_cur)
+    finally:
+        after_cur.close()
+    require(before == after, "SQL syntax validation changed database state; stop for review.")
+    print(
+        "SQL_SYNTAX_VALIDATION_PASS; PARSEONLY checked generated batches without execution.",
+        flush=True,
+    )
+    return validated
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -2095,6 +2373,7 @@ def main():
     modes.add_argument("--apply", action="store_true")
     modes.add_argument("--verify", action="store_true")
     modes.add_argument("--diagnose-post-grant", action="store_true")
+    modes.add_argument("--validate-sql-syntax", action="store_true")
     parser.add_argument(
         "--target-database", required=True, help="Must be the newly restored AGB2B_REHEARSAL_COPY target."
     )
@@ -2123,6 +2402,14 @@ def main():
             run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
             print("NO_SCHEMA_OR_CAPACITY_WRITES", flush=True)
             return
+        if args.validate_sql_syntax:
+            require(
+                classify_rebuild_checkpoint(current) == "post_grant_pre_setting",
+                "SQL syntax validation requires the exact post-grant/pre-setting checkpoint.",
+            )
+            require(args.legacy_rehearsal_compatibility, "SQL validation requires reviewed rehearsal compatibility mode.")
+            validate_sql_syntax(conn, compatibility_enabled=True)
+            return
         if args.apply:
             from helper.db.account_reconciliation import verify_sql_reconciliation
 
@@ -2133,7 +2420,9 @@ def main():
             checkpoint = classify_rebuild_checkpoint(current)
             if checkpoint == "post_grant_pre_setting":
                 require(args.legacy_rehearsal_compatibility, "Post-grant recovery requires the exact reviewed legacy mode.")
-                diagnose_post_grant_checkpoint(conn, compatibility_enabled=True)
+                require(args.confirm_offline_and_verified_backup, "Explicit offline/backup confirmation required.")
+                continue_after_account_reconciliation(args, conn, grants_already_applied=True)
+                return
             if checkpoint == "partial_grant_recovery_required":
                 diagnose_partial_grant_checkpoint(conn)
             require(checkpoint == "pre_grant", "Apply is not at an exact supported migration checkpoint.")
@@ -2144,6 +2433,7 @@ def main():
         if args.diagnose_post_grant:
             require(args.legacy_rehearsal_compatibility, "Read-only diagnosis requires explicit reviewed legacy mode.")
             diagnose_post_grant_checkpoint(conn, compatibility_enabled=True)
+            return
         require(
             current <= set(LIVE_MARKERS + GRANTS) and not exists(cur, "ocon") and exists(cur, "wCon"),
             "Not a fresh legacy restore or it contains unknown migration markers; inspect before proceeding.",
