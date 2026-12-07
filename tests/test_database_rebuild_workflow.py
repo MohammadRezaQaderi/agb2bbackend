@@ -164,6 +164,7 @@ def test_fresh_schema_parity_manifest_matches_all_creator_tables_and_legacy_exce
         "capacity_old",
         "schema_migrations",
         "rebuild_capacity_evidence",
+        "rebuild_capacity_baseline",
         "rebuild_legacy_evidence",
         "account_reconciliation_archive",
         "account_reconciliation_evidence",
@@ -448,6 +449,25 @@ def test_durable_capacity_evidence_schema_is_checked_against_sqlserver_catalog_s
     )
 
 
+def test_pregrant_baseline_schema_requires_exact_catalog_shape():
+    columns = {
+        "baseline_id": ("tinyint", 1, False),
+        "pregrant_capacity_hash": ("char", 64, False),
+        "capacity_rows": ("bigint", 8, False),
+        "package_rows": ("bigint", 8, False),
+        "audit_rows": ("bigint", 8, False),
+        "capacity_archive_rows": ("bigint", 8, False),
+        "snapshot_json": ("nvarchar", -1, False),
+    }
+    flags = {"check_enabled": True, "check_trusted": True, "pk_enabled": True}
+    assert rebuild_database.validate_capacity_baseline_schema(
+        columns, "([baseline_id]=(1))", ("baseline_id",), **flags
+    )
+    assert not rebuild_database.validate_capacity_baseline_schema(
+        {**columns, "snapshot_json": ("varchar", -1, False)}, "([baseline_id]=(1))", ("baseline_id",), **flags
+    )
+
+
 def test_purchase_migration_stops_on_duplicate_entitlements_without_deleting():
     sql = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8")
     assert "GROUP BY [user_id], [package_name]" in sql
@@ -460,7 +480,7 @@ def test_purchase_index_guard_uses_valid_tsql_if_block():
     sql = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8")
     guard = sql.split("IF @capacity_index_id IS NOT NULL AND (", 1)[1]
     guard = guard.split("IF @capacity_index_id IS NULL", 1)[0]
-    assert re.search(r"\)\s*BEGIN\s*THROW 51004, '[^']+', 1;\s*END;\s*$", guard)
+    assert re.search(r"\)\s*BEGIN\s*;THROW 51004, '[^']+', 1;\s*END;\s*$", guard)
 
 
 def test_reviewed_capacity_repair_is_targeted_and_rejects_unknown_rows():

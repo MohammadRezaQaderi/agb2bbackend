@@ -178,7 +178,9 @@ def test_apply_command_passes_live_connection_to_continuation(monkeypatch):
     monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
     monkeypatch.setattr(rebuild, "connect", lambda _server: conn)
     monkeypatch.setattr(rebuild, "markers", lambda _cursor: markers)
-    monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor: None)
+    monkeypatch.setattr(
+        "helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor, **_kwargs: None
+    )
     continuation_called = []
 
     def continue_run(_args, connection):
@@ -206,13 +208,14 @@ def test_apply_command_passes_live_connection_to_continuation(monkeypatch):
 
 
 def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(monkeypatch):
-    initial, after_grants, final = StrictConnection(), StrictConnection(), StrictConnection()
-    connections = iter((initial, after_grants, final))
+    initial, after_grants, *later = [StrictConnection() for _ in range(6)]
+    connections = iter((initial, after_grants, *later))
     pregrant = set(
         rebuild.LIVE_MARKERS + (rebuild.REPAIR, rebuild.STARTED, rebuild.PREPARED, rebuild.ACCOUNT_RECONCILIATION)
     )
     grants_done = False
     stages = []
+    durability_events = []
     snapshot = {
         "phone_groups": rebuild.EXPECTED_PHONE_GROUPS,
         "setting_groups": {rebuild.EXPECTED_SETTING_GROUP},
@@ -223,10 +226,13 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
     monkeypatch.setattr(rebuild, "markers", lambda _cursor: pregrant | set(rebuild.GRANTS) if grants_done else pregrant)
     monkeypatch.setattr(rebuild, "legacy_duplicate_snapshot", lambda _cursor: snapshot)
     monkeypatch.setattr(rebuild, "validate_setting_repair_snapshot", lambda _snapshot: (1, "setting-hash"))
-    monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor: None)
+    monkeypatch.setattr(
+        "helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor, **_kwargs: None
+    )
     monkeypatch.setattr(rebuild, "balance_snapshot", lambda _cursor: {})
     monkeypatch.setattr(rebuild, "grant_audit_snapshot", lambda _cursor: [])
     monkeypatch.setattr(rebuild, "users_requiring_grants", lambda _rows, _markers: [])
+    monkeypatch.setattr(rebuild, "save_capacity_baseline", lambda _conn: None)
     monkeypatch.setattr(rebuild, "verify_grant_audit_delta", lambda *_args: None)
     monkeypatch.setattr(rebuild, "repair_reviewed_setting", lambda *_args: snapshot)
     monkeypatch.setattr(rebuild, "expected_balances", lambda *_args: {})
@@ -234,16 +240,24 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
     monkeypatch.setattr(rebuild, "purchase_schema", lambda _conn: None)
     monkeypatch.setattr(rebuild, "verify_fresh_schema_parity", lambda _cursor: None)
     monkeypatch.setattr(rebuild, "quiz_plan", lambda _cursor: (0, 0, 0, 0))
-    monkeypatch.setattr(rebuild, "verify", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(rebuild, "save_capacity_evidence", lambda _conn: None)
-    monkeypatch.setattr(rebuild, "save_legacy_evidence", lambda *_args: None)
-    monkeypatch.setattr(rebuild, "execute_batch", lambda *_args: None)
+    monkeypatch.setattr(rebuild, "verify", lambda *_args, **_kwargs: durability_events.append("verify"))
+    monkeypatch.setattr(
+        rebuild, "save_capacity_evidence", lambda _conn: durability_events.append("capacity-evidence-commit")
+    )
+    monkeypatch.setattr(
+        rebuild, "save_legacy_evidence", lambda *_args: durability_events.append("legacy-evidence-commit")
+    )
+    monkeypatch.setattr(
+        rebuild, "execute_batch", lambda *_args: durability_events.append("completion-marker-transaction")
+    )
 
     def run_script(_server, name, *args):
         nonlocal grants_done
         stages.append((name, args))
         if name == "live_migration.py":
             grants_done = True
+        if name == "migrate_quiz_answers.py" and args and args[0] == "--verify-only":
+            durability_events.append("independent-quiz-verification")
 
     monkeypatch.setattr(rebuild, "run_script", run_script)
     monkeypatch.setattr(
@@ -270,11 +284,116 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
 
     rebuild.main()
 
-    assert initial.closed and after_grants.closed and final.closed
+    assert all(connection.closed for connection in (initial, after_grants, *later))
     migration_stages = [stage[0] for stage in stages]
     assert migration_stages.index("live_migration.py") < migration_stages.index("migrate_quiz_answers.py")
     assert [args[0] for name, args in stages if name == "migrate_quiz_answers.py"] == [
         "--dry-run",
         "--apply",
         "--verify-only",
+        "--verify-only",
     ]
+    assert durability_events.index("capacity-evidence-commit") < durability_events.index("completion-marker-transaction")
+    assert durability_events.index("legacy-evidence-commit") < durability_events.index("completion-marker-transaction")
+    assert durability_events.index("independent-quiz-verification") < durability_events.index(
+        "completion-marker-transaction"
+    )
+    assert durability_events.index("completion-marker-transaction") < max(
+        index for index, event in enumerate(durability_events) if event == "verify"
+    )
+
+
+def test_post_grant_apply_routes_to_read_only_recovery_and_never_reruns_grants(monkeypatch):
+    conn = StrictConnection()
+    checkpoint = rebuild.post_grant_checkpoint_markers()
+    calls = []
+    monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
+    monkeypatch.setattr(rebuild, "connect", lambda _server: conn)
+    monkeypatch.setattr(rebuild, "markers", lambda _cursor: checkpoint)
+    monkeypatch.setattr(rebuild, "run_script", lambda *_args: pytest.fail("must not run a migration"))
+
+    def diagnose(_conn, *, compatibility_enabled):
+        calls.append(compatibility_enabled)
+        raise RuntimeError("recovery stopped read-only")
+
+    monkeypatch.setattr(rebuild, "diagnose_post_grant_checkpoint", diagnose)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "rebuild_database.py",
+            "--apply",
+            "--legacy-rehearsal-compatibility",
+            "--target-database",
+            rebuild.TARGET,
+            "--expected-server",
+            "offline-fake",
+            "--confirm-offline-and-verified-backup",
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match="recovery stopped read-only"):
+        rebuild.main()
+
+    assert calls == [True]
+    assert conn.closed
+
+
+def test_checkpoint_classification_is_exact_and_partial_grants_are_not_restartable():
+    pregrant = rebuild.pre_grant_checkpoint_markers()
+    assert rebuild.classify_rebuild_checkpoint(pregrant) == "pre_grant"
+    assert rebuild.classify_rebuild_checkpoint(pregrant | {rebuild.GRANTS[0]}) == "partial_grant_recovery_required"
+    assert rebuild.classify_rebuild_checkpoint(rebuild.post_grant_checkpoint_markers()) == "post_grant_pre_setting"
+    assert rebuild.classify_rebuild_checkpoint(pregrant | {"unexpected_marker"}) == "unknown_checkpoint"
+
+
+def test_grant_inventory_requires_exact_package_and_audit_coverage():
+    users = [(7, "ins")]
+    packages = [(7, "ins", name, index + 1, 1, 7, 1, 0, 1) for index, name in enumerate(rebuild.PSY)]
+    audits = [(7, name, 1, index + 1, 1, 0, 1) for index, name in enumerate(rebuild.PSY)]
+    report = rebuild.validate_grant_inventory(users, packages, audits)
+    assert report["purchasers"] == 1
+    assert report["package_rows"] == report["grant_logs"] == len(rebuild.PSY)
+    with pytest.raises(RuntimeError, match="coverage is incomplete"):
+        rebuild.validate_grant_inventory(users, packages[:-1], audits)
+    with pytest.raises(RuntimeError, match="Multiple initial grant"):
+        rebuild.validate_grant_inventory(users, packages, audits + [audits[0]])
+
+
+def test_post_grant_diagnosis_is_read_only_and_stops_without_row_level_baseline(monkeypatch, capsys):
+    class ReadOnlyCursor:
+        def __init__(self):
+            self.sql = []
+
+        def execute(self, statement, *_params):
+            self.sql.append(statement)
+            return self
+
+        def fetchall(self):
+            return []
+
+    class ReadOnlyConnection:
+        def __init__(self):
+            self.cursor_value = ReadOnlyCursor()
+
+        def cursor(self):
+            return self.cursor_value
+
+    conn = ReadOnlyConnection()
+    monkeypatch.setattr(rebuild, "markers", lambda _cursor: rebuild.post_grant_checkpoint_markers())
+    monkeypatch.setattr(rebuild, "exists", lambda _cursor, _table: False)
+    monkeypatch.setattr(rebuild, "scalar", lambda _cursor, _sql, *_args: 0)
+    monkeypatch.setattr(
+        rebuild,
+        "legacy_duplicate_snapshot",
+        lambda _cursor: {"phone_groups": set(), "setting_groups": set()},
+    )
+    monkeypatch.setattr(rebuild, "validate_post_account_inventory", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(RuntimeError, match="pre-grant row-level inventory"):
+        rebuild.diagnose_post_grant_checkpoint(conn, compatibility_enabled=True)
+
+    report = capsys.readouterr().out
+    assert '"writes_performed": false' in report
+    assert '"pregrant_row_inventory_available": false' in report
+    assert all(statement.lstrip().casefold().startswith("select") for statement in conn.cursor_value.sql)

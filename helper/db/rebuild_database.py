@@ -53,6 +53,7 @@ STARTED = "2026_12_06_rehearsal_rebuild_started"
 PREPARED = "2026_12_06_account_reconciliation_prepared"
 ACCOUNT_RECONCILIATION = "2026_12_06_reconcile_reviewed_accounts"
 CAPACITY_EVIDENCE_TABLE = "rebuild_capacity_evidence"
+CAPACITY_BASELINE_TABLE = "rebuild_capacity_baseline"
 LEGACY_EVIDENCE_TABLE = "rebuild_legacy_evidence"
 EXPECTED_PARENT_GROUPS = {(1684, 2), (3896, 4)}
 EXPECTED_PACKAGE_GROUPS = {(1684, "AG", 2), (1684, "SCL", 2), (3896, "AG", 4), (3896, "SCL", 4)}
@@ -263,6 +264,21 @@ def repair(conn):
 def repair_reviewed_setting(conn, compatibility_enabled):
     cur = conn.cursor()
     snapshot = legacy_duplicate_snapshot(cur)
+    if SETTING_REPAIR in markers(cur):
+        require(not snapshot["setting_groups"], "Setting repair marker exists but duplicate setting keys remain.")
+        expected = index_definition(cur, "setting", "ux_setting_user_package_quiz")
+        require(
+            validate_index_definition(
+                expected, keys=("user_id", "package_name", "quiz_id"), filter_expression=""
+            ),
+            "Setting repair marker exists without the exact enabled unique index.",
+        )
+        archived = reviewed_setting_archive_rows(cur)
+        snapshot["setting_rows"] = sorted(snapshot["setting_rows"] + [archived[1]], key=lambda row: int(row[0]))
+        snapshot["setting_groups"] = {EXPECTED_SETTING_GROUP}
+        snapshot["setting_inventory"] = digest_records(snapshot["setting_rows"])
+        validate_setting_repair_snapshot(snapshot)
+        return snapshot
     if compatibility_enabled:
         validate_setting_repair_snapshot(snapshot)
     else:
@@ -284,6 +300,58 @@ def repair_reviewed_setting(conn, compatibility_enabled):
         "Duplicate settings remain after reviewed repair.",
     )
     return snapshot
+
+
+def reviewed_setting_archive_rows(cur):
+    rows = cur.execute(
+        """SELECT payload_json FROM dbo.account_reconciliation_archive
+           WHERE source_table=N'setting' AND source_key=N'1073'
+             AND record_type=N'reviewed_setting_duplicate' ORDER BY archive_id"""
+    ).fetchall()
+    require(len(rows) == 1, "Exactly one archived source record for setting_id 1073 is required.")
+    payload = json.loads(rows[0][0])
+    expected_keys = {
+        "setting_id",
+        "user_id",
+        "package_name",
+        "quiz_id",
+        "description",
+        "voice",
+        "editor_id",
+        "created_time",
+        "edited_time",
+    }
+    require(set(payload) == expected_keys, "Archived setting 1073 payload has an unexpected shape.")
+    archived = (
+        int(payload["setting_id"]),
+        int(payload["user_id"]),
+        str(payload["package_name"]),
+        int(payload["quiz_id"]),
+        payload["description"],
+        payload["voice"],
+        None if payload["editor_id"] is None else int(payload["editor_id"]),
+        _archive_datetime(payload["created_time"]),
+        _archive_datetime(payload["edited_time"]),
+    )
+    survivor = cur.execute(
+        "SELECT setting_id,user_id,package_name,quiz_id,description,voice,editor_id,created_time,edited_time "
+        "FROM dbo.setting WHERE setting_id=1072"
+    ).fetchone()
+    require(survivor is not None, "Reviewed setting survivor 1072 is missing.")
+    survivor = tuple(survivor)
+    require(
+        (archived[0], archived[1], archived[2], archived[3]) == (1073, 4768, "AG", 3)
+        and (survivor[0], survivor[1], survivor[2], survivor[3]) == (1072, 4768, "AG", 3),
+        "Archived and surviving setting identities differ from the approved pair.",
+    )
+    reviewed_setting_repair_plan([survivor, archived])
+    return survivor, archived
+
+
+def _archive_datetime(value):
+    from datetime import datetime
+
+    return datetime.fromisoformat(value) if isinstance(value, str) else value
 
 
 def repair_preview(conn):
@@ -580,6 +648,7 @@ LEGACY_SCHEMA_EXCEPTIONS = {
     "capacity_old",
     "schema_migrations",
     CAPACITY_EVIDENCE_TABLE,
+    CAPACITY_BASELINE_TABLE,
     LEGACY_EVIDENCE_TABLE,
     "account_reconciliation_archive",
     "account_reconciliation_evidence",
@@ -954,6 +1023,11 @@ def verify_legacy_evidence(cur):
             int(row[10]) == 2 and len(str(row[11]).strip()) == 64,
             "Durable source digest for both reviewed setting rows is missing.",
         )
+        archived_setting_rows = reviewed_setting_archive_rows(cur)
+        require(
+            digest_records(list(archived_setting_rows)) == (int(row[10]), str(row[11]).strip().casefold()),
+            "Archived setting 1073 and surviving setting 1072 do not match durable pre-repair source evidence.",
+        )
         require(
             re.fullmatch(r"[0-9a-f]{64}", str(row[11]).strip().casefold()) is not None,
             "Durable reviewed setting digest is malformed.",
@@ -972,10 +1046,18 @@ def verify_legacy_evidence(cur):
 
 def save_legacy_evidence(conn, snapshot, compatibility_enabled):
     cur = conn.cursor()
-    post_setting = setting_full_snapshot(cur)
-    survivor = setting_pair_after_snapshot(cur) if compatibility_enabled else (0, hashlib.sha256(b"").hexdigest())
-    cur.execute("BEGIN TRANSACTION")
     try:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        cur.execute("BEGIN TRANSACTION")
+        existing = cur.execute(
+            "SELECT COUNT_BIG(*) FROM dbo.rebuild_legacy_evidence WHERE evidence_id=1"
+        ).fetchone()[0]
+        if existing:
+            require(bool(verify_legacy_evidence(cur)), "Existing durable legacy evidence failed verification.")
+            cur.execute("COMMIT TRANSACTION")
+            return
+        post_setting = setting_full_snapshot(cur)
+        survivor = setting_pair_after_snapshot(cur) if compatibility_enabled else (0, hashlib.sha256(b"").hexdigest())
         cur.execute(
             """INSERT INTO dbo.rebuild_legacy_evidence
                (evidence_id,compatibility_mode,phone_group_count,phone_account_count,phone_rows,phone_hash,
@@ -997,9 +1079,13 @@ def save_legacy_evidence(conn, snapshot, compatibility_enabled):
             post_setting[0],
             post_setting[1],
         )
-        conn.commit()
+        verify_legacy_evidence(cur)
+        cur.execute("COMMIT TRANSACTION")
     except BaseException:
-        conn.rollback()
+        try:
+            cur.execute("IF XACT_STATE() <> 0 ROLLBACK TRANSACTION")
+        except Exception:
+            pass
         raise
     finally:
         cur.close()
@@ -1154,9 +1240,17 @@ def verify_capacity_evidence(cur):
 
 def save_capacity_evidence(conn):
     cur = conn.cursor()
-    evidence = capacity_evidence(cur)
-    cur.execute("BEGIN TRANSACTION")
     try:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        cur.execute("BEGIN TRANSACTION")
+        existing = cur.execute(
+            "SELECT COUNT_BIG(*) FROM dbo.rebuild_capacity_evidence WHERE evidence_id=1"
+        ).fetchone()[0]
+        if existing:
+            verify_capacity_evidence(cur)
+            cur.execute("COMMIT TRANSACTION")
+            return
+        evidence = capacity_evidence(cur)
         cur.execute(
             """INSERT INTO dbo.rebuild_capacity_evidence
                (evidence_id,capacity_rows,capacity_hash,package_rows,package_hash,audit_rows,audit_hash,
@@ -1173,9 +1267,149 @@ def save_capacity_evidence(conn):
             evidence["sch_grants"][0],
             evidence["sch_grants"][1],
         )
-        conn.commit()
+        verify_capacity_evidence(cur)
+        cur.execute("COMMIT TRANSACTION")
     except BaseException:
-        conn.rollback()
+        try:
+            cur.execute("IF XACT_STATE() <> 0 ROLLBACK TRANSACTION")
+        except Exception:
+            pass
+        raise
+    finally:
+        cur.close()
+
+
+def capacity_baseline_snapshot(cur):
+    queries = {
+        "capacity": "SELECT capacity_id,user_id,created_time,edited_time FROM dbo.capacity ORDER BY capacity_id",
+        "packages": "SELECT capacity_package_id,capacity_id,user_id,package_name,allowed,used,total_allowed,created_time,edited_time FROM dbo.capacity_package ORDER BY capacity_package_id",
+        "audit": "SELECT id,user_id,capacity_id,capacity_package_id,package_name,allowed,used,[change],created_time,edited_time FROM dbo.capacity_logs ORDER BY id",
+        "archives": "SELECT source_user_id,keeper_user_id,source_table,source_key,record_type,payload_json,preview_sha256 FROM dbo.account_reconciliation_archive WHERE source_table IN (N'capacity',N'capacity_package') ORDER BY archive_id",
+    }
+    rows = {}
+    digests = {}
+    for name, sql in queries.items():
+        values = [tuple(row) for row in cur.execute(sql).fetchall()]
+        rows[name] = values
+        digests[name] = digest_records(values)
+    return rows, digests
+
+
+def validate_capacity_baseline_schema(columns, check_definition, primary_key, *, check_enabled, check_trusted, pk_enabled):
+    expected = {
+        "baseline_id": ("tinyint", 1, False),
+        "pregrant_capacity_hash": ("char", 64, False),
+        "capacity_rows": ("bigint", 8, False),
+        "package_rows": ("bigint", 8, False),
+        "audit_rows": ("bigint", 8, False),
+        "capacity_archive_rows": ("bigint", 8, False),
+        "snapshot_json": ("nvarchar", -1, False),
+    }
+    normalize = lambda value: re.sub(r"[\[\]()]|\s+", "", str(value)).casefold()
+    return (
+        columns == expected
+        and tuple(primary_key) == ("baseline_id",)
+        and check_definition is not None
+        and normalize(check_definition) == "baseline_id=1"
+        and check_enabled
+        and check_trusted
+        and pk_enabled
+    )
+
+
+def verify_capacity_baseline_schema(cur):
+    columns = {
+        str(name).casefold(): (str(type_name).casefold(), int(max_length), bool(nullable))
+        for name, type_name, max_length, nullable in cur.execute(
+            f"SELECT c.name,TYPE_NAME(c.user_type_id),c.max_length,c.is_nullable FROM sys.columns c "
+            f"WHERE c.object_id=OBJECT_ID(N'dbo.{CAPACITY_BASELINE_TABLE}')"
+        ).fetchall()
+    }
+    check = cur.execute(
+        "SELECT definition,is_disabled,is_not_trusted FROM sys.check_constraints "
+        "WHERE parent_object_id=OBJECT_ID(?)",
+        "dbo." + CAPACITY_BASELINE_TABLE,
+    ).fetchall()
+    pk = cur.execute(
+        """SELECT c.name,i.is_disabled FROM sys.key_constraints k
+           JOIN sys.index_columns ic ON ic.object_id=k.parent_object_id AND ic.index_id=k.unique_index_id
+           JOIN sys.indexes i ON i.object_id=k.parent_object_id AND i.index_id=k.unique_index_id
+           JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
+           WHERE k.parent_object_id=OBJECT_ID(?) AND k.type='PK' AND ic.key_ordinal>0
+           ORDER BY ic.key_ordinal""",
+        "dbo." + CAPACITY_BASELINE_TABLE,
+    ).fetchall()
+    require(
+        len(check) == 1
+        and validate_capacity_baseline_schema(
+            columns,
+            check[0][0],
+            tuple(str(row[0]).casefold() for row in pk),
+            check_enabled=not bool(check[0][1]),
+            check_trusted=not bool(check[0][2]),
+            pk_enabled=bool(pk) and not any(bool(row[1]) for row in pk),
+        ),
+        "Durable pre-grant capacity baseline schema differs from the exact required catalog shape.",
+    )
+
+
+def save_capacity_baseline(conn):
+    """Persist the exact post-account, pre-grant capacity inventory once."""
+    from helper.db.account_reconciliation import sha256
+
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            f"""IF OBJECT_ID(N'dbo.{CAPACITY_BASELINE_TABLE}',N'U') IS NULL
+                CREATE TABLE dbo.{CAPACITY_BASELINE_TABLE} (
+                    baseline_id TINYINT NOT NULL PRIMARY KEY CHECK (baseline_id=1),
+                    pregrant_capacity_hash CHAR(64) NOT NULL,
+                    capacity_rows BIGINT NOT NULL, package_rows BIGINT NOT NULL,
+                    audit_rows BIGINT NOT NULL, capacity_archive_rows BIGINT NOT NULL,
+                    snapshot_json NVARCHAR(MAX) NOT NULL)"""
+        )
+        verify_capacity_baseline_schema(cur)
+        cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        cur.execute("BEGIN TRANSACTION")
+        rows, digests = capacity_baseline_snapshot(cur)
+        calculated_hash = sha256(
+            {
+                "capacity": digests["capacity"],
+                "packages": digests["packages"],
+                "logs": digests["audit"],
+                "archives": digests["archives"],
+            }
+        )
+        evidence = cur.execute(
+            "SELECT capacity_after_hash FROM dbo.account_reconciliation_evidence WHERE evidence_id=1"
+        ).fetchone()
+        require(evidence is not None, "Account reconciliation capacity evidence is missing before grants.")
+        require(
+            calculated_hash == str(evidence[0]).strip().casefold(),
+            "Pre-grant capacity inventory does not match committed account reconciliation evidence.",
+        )
+        snapshot_json = json.dumps(rows, ensure_ascii=False, separators=(",", ":"), default=str)
+        prior = cur.execute(
+            f"""SELECT pregrant_capacity_hash,capacity_rows,package_rows,audit_rows,capacity_archive_rows,snapshot_json
+                FROM dbo.{CAPACITY_BASELINE_TABLE} WHERE baseline_id=1"""
+        ).fetchone()
+        counts = tuple(digests[name][0] for name in ("capacity", "packages", "audit", "archives"))
+        expected = (calculated_hash, *counts, snapshot_json)
+        if prior is None:
+            cur.execute(
+                f"""INSERT dbo.{CAPACITY_BASELINE_TABLE}
+                    (baseline_id,pregrant_capacity_hash,capacity_rows,package_rows,audit_rows,capacity_archive_rows,snapshot_json)
+                    VALUES (1,?,?,?,?,?,?)""",
+                *expected,
+            )
+        else:
+            require(tuple(prior) == expected, "Existing durable pre-grant capacity baseline differs from live inventory.")
+        cur.execute("COMMIT TRANSACTION")
+    except BaseException:
+        try:
+            cur.execute("IF XACT_STATE() <> 0 ROLLBACK TRANSACTION")
+        except Exception:
+            pass
         raise
     finally:
         cur.close()
@@ -1330,9 +1564,238 @@ def expected_migration_markers(*, require_complete=True):
 
 
 def validate_pre_grant_checkpoint(current):
-    expected = set(LIVE_MARKERS + (REPAIR, STARTED, PREPARED, ACCOUNT_RECONCILIATION))
+    expected = pre_grant_checkpoint_markers()
     require(
         set(current) == expected, "Rebuild is not at the exact reviewed pre-grant checkpoint; stop for recovery review."
+    )
+
+
+def pre_grant_checkpoint_markers():
+    return set(LIVE_MARKERS + (REPAIR, STARTED, PREPARED, ACCOUNT_RECONCILIATION))
+
+
+def post_grant_checkpoint_markers():
+    return pre_grant_checkpoint_markers() | set(GRANTS)
+
+
+def classify_rebuild_checkpoint(current):
+    current = set(current)
+    before_grants = pre_grant_checkpoint_markers()
+    if current == before_grants:
+        return "pre_grant"
+    if current == before_grants | {GRANTS[0]} or current == before_grants | {GRANTS[1]}:
+        return "partial_grant_recovery_required"
+    if current == post_grant_checkpoint_markers():
+        return "post_grant_pre_setting"
+    return "unknown_checkpoint"
+
+
+def validate_grant_inventory(role_rows, package_rows, audit_rows):
+    """Prove each current purchaser/package row and grant audit row exactly once."""
+    purchasers = {}
+    for user_id, raw_role in role_rows:
+        role = str(raw_role).casefold()
+        if role == "wcon":
+            role = "ocon"
+        require(role in ROLES, f"Unexpected purchaser role {role!r} in grant inventory.")
+        require(int(user_id) not in purchasers, "Duplicate purchaser identity in grant inventory.")
+        purchasers[int(user_id)] = role
+    expected = {(user_id, package) for user_id in purchasers for package in PSY}
+    actual_packages = {}
+    for row in package_rows:
+        user_id, role, package, package_id, capacity_id, parent_user_id, allowed, used, total = row
+        key = (int(user_id), str(package))
+        require(key in expected and purchasers[key[0]] == str(role).casefold(), "Unexpected grant package row.")
+        require(key not in actual_packages, f"Duplicate current purchaser/package row: {key}.")
+        require(
+            package_id is not None
+            and capacity_id is not None
+            and parent_user_id is not None
+            and int(parent_user_id) == key[0]
+            and int(allowed) == 1
+            and int(used) == 0
+            and int(total) == 1,
+            f"Purchaser/package capacity is missing or differs from the initial grant: {key}.",
+        )
+        actual_packages[key] = (int(capacity_id), int(package_id), int(allowed), int(used), int(total))
+    require(set(actual_packages) == expected, "Purchaser/package grant coverage is incomplete.")
+
+    actual_logs = {}
+    for user_id, package, capacity_id, package_id, allowed, used, change in audit_rows:
+        key = (int(user_id), str(package))
+        require(key in expected and int(change) == 1, f"Unexpected initial grant audit row: {key}.")
+        require(key not in actual_logs, f"Multiple initial grant audit rows exist for {key}.")
+        expected_package = actual_packages[key]
+        require(
+            int(capacity_id) == expected_package[0]
+            and int(package_id) == expected_package[1]
+            and int(allowed) == 1
+            and int(used) == 0,
+            f"Grant audit does not match the current package row: {key}.",
+        )
+        actual_logs[key] = True
+    require(set(actual_logs) == expected, "Initial grant audit coverage is incomplete.")
+    return {
+        "purchasers": len(purchasers),
+        "package_rows": len(actual_packages),
+        "grant_logs": len(actual_logs),
+        "roles": {
+            role: {
+                "users": sum(value == role for value in purchasers.values()),
+                "packages": sum(purchasers[key[0]] == role for key in actual_packages),
+                "remaining": sum(actual_packages[key][2] for key in actual_packages if purchasers[key[0]] == role),
+                "used": sum(actual_packages[key][3] for key in actual_packages if purchasers[key[0]] == role),
+                "grant_logs": sum(purchasers[key[0]] == role for key in actual_logs),
+            }
+            for role in ROLES
+        },
+    }
+
+
+def diagnose_post_grant_checkpoint(conn, *, compatibility_enabled):
+    """Read-only validation; stop when row-level pre-grant evidence cannot be reconstructed."""
+    cur = conn.cursor()
+    current = markers(cur)
+    require(
+        classify_rebuild_checkpoint(current) == "post_grant_pre_setting",
+        "Read-only post-grant diagnosis requires the exact two-grant/pre-setting marker checkpoint.",
+    )
+    from helper.db.account_reconciliation import verify_sql_reconciliation
+
+    verify_sql_reconciliation(cur, verify_capacity=False, verify_settings=True)
+    legacy = legacy_duplicate_snapshot(cur)
+    validate_post_account_inventory(
+        legacy["phone_groups"], legacy["setting_groups"], compatibility_enabled=compatibility_enabled
+    )
+    role_rows = cur.execute("SELECT user_id,role FROM dbo.users WHERE role IN ('ins','sch','ocon') ORDER BY user_id").fetchall()
+    values = ",".join("(?)" for _ in PSY)
+    package_rows = cur.execute(
+        f"""SELECT u.user_id,u.role,p.package_name,p.capacity_package_id,p.capacity_id,c.user_id,
+                   p.allowed,p.used,p.total_allowed
+            FROM dbo.users u CROSS JOIN (VALUES {values}) q(package_name)
+            LEFT JOIN dbo.capacity_package p ON p.user_id=u.user_id AND p.package_name=q.package_name
+            LEFT JOIN dbo.capacity c ON c.capacity_id=p.capacity_id
+            WHERE u.role IN ('ins','ocon','sch') ORDER BY u.user_id,q.package_name""",
+        *PSY,
+    ).fetchall()
+    grant_rows = cur.execute(
+        f"""SELECT l.user_id,l.package_name,l.capacity_id,l.capacity_package_id,l.allowed,l.used,l.[change]
+            FROM dbo.capacity_logs l
+            WHERE l.package_name IN ({','.join('?' for _ in PSY)})
+              AND l.[change]=1 ORDER BY l.user_id,l.package_name,l.id""",
+        *PSY,
+    ).fetchall()
+    grant_inventory = validate_grant_inventory(role_rows, package_rows, grant_rows)
+    target_counts = (int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_attempt")),
+                     int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer")))
+    require(target_counts == (0, 0), "Post-grant checkpoint has nonempty quiz destinations; stage differs.")
+    require(not exists(cur, "product") and not any(exists(cur, table) for table in TABLES),
+            "Product or purchase schema exists outside the exact post-grant checkpoint.")
+    capacity_evidence_rows = (
+        int(scalar(cur, f"SELECT COUNT_BIG(*) FROM dbo.{CAPACITY_EVIDENCE_TABLE}"))
+        if exists(cur, CAPACITY_EVIDENCE_TABLE)
+        else None
+    )
+    baseline_exists = exists(cur, CAPACITY_BASELINE_TABLE)
+    if baseline_exists:
+        verify_capacity_baseline_schema(cur)
+    baseline_rows = (
+        int(scalar(cur, f"SELECT COUNT_BIG(*) FROM dbo.{CAPACITY_BASELINE_TABLE}")) if baseline_exists else None
+    )
+    reconciliation_hash = scalar(
+        cur, "SELECT capacity_after_hash FROM dbo.account_reconciliation_evidence WHERE evidence_id=1"
+    )
+    # The account record stores a one-way digest. Grant audit rows prove the
+    # post-grant values, but do not distinguish inserted package/parent rows
+    # from incremented rows or restore the pre-grant edited timestamps.
+    report = {
+        "status": "RECOVERY_BLOCKED_PREGRANT_CAPACITY_INVENTORY_NOT_RECONSTRUCTIBLE",
+        "markers": sorted(current),
+        "account_evidence_capacity_sha256": str(reconciliation_hash).strip().casefold(),
+        "grant_inventory": grant_inventory,
+        "quiz_destination_counts": target_counts,
+        "capacity_evidence_rows": capacity_evidence_rows,
+        "pregrant_row_inventory_available": baseline_rows == 1,
+        "pregrant_baseline_rows": baseline_rows,
+        "writes_performed": False,
+    }
+    print(json.dumps(report, sort_keys=True), flush=True)
+    raise RuntimeError(
+        "Safe continuation stopped: the committed account-reconciliation evidence has only a one-way "
+        "pre-grant capacity digest and no durable pre-grant row-level inventory. Exact package/parent rows "
+        "and edited timestamps cannot be reconstructed from grant logs; no repair, product, payment, or quiz "
+        "stages were run."
+    )
+
+
+def diagnose_partial_grant_checkpoint(conn):
+    """Validate the known partial-grant state read-only, then stop for operator review."""
+    cur = conn.cursor()
+    current = markers(cur)
+    require(
+        classify_rebuild_checkpoint(current) == "partial_grant_recovery_required",
+        "Partial-grant diagnosis requires exactly one grant marker.",
+    )
+    from helper.db.account_reconciliation import verify_sql_reconciliation
+
+    verify_sql_reconciliation(cur, verify_capacity=False, verify_settings=True)
+    grants_present = set(GRANTS) & current
+    grant_rows = cur.execute(
+        f"""SELECT l.user_id,l.package_name,l.capacity_id,l.capacity_package_id,l.allowed,l.used,l.[change]
+            FROM dbo.capacity_logs l
+            WHERE l.package_name IN ({','.join('?' for _ in PSY)})
+              AND l.[change]=1 ORDER BY l.user_id,l.package_name,l.id""",
+        *PSY,
+    ).fetchall()
+    role_rows = cur.execute(
+        "SELECT user_id,role FROM dbo.users WHERE role IN ('ins','ocon','sch') ORDER BY user_id"
+    ).fetchall()
+    package_values = ",".join("(?)" for _ in PSY)
+    package_rows = cur.execute(
+        f"""SELECT u.user_id,u.role,p.package_name,p.capacity_package_id,p.capacity_id,c.user_id,
+                   p.allowed,p.used,p.total_allowed
+            FROM dbo.users u CROSS JOIN (VALUES {package_values}) q(package_name)
+            LEFT JOIN dbo.capacity_package p ON p.user_id=u.user_id AND p.package_name=q.package_name
+            LEFT JOIN dbo.capacity c ON c.capacity_id=p.capacity_id
+            WHERE u.role IN ('ins','ocon','sch') ORDER BY u.user_id,q.package_name""",
+        *PSY,
+    ).fetchall()
+    # Validate exactly the role family whose marker is present. The missing
+    # family is intentionally not assumed to be safe to run automatically.
+    granted_roles = {"ins", "ocon"} if GRANTS[0] in grants_present else {"sch"}
+    selected_roles = [row for row in role_rows if str(row[1]).casefold() in granted_roles]
+    selected_ids = {int(row[0]) for row in selected_roles}
+    selected_packages = [row for row in package_rows if int(row[0]) in selected_ids]
+    selected_logs = [row for row in grant_rows if int(row[0]) in selected_ids]
+    grant_inventory = validate_grant_inventory(selected_roles, selected_packages, selected_logs)
+    ungranted_ids = {int(row[0]) for row in role_rows} - selected_ids
+    require(
+        all(
+            int(row[6]) == 0 and int(row[7]) == 0 and int(row[8]) == 0
+            for row in package_rows
+            if int(row[0]) in ungranted_ids
+        )
+        and len([row for row in package_rows if int(row[0]) in ungranted_ids]) == len(ungranted_ids) * len(PSY)
+        and not [row for row in grant_rows if int(row[0]) in ungranted_ids],
+        "Unmarked purchaser role family already has grant changes or incomplete structural PSY rows.",
+    )
+    require(
+        (int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_attempt")),
+         int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer"))) == (0, 0),
+        "Partial-grant checkpoint has quiz destination writes.",
+    )
+    report = {
+        "status": "RECOVERY_BLOCKED_PARTIAL_GRANT_REQUIRES_OPERATOR_REVIEW",
+        "markers": sorted(current),
+        "validated_grant_markers": sorted(grants_present),
+        "validated_grant_inventory": grant_inventory,
+        "writes_performed": False,
+        "missing_grant_will_not_be_replayed_automatically": True,
+    }
+    print(json.dumps(report, sort_keys=True), flush=True)
+    raise RuntimeError(
+        "Partial-grant checkpoint validated read-only and stopped. No grant migration was rerun; "
+        "resolve the missing stage from durable pre-grant evidence before continuing."
     )
 
 
@@ -1362,6 +1825,13 @@ def prepare_account_reconciliation(conn, server):
                 audit_rows BIGINT NOT NULL, audit_hash CHAR(64) NOT NULL,
                 ins_ocon_grant_rows BIGINT NOT NULL, ins_ocon_grant_hash CHAR(64) NOT NULL,
                 sch_grant_rows BIGINT NOT NULL, sch_grant_hash CHAR(64) NOT NULL);
+        IF OBJECT_ID(N'dbo.rebuild_capacity_baseline', N'U') IS NULL
+            CREATE TABLE dbo.rebuild_capacity_baseline (
+                baseline_id TINYINT NOT NULL PRIMARY KEY CHECK (baseline_id=1),
+                pregrant_capacity_hash CHAR(64) NOT NULL,
+                capacity_rows BIGINT NOT NULL, package_rows BIGINT NOT NULL,
+                audit_rows BIGINT NOT NULL, capacity_archive_rows BIGINT NOT NULL,
+                snapshot_json NVARCHAR(MAX) NOT NULL);
         IF OBJECT_ID(N'dbo.rebuild_legacy_evidence', N'U') IS NULL
             CREATE TABLE dbo.rebuild_legacy_evidence (
                 evidence_id TINYINT NOT NULL PRIMARY KEY CHECK (evidence_id=1),
@@ -1413,6 +1883,9 @@ def continue_after_account_reconciliation(args, conn):
     audit_before = grant_audit_snapshot(cur)
     role_rows = cur.execute("SELECT user_id,role FROM dbo.users WHERE role IN ('ins','sch','ocon')").fetchall()
     grant_users = users_requiring_grants(role_rows, current)
+    # A row-level baseline is committed and matched to the account evidence
+    # before the first irreversible grant stage can start.
+    save_capacity_baseline(conn)
     conn.close()
 
     # Initial PSY grants happen only after the account inventory has been approved.
@@ -1455,14 +1928,56 @@ def continue_after_account_reconciliation(args, conn):
         )
         save_capacity_evidence(conn)
         save_legacy_evidence(conn, legacy_snapshot, args.legacy_rehearsal_compatibility)
+    finally:
+        conn.close()
+
+    # Evidence is committed before the completion marker. Verify it from a new
+    # guarded connection so an uncommitted transaction cannot produce a pass.
+    conn = connect(args.expected_server)
+    try:
+        verify(
+            conn,
+            counts,
+            require_complete=False,
+            require_capacity_evidence=True,
+            legacy_snapshot={
+                "compatibility_enabled": args.legacy_rehearsal_compatibility,
+                "snapshot": repaired_setting_snapshot,
+            },
+        )
+    finally:
+        conn.close()
+
+    commit_error = None
+    conn = connect(args.expected_server)
+    try:
+        require(COMPLETE not in markers(conn.cursor()), "Completion marker already exists before finalization.")
         execute_batch(
             conn,
             f"BEGIN TRANSACTION; INSERT dbo.schema_migrations(name) VALUES (N'{COMPLETE}'); COMMIT TRANSACTION;",
         )
-        verify(conn, counts)
-        print("REBUILD_COMPLETE; run rollback-only purchase smoke separately.", flush=True)
+    except BaseException as exc:
+        commit_error = exc
     finally:
         conn.close()
+
+    # A fresh session resolves success, rollback, and uncertain commit outcomes.
+    final_conn = connect(args.expected_server)
+    try:
+        verify(final_conn, counts)
+    except BaseException as verify_error:
+        if commit_error is not None:
+            raise RuntimeError(
+                "Completion-marker commit outcome is uncertain; independent verification did not confirm a "
+                "durable completed rebuild. Do not rerun grants or continue automatically."
+            ) from commit_error
+        raise verify_error
+    finally:
+        final_conn.close()
+    if commit_error is not None:
+        print("REBUILD_COMPLETION_COMMIT_CONFIRMED_BY_FRESH_CONNECTION", flush=True)
+    run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *quiz_options)
+    print("REBUILD_COMPLETE; run rollback-only purchase smoke separately.", flush=True)
 
 
 def main():
@@ -1472,6 +1987,7 @@ def main():
     modes.add_argument("--prepare-account-reconciliation", action="store_true")
     modes.add_argument("--apply", action="store_true")
     modes.add_argument("--verify", action="store_true")
+    modes.add_argument("--diagnose-post-grant", action="store_true")
     parser.add_argument(
         "--target-database", required=True, help="Must be the newly restored AGB2B_REHEARSAL_COPY target."
     )
@@ -1507,10 +2023,20 @@ def main():
                 PREPARED in current and ACCOUNT_RECONCILIATION in current,
                 "Run --prepare-account-reconciliation and obtain exact account approval before --apply.",
             )
-            verify_sql_reconciliation(cur)
+            checkpoint = classify_rebuild_checkpoint(current)
+            if checkpoint == "post_grant_pre_setting":
+                require(args.legacy_rehearsal_compatibility, "Post-grant recovery requires the exact reviewed legacy mode.")
+                diagnose_post_grant_checkpoint(conn, compatibility_enabled=True)
+            if checkpoint == "partial_grant_recovery_required":
+                diagnose_partial_grant_checkpoint(conn)
+            require(checkpoint == "pre_grant", "Apply is not at an exact supported migration checkpoint.")
+            verify_sql_reconciliation(cur, verify_capacity=True, verify_settings=True)
             require(args.confirm_offline_and_verified_backup, "Explicit offline/backup confirmation required.")
             continue_after_account_reconciliation(args, conn)
             return
+        if args.diagnose_post_grant:
+            require(args.legacy_rehearsal_compatibility, "Read-only diagnosis requires explicit reviewed legacy mode.")
+            diagnose_post_grant_checkpoint(conn, compatibility_enabled=True)
         require(
             current <= set(LIVE_MARKERS + GRANTS) and not exists(cur, "ocon") and exists(cur, "wCon"),
             "Not a fresh legacy restore or it contains unknown migration markers; inspect before proceeding.",

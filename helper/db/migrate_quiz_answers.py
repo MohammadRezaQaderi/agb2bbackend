@@ -61,7 +61,7 @@ IF EXISTS (
         t.created_time,t.edited_time,t.definition_version,t.scoring_version
  FROM dbo.quiz_attempt t JOIN @a a
  ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
-) THROW 51020, 'Existing quiz attempt differs from legacy snapshot.', 1;
+) BEGIN ;THROW 51020, 'Existing quiz attempt differs from legacy snapshot.', 1; END;
 INSERT INTO dbo.quiz_attempt
  (user_id,quiz_kind,quiz_id,definition_version,scoring_version,state,
   owner_user_id,consultant_user_id,created_time,edited_time)
@@ -84,7 +84,7 @@ IF EXISTS (
         a.created_time,a.edited_time
  FROM @q q JOIN @a a
  ON a.user_id=q.user_id AND a.quiz_kind=q.quiz_kind AND a.quiz_id=q.quiz_id
-) THROW 51021, 'Existing quiz answer differs from legacy snapshot.', 1;
+) BEGIN ;THROW 51021, 'Existing quiz answer differs from legacy snapshot.', 1; END;
 INSERT INTO dbo.quiz_question_answer
  (attempt_id,user_id,quiz_kind,quiz_id,question_id,answer_value,created_time,edited_time)
 SELECT t.id,q.user_id,q.quiz_kind,q.quiz_id,q.question_id,q.answer_value,
@@ -98,12 +98,12 @@ WHERE NOT EXISTS (SELECT 1 FROM dbo.quiz_question_answer r WITH (UPDLOCK,HOLDLOC
 IF (SELECT COUNT_BIG(*) FROM @a) <> (
  SELECT COUNT_BIG(*) FROM @a a JOIN dbo.quiz_attempt t
  ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
-) THROW 51022, 'Batch attempt count mismatch.', 1;
+) BEGIN ;THROW 51022, 'Batch attempt count mismatch.', 1; END;
 IF (SELECT COUNT_BIG(*) FROM @q) <> (
  SELECT COUNT_BIG(*) FROM @a a JOIN dbo.quiz_attempt t
  ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
  JOIN dbo.quiz_question_answer r ON r.attempt_id=t.id
-) THROW 51023, 'Batch answer count mismatch.', 1;
+) BEGIN ;THROW 51023, 'Batch answer count mismatch.', 1; END;
 """
 
 VERIFY_BATCH_SQL = """
@@ -137,14 +137,14 @@ IF EXISTS (
  EXCEPT
  SELECT t.user_id,t.quiz_kind,t.quiz_id,t.state,t.owner_user_id,t.consultant_user_id,t.created_time,t.edited_time,t.definition_version,t.scoring_version
  FROM @a a JOIN dbo.quiz_attempt t ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
-) THROW 51030, 'Quiz attempt differs from the legacy source snapshot.', 1;
+) BEGIN ;THROW 51030, 'Quiz attempt differs from the legacy source snapshot.', 1; END;
 IF EXISTS (
  SELECT t.user_id,t.quiz_kind,t.quiz_id,t.state,t.owner_user_id,t.consultant_user_id,t.created_time,t.edited_time,t.definition_version,t.scoring_version
  FROM @a a JOIN dbo.quiz_attempt t ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
  EXCEPT
  SELECT a.user_id,a.quiz_kind,a.quiz_id,a.state,a.owner_user_id,a.consultant_user_id,a.created_time,a.edited_time,'legacy-v1','legacy-v1'
  FROM @a a
-) THROW 51031, 'Quiz attempt target contains changed metadata.', 1;
+) BEGIN ;THROW 51031, 'Quiz attempt target contains changed metadata.', 1; END;
 IF EXISTS (
  SELECT q.user_id,q.quiz_kind,q.quiz_id,q.question_id,CONVERT(varbinary(max),q.answer_value),a.created_time,a.edited_time
  FROM @q q JOIN @a a ON a.user_id=q.user_id AND a.quiz_kind=q.quiz_kind AND a.quiz_id=q.quiz_id
@@ -152,7 +152,7 @@ IF EXISTS (
  SELECT r.user_id,r.quiz_kind,r.quiz_id,r.question_id,CONVERT(varbinary(max),r.answer_value),r.created_time,r.edited_time
  FROM @a a JOIN dbo.quiz_attempt t ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
  JOIN dbo.quiz_question_answer r ON r.attempt_id=t.id
-) THROW 51032, 'Quiz answer target is missing or differs from the legacy snapshot.', 1;
+) BEGIN ;THROW 51032, 'Quiz answer target is missing or differs from the legacy snapshot.', 1; END;
 IF EXISTS (
  SELECT r.user_id,r.quiz_kind,r.quiz_id,r.question_id,CONVERT(varbinary(max),r.answer_value),r.created_time,r.edited_time
  FROM @a a JOIN dbo.quiz_attempt t ON t.user_id=a.user_id AND t.quiz_kind=a.quiz_kind AND t.quiz_id=a.quiz_id
@@ -160,7 +160,7 @@ IF EXISTS (
  EXCEPT
  SELECT q.user_id,q.quiz_kind,q.quiz_id,q.question_id,CONVERT(varbinary(max),q.answer_value),a.created_time,a.edited_time
  FROM @q q JOIN @a a ON a.user_id=q.user_id AND a.quiz_kind=q.quiz_kind AND a.quiz_id=q.quiz_id
-) THROW 51033, 'Quiz answer target contains extra or changed answers.', 1;
+) BEGIN ;THROW 51033, 'Quiz answer target contains extra or changed answers.', 1; END;
 """
 
 
