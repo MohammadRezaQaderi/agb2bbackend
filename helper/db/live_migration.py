@@ -639,9 +639,13 @@ def migrations_for_run(*, stop_before_grants: bool) -> tuple[Migration, ...]:
 def validate_rehearsal_grant_order(
     target_database: str | None, *, stop_before_grants: bool, dry_run: bool, applied: set[str]
 ) -> None:
-    if target_database == "AGB2B_REHEARSAL_COPY" and not stop_before_grants and not dry_run:
+    if target_database == "AGB2B":
+        raise RuntimeError("Production AGB2B is never a migration write target.")
+    if target_database not in {"AGB2B_REHEARSAL_COPY", "AGB2B_COPY"}:
+        raise RuntimeError("Live migrations require an explicitly authorized copy target.")
+    if not stop_before_grants and not dry_run:
         if "2026_12_06_reconcile_reviewed_accounts" not in applied:
-            raise RuntimeError("Reviewed account reconciliation must complete before rehearsal PSY grants.")
+            raise RuntimeError("Reviewed account reconciliation must complete before initial PSY capacity grants.")
 
 
 def is_migration_applied(cursor: pyodbc.Cursor, migration_name: str) -> bool:

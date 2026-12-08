@@ -1,4 +1,4 @@
-"""Reviewed, fail-closed account reconciliation for the isolated rebuild rehearsal.
+"""Reviewed, fail-closed account reconciliation for guarded COPY rebuilds.
 
 Preview and approval files contain personal and profile data. Keep them outside
 the repository and restrict access to the rehearsal operator.
@@ -18,7 +18,9 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-TARGET = "AGB2B_REHEARSAL_COPY"
+AUTHORIZED_TARGETS = {"AGB2B_REHEARSAL_COPY", "AGB2B_COPY"}
+PROTECTED_TARGET = "AGB2B"
+TARGET = os.environ.get("AG_DB_DATABASE", "AGB2B_REHEARSAL_COPY")
 MARKER = "2026_12_06_reconcile_reviewed_accounts"
 ACCOUNT_MERGES = {
     6740: 6739,
@@ -88,6 +90,7 @@ EXPECTED_OWNERSHIP_TRANSFERS = {
 EXPECTED_FINAL_STUDENTS = {9247: 5, 6739: 49}
 EXPECTED_USERS_BEFORE = 18850
 EXPECTED_USERS_AFTER = 18836
+FINAL_COPY_TARGET = "AGB2B_COPY"
 ORGANIZATION_CONTEXT_FIELDS = {
     "org_id",
     "organization_id",
@@ -123,8 +126,10 @@ def require(condition: bool, message: str) -> None:
 
 
 def validate_reconciliation_target(target_database: str, configured_database: str | None) -> None:
-    require(target_database == TARGET, "Account reconciliation only targets AGB2B_REHEARSAL_COPY.")
-    require(configured_database == TARGET, "AG_DB_DATABASE must exactly match AGB2B_REHEARSAL_COPY.")
+    require(target_database in AUTHORIZED_TARGETS, "Account reconciliation target is not explicitly authorized.")
+    require(target_database != PROTECTED_TARGET, "Production AGB2B is never an account-reconciliation target.")
+    require(target_database == TARGET, "Account reconciliation target differs from the process authorization.")
+    require(configured_database == target_database, "AG_DB_DATABASE must exactly match the explicit target.")
 
 
 def validate_account_reconciliation_checkpoint(applied_markers: set[str]) -> None:
@@ -233,10 +238,12 @@ def validate_capacity_decision(
 def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, str]) -> dict[str, Any]:
     users = snapshot["users"]
     ids = {int(user["user_id"]) for user in users}
-    require(
-        len(users) == EXPECTED_USERS_BEFORE and len(ids) == EXPECTED_USERS_BEFORE,
-        "User count or user ID uniqueness differs from reviewed source evidence.",
-    )
+    require(len(users) == len(ids), "User IDs are not unique in the current inventory.")
+    if TARGET != FINAL_COPY_TARGET:
+        require(
+            len(users) == EXPECTED_USERS_BEFORE,
+            "Rehearsal user count differs from its fixed reviewed source evidence.",
+        )
     require(
         REMOVED_ACCOUNT_IDS <= ids and set(ACCOUNT_MERGES.values()) <= ids,
         "An approved source or keeper account is missing.",
@@ -311,6 +318,7 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
     )
 
     current_student_counts = snapshot.get("student_owner_counts", {})
+    student_keepers = set(ACCOUNT_MERGES.values()) if TARGET == FINAL_COPY_TARGET else set(EXPECTED_FINAL_STUDENTS)
     projected_students = {
         keeper: int(current_student_counts.get(keeper, 0))
         + sum(
@@ -318,12 +326,13 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
             for loser, target in ACCOUNT_MERGES.items()
             if target == keeper
         )
-        for keeper in EXPECTED_FINAL_STUDENTS
+        for keeper in student_keepers
     }
-    require(
-        projected_students == EXPECTED_FINAL_STUDENTS,
-        f"Expected final student ownership counts differ: {projected_students}.",
-    )
+    if TARGET != FINAL_COPY_TARGET:
+        require(
+            projected_students == EXPECTED_FINAL_STUDENTS,
+            f"Expected final student ownership counts differ: {projected_students}.",
+        )
 
     operations = []
     for loser, keeper in sorted(ACCOUNT_MERGES.items()):
@@ -529,7 +538,7 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
             for user in users
             if int(user["user_id"]) in (REMOVED_ACCOUNT_IDS | set(ACCOUNT_MERGES.values()) | set(PHONE_CORRECTION_IDS))
         ],
-        "expected_user_count_after": EXPECTED_USERS_AFTER,
+        "expected_user_count_after": len(users) - len(REMOVED_ACCOUNT_IDS),
         "account_merges": operations,
         "account_retirements": [
             {"user_id": user_id, "action": action} for user_id, action in sorted(ACCOUNT_RETIREMENTS.items())
@@ -861,7 +870,10 @@ def apply_state_transactionally(
     for row in candidate.get("capacity_history", []):
         # Audit actor identities and original capacity history are immutable.
         require(row in state.get("capacity_history", []), "Historical capacity audit row changed.")
-    require(len(candidate["users"]) == EXPECTED_USERS_AFTER, "Final user count differs from reviewed expectation.")
+    require(
+        len(candidate["users"]) == plan["expected_user_count_after"],
+        "Final user count differs from the preview-bound current inventory.",
+    )
     return candidate
 
 
@@ -1371,7 +1383,8 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
         _toggle_user_foreign_keys(cursor, enable=True)
         final_count = int(cursor.execute("SELECT COUNT_BIG(*) FROM dbo.users").fetchone()[0])
         require(
-            final_count == EXPECTED_USERS_AFTER, f"Final users count {final_count} differs from {EXPECTED_USERS_AFTER}."
+            final_count == plan["expected_user_count_after"],
+            f"Final users count {final_count} differs from the preview-bound inventory.",
         )
         final_phone_users = [
             dict(user_id=int(uid), phone=phone, role=role)
@@ -1411,7 +1424,7 @@ def apply_sql_reconciliation(conn, plan: dict[str, Any], manifest: dict[str, Any
                 users_after_hash,capacity_after_hash,settings_after_hash,initial_phone_groups_hash,final_phone_groups_hash)
                VALUES (1,?,?,?,?,?,?,?,?,?,?)""",
             plan["preview_sha256"],
-            EXPECTED_USERS_BEFORE,
+            plan["source_user_count"],
             final_count,
             len(REMOVED_ACCOUNT_IDS),
             len(PHONE_CORRECTION_IDS),
@@ -1531,7 +1544,7 @@ def _inspect_durable_outcome(server: str, plan: dict[str, Any], manifest: dict[s
         if (
             not evidence_exists
             and not archive_exists
-            and users_count == EXPECTED_USERS_BEFORE
+            and users_count == plan["source_user_count"]
             and present_removals == len(REMOVED_ACCOUNT_IDS)
             and current_preview["preview_sha256"] == plan["preview_sha256"]
         ):
@@ -1609,8 +1622,9 @@ def verify_sql_reconciliation(cursor, *, verify_capacity: bool = True, verify_se
     ).fetchone()
     require(evidence is not None, "Account reconciliation evidence row is missing.")
     require(
-        (int(evidence[1]), int(evidence[2]), int(evidence[3]), int(evidence[4]))
-        == (EXPECTED_USERS_BEFORE, EXPECTED_USERS_AFTER, len(REMOVED_ACCOUNT_IDS), len(PHONE_CORRECTION_IDS)),
+        int(evidence[1]) - int(evidence[2]) == len(REMOVED_ACCOUNT_IDS)
+        and int(evidence[3]) == len(REMOVED_ACCOUNT_IDS)
+        and int(evidence[4]) == len(PHONE_CORRECTION_IDS),
         "Stored account reconciliation inventory differs from the approved outcome.",
     )
     require(
@@ -1620,7 +1634,7 @@ def verify_sql_reconciliation(cursor, *, verify_capacity: bool = True, verify_se
     )
     actual = _evidence_hashes(cursor)
     require(
-        actual["users"] == (EXPECTED_USERS_AFTER, str(evidence[5]).strip().casefold()),
+        actual["users"] == (int(evidence[2]), str(evidence[5]).strip().casefold()),
         "User roles, phones, credentials or remaining identities changed after reconciliation.",
     )
     if verify_capacity:
@@ -1640,7 +1654,7 @@ def verify_sql_reconciliation(cursor, *, verify_capacity: bool = True, verify_se
         for uid, phone, role in cursor.execute("SELECT user_id,phone,role FROM dbo.users ORDER BY user_id").fetchall()
     ]
     require(
-        len(users) == EXPECTED_USERS_AFTER and phone_groups(users) == set(UNRESOLVED_GROUPS),
+        len(users) == int(evidence[2]) and phone_groups(users) == set(UNRESOLVED_GROUPS),
         "Completed account inventory differs from the approved exact remaining groups.",
     )
 
@@ -2174,7 +2188,7 @@ def cli() -> None:
                 json.dumps(
                     {
                         "preview_sha256": plan["preview_sha256"],
-                        "account_removals": 14,
+                        "account_removals": len(REMOVED_ACCOUNT_IDS),
                         "phone_corrections": 2,
                         "unresolved_groups": 2,
                         "blockers": len(plan["blockers"]),

@@ -20,6 +20,9 @@ class StrictCursor:
         self.rows = []
         return self
 
+    def fetchone(self):
+        return (0,)
+
     def fetchall(self):
         return list(self.rows)
 
@@ -206,7 +209,7 @@ def test_apply_command_passes_live_connection_to_continuation(monkeypatch):
 
 
 def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(monkeypatch):
-    initial, baseline_verify, after_grants, *later = [StrictConnection() for _ in range(7)]
+    initial, baseline_verify, after_grants, *later = [StrictConnection() for _ in range(8)]
     connections = iter((initial, baseline_verify, after_grants, *later))
     pregrant = set(
         rebuild.LIVE_MARKERS + (rebuild.REPAIR, rebuild.STARTED, rebuild.PREPARED, rebuild.ACCOUNT_RECONCILIATION)
@@ -294,8 +297,6 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
     migration_stages = [stage[0] for stage in stages]
     assert migration_stages.index("live_migration.py") < migration_stages.index("migrate_quiz_answers.py")
     assert [args[0] for name, args in stages if name == "migrate_quiz_answers.py"] == [
-        "--dry-run",
-        "--apply",
         "--verify-only",
         "--verify-only",
     ]
@@ -392,6 +393,12 @@ def test_post_grant_continuation_validates_inventory_then_skips_grant_stage(monk
         "diagnose_post_grant_checkpoint",
         lambda _conn, *, compatibility_enabled: events.append(("diagnose", compatibility_enabled)),
     )
+    monkeypatch.setattr(
+        rebuild,
+        "verify_capacity_baseline",
+        lambda *_args, **_kwargs: {"snapshot": []},
+    )
+    monkeypatch.setattr(rebuild, "verify_post_grant_capacity_state", lambda *_args: None)
     monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(rebuild, "legacy_duplicate_snapshot", lambda _cursor: snapshot)
     monkeypatch.setattr(rebuild, "validate_post_account_inventory", lambda *_args, **_kwargs: None)

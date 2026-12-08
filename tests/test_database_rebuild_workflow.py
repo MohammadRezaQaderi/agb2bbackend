@@ -6,6 +6,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import UnicodeText, create_engine
@@ -59,7 +60,7 @@ def test_rebuild_order_and_purchase_schema_marker_are_stable():
     schema_only = [migration.name for migration in live_migration.migrations_for_run(stop_before_grants=True)]
     assert schema_only == [name for name in migration_names if name not in live_migration.INITIAL_GRANT_MIGRATIONS]
     assert not set(schema_only).intersection(live_migration.INITIAL_GRANT_MIGRATIONS)
-    with pytest.raises(RuntimeError, match="before rehearsal PSY grants"):
+    with pytest.raises(RuntimeError, match="before initial PSY capacity grants"):
         live_migration.validate_rehearsal_grant_order(
             "AGB2B_REHEARSAL_COPY", stop_before_grants=False, dry_run=False, applied=set()
         )
@@ -79,11 +80,211 @@ def test_rebuild_order_and_purchase_schema_marker_are_stable():
 
 def test_rebuild_requires_exact_nonproduction_target():
     assert rebuild_database.validate_target("AGB2B_REHEARSAL_COPY", "AGB2B_REHEARSAL_COPY") == "AGB2B_REHEARSAL_COPY"
-    for protected in ("AGB2B", "AGB2B_COPY", "AGB2B_REHEARSAL_OTHER"):
-        with pytest.raises(RuntimeError, match="explicitly named"):
+    assert rebuild_database.validate_target("AGB2B_COPY", "AGB2B_COPY") == "AGB2B_COPY"
+    for protected in ("AGB2B", "AGB2B_REHEARSAL_OTHER"):
+        with pytest.raises(RuntimeError, match="explicitly authorized"):
             rebuild_database.validate_target(protected, protected)
     with pytest.raises(RuntimeError, match="AG_DB_DATABASE"):
         rebuild_database.validate_target("AGB2B_REHEARSAL_COPY", "AGB2B_COPY")
+    with pytest.raises(RuntimeError, match="AG_DB_DATABASE"):
+        rebuild_database.validate_target("AGB2B_COPY", "AGB2B_REHEARSAL_COPY")
+
+
+def test_final_copy_connection_requires_actual_copy_identity_and_snapshot_isolation(monkeypatch):
+    class FakeCursor:
+        def __init__(self, row):
+            self.row = row
+
+        def execute(self, _sql):
+            return self
+
+        def fetchone(self):
+            return self.row
+
+    class FakeConnection:
+        def __init__(self, row):
+            self.row = row
+
+        def cursor(self):
+            return FakeCursor(self.row)
+
+        def close(self):
+            pass
+
+    class FakePyodbc:
+        row = ("SQL-COPY", "AGB2B_COPY", 1)
+
+        @classmethod
+        def connect(cls, *_args, **_kwargs):
+            return FakeConnection(cls.row)
+
+    monkeypatch.setitem(__import__("sys").modules, "pyodbc", FakePyodbc)
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "config",
+        SimpleNamespace(DB_CONN_STRING="offline", MELLAT_ENABLED=False),
+    )
+    monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
+    monkeypatch.setenv("AG_DB_DATABASE", "AGB2B_COPY")
+    monkeypatch.setenv("AG_FINAL_COPY_MODE", "1")
+    assert rebuild_database.connect("sql-copy")
+    FakePyodbc.row = ("SQL-COPY", "AGB2B_COPY", 0)
+    with pytest.raises(RuntimeError, match="SNAPSHOT isolation"):
+        rebuild_database.connect("sql-copy")
+    FakePyodbc.row = ("SQL-COPY", "AGB2B", 1)
+    with pytest.raises(RuntimeError, match="explicitly authorized COPY target"):
+        rebuild_database.connect("sql-copy")
+
+
+def _final_copy_args(tmp_path):
+    manifest = tmp_path / "runtime.json"
+    manifest.write_text("{}", encoding="utf-8")
+    return SimpleNamespace(
+        runtime_manifest=str(manifest),
+        preview_file=str(tmp_path / "preview.json"),
+        approval_template=str(tmp_path / "approval.json"),
+        expected_server="sql-copy",
+        legacy_rehearsal_compatibility=True,
+        confirm_offline_and_verified_backup=True,
+        expected_attempts=None,
+        expected_answers=None,
+        expected_skipped=None,
+        expected_duplicates=None,
+    )
+
+
+class _FakeRunnerConnection:
+    def cursor(self):
+        return object()
+
+    def close(self):
+        pass
+
+
+def test_final_copy_runner_orders_approval_before_grants_and_verifies_completion(monkeypatch, tmp_path):
+    monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
+    state = set()
+    calls = []
+    conn = _FakeRunnerConnection()
+    monkeypatch.setattr(rebuild_database, "markers", lambda _cur: set(state))
+    monkeypatch.setattr(rebuild_database, "connect", lambda _server: conn)
+
+    def prepare(_args, _conn, current):
+        calls.append("prepare")
+        state.update(rebuild_database.pre_grant_checkpoint_markers() - {rebuild_database.ACCOUNT_RECONCILIATION})
+        return conn
+
+    def approve(_args, _conn):
+        calls.append("account_approval")
+        state.add(rebuild_database.ACCOUNT_RECONCILIATION)
+        return True
+
+    def continue_work(_args, _conn, *, grants_already_applied=False):
+        calls.append(("continue", grants_already_applied))
+        state.update(rebuild_database.expected_migration_markers())
+
+    run_scripts = []
+    monkeypatch.setattr(rebuild_database, "_preflight_and_prepare_final_copy", prepare)
+    monkeypatch.setattr(rebuild_database, "_account_approval_ready", approve)
+    monkeypatch.setattr(rebuild_database, "continue_after_account_reconciliation", continue_work)
+    monkeypatch.setattr(rebuild_database, "quiz_plan", lambda _cur: (12, 34, 1, 2))
+    monkeypatch.setattr(rebuild_database, "verify", lambda *_args, **_kwargs: calls.append("verify"))
+    monkeypatch.setattr(
+        rebuild_database,
+        "run_script",
+        lambda _server, name, *args: run_scripts.append((name, args)),
+    )
+    rebuild_database.run_final_copy(_final_copy_args(tmp_path), conn)
+    assert calls == ["prepare", "account_approval", ("continue", False), "verify"]
+    assert run_scripts == [
+        (
+            "migrate_quiz_answers.py",
+            (
+                "--verify-only",
+                "--expected-attempts",
+                "12",
+                "--expected-answers",
+                "34",
+                "--expected-skipped",
+                "1",
+                "--expected-duplicates",
+                "2",
+            ),
+        ),
+        ("sqlserver_purchase_smoke.py", ("--expected-server", "sql-copy")),
+    ]
+
+
+def test_final_copy_pauses_before_grants_when_preview_is_not_approved(monkeypatch, tmp_path):
+    monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
+    state = set()
+    monkeypatch.setattr(rebuild_database, "markers", lambda _cur: set(state))
+
+    def prepare(_args, _conn, _current):
+        state.update(rebuild_database.pre_grant_checkpoint_markers() - {rebuild_database.ACCOUNT_RECONCILIATION})
+        return _FakeRunnerConnection()
+
+    monkeypatch.setattr(rebuild_database, "_preflight_and_prepare_final_copy", prepare)
+    monkeypatch.setattr(rebuild_database, "_account_approval_ready", lambda *_args: False)
+    monkeypatch.setattr(rebuild_database, "connect", lambda _server: _FakeRunnerConnection())
+    monkeypatch.setattr(
+        rebuild_database,
+        "continue_after_account_reconciliation",
+        lambda *_args, **_kwargs: pytest.fail("grants must not run before explicit approval"),
+    )
+    rebuild_database.run_final_copy(_final_copy_args(tmp_path), _FakeRunnerConnection())
+
+
+def test_final_copy_resume_after_grants_does_not_repeat_grants_and_completed_rerun_is_verify_only(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
+    state = set(rebuild_database.post_grant_checkpoint_markers())
+    calls = []
+    conn = _FakeRunnerConnection()
+    monkeypatch.setattr(rebuild_database, "markers", lambda _cur: set(state))
+    monkeypatch.setattr(rebuild_database, "connect", lambda _server: conn)
+    monkeypatch.setattr(rebuild_database, "quiz_plan", lambda _cur: (12, 34, 1, 2))
+    monkeypatch.setattr(rebuild_database, "verify", lambda *_args, **_kwargs: calls.append("verify"))
+    monkeypatch.setattr(
+        rebuild_database,
+        "continue_after_account_reconciliation",
+        lambda _args, _conn, *, grants_already_applied=False: calls.append(("continue", grants_already_applied))
+        or state.update(rebuild_database.expected_migration_markers()),
+    )
+    scripts = []
+    monkeypatch.setattr(rebuild_database, "run_script", lambda _server, name, *args: scripts.append(name))
+    args = _final_copy_args(tmp_path)
+    rebuild_database.run_final_copy(args, conn)
+    assert calls[0] == ("continue", True)
+    assert "live_migration.py" not in scripts
+    assert scripts.count("migrate_quiz_answers.py") == 1
+
+    calls.clear()
+    scripts.clear()
+    rebuild_database.run_final_copy(args, conn)
+    assert calls == ["verify"]
+    assert scripts == ["migrate_quiz_answers.py", "sqlserver_purchase_smoke.py"]
+
+
+def test_purchase_smoke_child_uses_module_entrypoint_and_explicit_copy_environment(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
+    monkeypatch.setattr(rebuild_database, "connect", lambda _server: _FakeRunnerConnection())
+    monkeypatch.setattr(
+        rebuild_database.subprocess, "run", lambda command, **kwargs: seen.update(command=command, **kwargs)
+    )
+    rebuild_database.run_script("sql-copy", "sqlserver_purchase_smoke.py", "--expected-server", "sql-copy")
+    assert seen["command"][:4] == [
+        rebuild_database.sys.executable,
+        "-u",
+        "-m",
+        "helper.db.sqlserver_purchase_smoke",
+    ]
+    assert seen["env"]["AG_DB_DATABASE"] == "AGB2B_COPY"
+    assert seen["env"]["AG_REBUILD_EXPECTED_DATABASE"] == "AGB2B_COPY"
+    assert seen["env"]["AG_REBUILD_EXPECTED_SERVER"] == "sql-copy"
+    assert seen["env"]["AG_MELLAT_ENABLED"] == "false"
 
 
 def test_child_connection_guard_checks_actual_server_and_database(monkeypatch):
@@ -109,6 +310,12 @@ def test_child_connection_guard_checks_actual_server_and_database(monkeypatch):
         verify_rebuild_connection(FakeConnection("sql-test-02", "AGB2B_REHEARSAL_COPY"))
     with pytest.raises(RuntimeError, match="actual SQL Server/database"):
         verify_rebuild_connection(FakeConnection("sql-test-01", "AGB2B_COPY"))
+    monkeypatch.setenv("AG_DB_DATABASE", "agb2b")
+    monkeypatch.delenv("AG_REBUILD_EXPECTED_DATABASE")
+    monkeypatch.delenv("AG_REBUILD_EXPECTED_SERVER")
+    monkeypatch.delenv("AG_FINAL_COPY_MODE", raising=False)
+    with pytest.raises(RuntimeError, match="production AGB2B"):
+        verify_rebuild_connection(FakeConnection("sql-test-01", "AGB2B"))
 
 
 def test_capacity_index_verifier_checks_key_order_filter_uniqueness_and_enabled_state():

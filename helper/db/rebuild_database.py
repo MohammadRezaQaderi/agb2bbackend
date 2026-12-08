@@ -1,6 +1,6 @@
-"""Candidate guarded rehearsal runner; requires a separately restored legacy DB.
-Never targets AGB2B or the existing AGB2B_COPY. No gateway access.
-An interrupted run is intentionally not automatically restarted.
+"""Guarded migration runner for rehearsal and final AGB2B_COPY targets.
+Production AGB2B is never a migration write target. No gateway access.
+Final-copy reruns resume only from validated committed checkpoints.
 """
 
 from __future__ import annotations
@@ -17,7 +17,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 DB_DIR = Path(__file__).resolve().parent
-TARGET = "AGB2B_REHEARSAL_COPY"
+AUTHORIZED_TARGETS = {"AGB2B_REHEARSAL_COPY", "AGB2B_COPY"}
+PROTECTED_TARGET = "AGB2B"
+TARGET = os.environ.get("AG_DB_DATABASE", "AGB2B_REHEARSAL_COPY")
 ROLES = ("ins", "ocon", "sch")
 PSY = (
     "PSY_ANX",
@@ -86,8 +88,9 @@ def require(condition, message):
 
 
 def validate_target(target, configured):
-    require(target == TARGET, "Only the explicitly named rehearsal database is allowed.")
-    require(configured == TARGET, "AG_DB_DATABASE must exactly match the explicit target.")
+    require(target in AUTHORIZED_TARGETS, "Only AGB2B_REHEARSAL_COPY or explicitly authorized AGB2B_COPY is allowed.")
+    require(target != PROTECTED_TARGET, "Production AGB2B is never a migration write target.")
+    require(configured == target, "AG_DB_DATABASE must exactly match the explicit target.")
     return target
 
 
@@ -100,13 +103,17 @@ def connect(server):
     require(not config.MELLAT_ENABLED, "Disable Mellat before migration.")
     conn = pyodbc.connect(config.DB_CONN_STRING, autocommit=True)
     try:
-        actual, database = (
-            conn.cursor().execute("SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')), DB_NAME()").fetchone()
-        )
+        actual, database, snapshot_state = conn.cursor().execute(
+            """SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')),DB_NAME(),
+                      snapshot_isolation_state FROM sys.databases WHERE database_id=DB_ID()"""
+        ).fetchone()
         require(
             database == TARGET and actual.casefold() == server.casefold(),
-            "Actual server/database does not match the approved rehearsal target.",
+            "Actual server/database does not match the explicitly authorized COPY target.",
         )
+        require(database != PROTECTED_TARGET, "Production AGB2B is never a migration write target.")
+        if TARGET == "AGB2B_COPY" and os.environ.get("AG_FINAL_COPY_MODE") == "1":
+            require(snapshot_state == 1, "SNAPSHOT isolation is not fully enabled for AGB2B_COPY.")
         return conn
     except BaseException:
         conn.close()
@@ -187,6 +194,33 @@ def options(counts):
     return [str(v) for name, count in zip(flags, counts) for v in (name, count)]
 
 
+def run_quiz_backfill(server, cur, counts):
+    """Resume the batched migration only when target counts show incomplete work."""
+    target_counts = (
+        int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_attempt")),
+        int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer")),
+    )
+    expected_counts = counts[:2]
+    require(
+        all(actual <= expected for actual, expected in zip(target_counts, expected_counts)),
+        f"Quiz destination contains rows beyond the freshly derived source inventory: {target_counts} > {expected_counts}.",
+    )
+    quiz_options = options(counts)
+    if target_counts == expected_counts:
+        print("QUIZ_BACKFILL_ALREADY_COMPLETE; running read-only integrity verification.", flush=True)
+        run_script(server, "migrate_quiz_answers.py", "--verify-only", *quiz_options)
+        return "already_complete"
+    run_script(server, "migrate_quiz_answers.py", "--dry-run", *quiz_options)
+    print(
+        f"QUIZ_BACKFILL_RESUME target_attempts={target_counts[0]} target_answers={target_counts[1]} "
+        f"source_attempts={expected_counts[0]} source_answers={expected_counts[1]}",
+        flush=True,
+    )
+    run_script(server, "migrate_quiz_answers.py", "--apply", *quiz_options)
+    run_script(server, "migrate_quiz_answers.py", "--verify-only", *quiz_options)
+    return "backfilled_or_resumed"
+
+
 def run_script(server, name, *args):
     with_connection = connect(server)
     with_connection.close()
@@ -197,9 +231,232 @@ def run_script(server, name, *args):
             "AG_REBUILD_EXPECTED_DATABASE": TARGET,
             "AG_REBUILD_EXPECTED_SERVER": server,
             "AG_MELLAT_ENABLED": "false",
+            "AG_FINAL_COPY_MODE": "1" if TARGET == "AGB2B_COPY" else "0",
         }
     )
-    subprocess.run([sys.executable, "-u", str(DB_DIR / name), *args], cwd=ROOT, env=child_env, check=True)
+    print(f"STAGE_START child={name} args={' '.join(args)}", flush=True)
+    if name == "sqlserver_purchase_smoke.py":
+        command = [sys.executable, "-u", "-m", "helper.db.sqlserver_purchase_smoke", *args]
+    else:
+        command = [sys.executable, "-u", str(DB_DIR / name), *args]
+    subprocess.run(command, cwd=ROOT, env=child_env, check=True)
+    print(f"STAGE_PASS child={name}", flush=True)
+
+
+def _validate_final_copy_artifact_paths(args):
+    from pathlib import Path
+
+    require(args.runtime_manifest is not None, "Final-copy workflow requires the private runtime manifest path.")
+    require(args.preview_file is not None, "Final-copy workflow requires a private preview output path.")
+    require(args.approval_template is not None, "Final-copy workflow requires a private approval-template path.")
+    paths = [Path(value).resolve() for value in (args.runtime_manifest, args.preview_file, args.approval_template)]
+    require(all(path.is_absolute() for path in paths), "All final-copy manifest and preview paths must be absolute.")
+    require(all(ROOT not in path.parents for path in paths), "Private final-copy artifacts must be outside the repository.")
+    require(len(set(paths)) == len(paths), "Runtime manifest, preview, and approval template must be separate files.")
+    require(paths[0].is_file(), "The private runtime manifest containing verified phone corrections is missing.")
+    return paths
+
+
+def _set_quiz_count_arguments(args, counts):
+    args.expected_attempts, args.expected_answers, args.expected_skipped, args.expected_duplicates = counts
+
+
+def _account_approval_ready(args, conn):
+    """Regenerate the current preview and apply only a matching explicit manifest."""
+    from helper.db import account_reconciliation as account
+
+    paths = _validate_final_copy_artifact_paths(args)
+    run_script(
+        args.expected_server,
+        "account_reconciliation.py",
+        "--preview",
+        "--target-database",
+        TARGET,
+        "--expected-server",
+        args.expected_server,
+        "--runtime-manifest",
+        str(paths[0]),
+        "--preview-file",
+        str(paths[1]),
+        "--approval-template",
+        str(paths[2]),
+    )
+    runtime_manifest = json.loads(paths[0].read_text(encoding="utf-8"))
+    plan = account.build_preview(account.read_snapshot(conn.cursor()), runtime_manifest.get("phone_corrections", {}))
+    require(not plan["blockers"], f"Current account preview has non-approvable blockers: {plan['blockers']}")
+    try:
+        account.validate_approval_manifest(plan, runtime_manifest)
+    except account.ReconciliationError as exc:
+        print(
+            json.dumps(
+                {
+                    "status": "FINAL_COPY_PAUSED_FOR_CURRENT_ACCOUNT_APPROVAL",
+                    "preview_sha256": plan["preview_sha256"],
+                    "blockers": len(plan["blockers"]),
+                    "preview_file": str(paths[1]),
+                    "approval_template": str(paths[2]),
+                    "action": "Review the current preview and copy the approved template fields into the private runtime manifest, then rerun this same command.",
+                    "reason": str(exc),
+                    "writes_after_preparation": False,
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+        return False
+    print("STAGE_START account_reconciliation_apply", flush=True)
+    run_script(
+        args.expected_server,
+        "account_reconciliation.py",
+        "--apply",
+        "--confirm-account-reconciliation",
+        "--target-database",
+        TARGET,
+        "--expected-server",
+        args.expected_server,
+        "--runtime-manifest",
+        str(paths[0]),
+    )
+    run_script(
+        args.expected_server,
+        "account_reconciliation.py",
+        "--verify",
+        "--target-database",
+        TARGET,
+        "--expected-server",
+        args.expected_server,
+        "--runtime-manifest",
+        str(paths[0]),
+    )
+    print("STAGE_PASS account_reconciliation_apply_and_independent_verify", flush=True)
+    return True
+
+
+def _preflight_and_prepare_final_copy(args, conn, current):
+    cur = conn.cursor()
+    if not current:
+        print("STAGE_START final_copy_read_only_preflight", flush=True)
+        require(not exists(cur, "ocon") and exists(cur, "wCon"), "Fresh AGB2B_COPY is not in the expected legacy schema.")
+        parents, packages = duplicate_groups(cur)
+        print("PREFLIGHT_CAPACITY_DUPLICATES", sorted(parents), sorted(packages), flush=True)
+        approved_duplicates(parents, packages)
+        legacy = legacy_duplicate_snapshot(cur)
+        validate_legacy_duplicate_inventory(
+            legacy["phone_groups"], legacy["setting_groups"], compatibility_enabled=True
+        )
+        validate_setting_repair_snapshot(legacy)
+        require(not any(exists(cur, table) for table in TABLES), "Purchase tables already exist before final COPY migration.")
+        require(not exists(cur, CAPACITY_EVIDENCE_TABLE), "Rebuild capacity evidence exists on the restored copy.")
+        require(not exists(cur, LEGACY_EVIDENCE_TABLE), "Legacy evidence exists on the restored copy.")
+        repair_preview(conn)
+        run_script(args.expected_server, "architecture_migration.py", "--dry-run")
+        counts = quiz_plan(cur)
+        roles = cur.execute("SELECT role,COUNT_BIG(*) FROM dbo.users GROUP BY role ORDER BY role").fetchall()
+        print(
+            json.dumps(
+                {
+                    "status": "FINAL_COPY_PREFLIGHT_PASS",
+                    "target": TARGET,
+                    "users_by_role": [tuple(row) for row in roles],
+                    "initial_phone_groups": [list(group) for group in sorted(legacy["phone_groups"])],
+                    "setting_groups": sorted(legacy["setting_groups"]),
+                    "quiz_attempts": counts[0],
+                    "quiz_answers": counts[1],
+                    "quiz_skipped": counts[2],
+                    "quiz_duplicate_excess": counts[3],
+                    "strict_phone_uniqueness": "UNRESOLVED_REVIEWED_EXCEPTIONS",
+                    "writes_performed": False,
+                },
+                sort_keys=True,
+                default=str,
+            ),
+            flush=True,
+        )
+        print("STAGE_PASS final_copy_read_only_preflight", flush=True)
+    else:
+        allowed = set(LIVE_MARKERS + (REPAIR, STARTED, PREPARED))
+        require(current <= allowed, "Current marker inventory is beyond preparation; use central checkpoint continuation.")
+        print("FINAL_COPY_PREPARATION_RESUME markers=" + json.dumps(sorted(current)), flush=True)
+    if PREPARED not in current:
+        require(args.confirm_offline_and_verified_backup, "Confirm the fresh COPY_ONLY backup before schema preparation.")
+        print("STAGE_START architecture_live_schema_and_reviewed_capacity_repair", flush=True)
+        prepare_account_reconciliation(conn, args.expected_server)
+        print("STAGE_PASS architecture_live_schema_and_reviewed_capacity_repair", flush=True)
+        return connect(args.expected_server)
+    return conn
+
+
+def run_final_copy(args, conn):
+    require(TARGET == "AGB2B_COPY", "--final-copy is exclusively authorized for AGB2B_COPY.")
+    require(args.legacy_rehearsal_compatibility, "Current reviewed duplicate-phone exceptions require explicit compatibility acknowledgement.")
+    require(args.confirm_offline_and_verified_backup, "Confirm the latest production COPY_ONLY backup and isolated COPY target.")
+    _validate_final_copy_artifact_paths(args)
+    current = markers(conn.cursor())
+    if COMPLETE in current:
+        require(current == expected_migration_markers(), "Completed COPY has unexpected or missing migration markers.")
+        counts = quiz_plan(conn.cursor())
+        verify(conn, counts)
+        run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
+        print("STAGE_START rollback_only_purchase_smoke", flush=True)
+        run_script(args.expected_server, "sqlserver_purchase_smoke.py", "--expected-server", args.expected_server)
+        print("FINAL_COPY_MIGRATION_COMPLETE; strict phone uniqueness remains unresolved for the two reviewed groups.", flush=True)
+        return
+
+    if PREPARED not in current:
+        conn = _preflight_and_prepare_final_copy(args, conn, current)
+    else:
+        allowed_resume_markers = expected_migration_markers(require_complete=False)
+        require(current <= allowed_resume_markers, "COPY has unknown markers; stop for read-only recovery review.")
+        print("FINAL_COPY_RESUME committed_markers=" + json.dumps(sorted(current)), flush=True)
+    current = markers(conn.cursor())
+    require(PREPARED in current, "Preparation checkpoint did not commit its marker.")
+
+    if ACCOUNT_RECONCILIATION not in current:
+        if not _account_approval_ready(args, conn):
+            return
+        conn = connect(args.expected_server)
+        current = markers(conn.cursor())
+    else:
+        paths = _validate_final_copy_artifact_paths(args)
+        run_script(
+            args.expected_server,
+            "account_reconciliation.py",
+            "--verify",
+            "--target-database",
+            TARGET,
+            "--expected-server",
+            args.expected_server,
+            "--runtime-manifest",
+            str(paths[0]),
+        )
+
+    if classify_rebuild_checkpoint(current) == "partial_grant_recovery_required":
+        diagnose_partial_grant_checkpoint(conn)
+    require(ACCOUNT_RECONCILIATION in current, "Account reconciliation must commit before capacity grants.")
+    grants_already_applied = bool(current.intersection(GRANTS))
+    require(
+        not grants_already_applied or set(GRANTS) <= current,
+        "Only one PSY grant marker is present; partial-grant diagnosis stopped without replay.",
+    )
+    counts = quiz_plan(conn.cursor())
+    _set_quiz_count_arguments(args, counts)
+    if grants_already_applied:
+        print("CHECKPOINT_RESUME grants=already_committed; no grant migration will be rerun.", flush=True)
+    else:
+        print("STAGE_START dynamic_capacity_baseline_and_psy_grants", flush=True)
+    continue_after_account_reconciliation(args, conn, grants_already_applied=grants_already_applied)
+    conn = connect(args.expected_server)
+    try:
+        final_markers = markers(conn.cursor())
+        require(final_markers == expected_migration_markers(), "Final COPY marker inventory is not exact.")
+        final_counts = quiz_plan(conn.cursor())
+        verify(conn, final_counts)
+        run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(final_counts))
+    finally:
+        conn.close()
+    print("STAGE_START rollback_only_purchase_smoke", flush=True)
+    run_script(args.expected_server, "sqlserver_purchase_smoke.py", "--expected-server", args.expected_server)
+    print("FINAL_COPY_MIGRATION_COMPLETE; strict phone uniqueness remains unresolved for the two reviewed groups.", flush=True)
 
 
 def execute_batch(conn, sql):
@@ -234,6 +491,17 @@ def add_marker_before_commit(sql, marker):
 def repair(conn):
     cur = conn.cursor()
     status = approved_duplicates(*duplicate_groups(cur))
+    if REPAIR in markers(cur):
+        require(status == "clean", "Capacity repair marker exists but duplicate parents or packages remain.")
+        require(
+            scalar(
+                cur,
+                "SELECT COUNT(*) FROM sys.indexes WHERE object_id=OBJECT_ID('dbo.capacity') AND name='ux_capacity_user_id' AND is_unique=1 AND is_disabled=0",
+            )
+            == 1,
+            "Committed capacity repair marker exists without the required parent index.",
+        )
+        return
     if status == "clean":
         # Architecture creates the parent index if the data was already clean.
         require(
@@ -1646,6 +1914,8 @@ def verify_legacy_evidence(cur, *, require_row=True):
             setting_pair_after_snapshot(cur) == (int(row[8]), str(row[9]).strip().casefold()),
             "Reviewed setting survivor evidence differs.",
         )
+        if TARGET == "AGB2B_COPY":
+            return "FINAL_COPY_PASS_WITH_REVIEWED_PHONE_EXCEPTIONS"
         return "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS"
     require(
         not actual_groups and int(row[1]) == 0 and int(row[7]) == 0 and int(row[10]) == 0,
@@ -2257,7 +2527,10 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
         verification_class = (
             "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS" if compatibility else "PRODUCTION_READY_VERIFICATION"
         )
-    if verification_class == "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS":
+    if verification_class in {
+        "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS",
+        "FINAL_COPY_PASS_WITH_REVIEWED_PHONE_EXCEPTIONS",
+    }:
         require(phone_index is None, "Phone index is present despite reviewed duplicate phone groups.")
         print(
             "LEGACY_SCHEMA_EXCEPTION users.phone unique index omitted; reviewed duplicate accounts retained.",
@@ -2288,7 +2561,10 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
         "Orphan or mismatched quiz answers.",
     )
     print(
-        verification_class if verification_class == "REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS" else "DATABASE_VERIFY_PASS",
+        verification_class
+        if verification_class
+        in {"REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS", "FINAL_COPY_PASS_WITH_REVIEWED_PHONE_EXCEPTIONS"}
+        else "DATABASE_VERIFY_PASS",
         flush=True,
     )
 
@@ -2880,15 +3156,18 @@ def diagnose_partial_grant_checkpoint(conn):
 def prepare_account_reconciliation(conn, server):
     cur = conn.cursor()
     current = markers(cur)
+    preparatory_markers = set(LIVE_MARKERS + (REPAIR, STARTED, PREPARED))
     require(
-        not current or current <= set(LIVE_MARKERS + GRANTS),
-        "Preparation requires a fresh legacy restore; interrupted runs need explicit recovery review.",
+        current <= preparatory_markers,
+        "Preparation has unknown or post-grant markers; use checkpoint diagnostics.",
     )
-    require(not exists(cur, "ocon") and exists(cur, "wCon"), "Preparation requires the original legacy schema.")
-    require(
-        not exists(cur, CAPACITY_EVIDENCE_TABLE) and not exists(cur, LEGACY_EVIDENCE_TABLE),
-        "Unexpected rebuild evidence tables on the legacy source.",
-    )
+    started = STARTED in current
+    if not started:
+        require(not exists(cur, "ocon") and exists(cur, "wCon"), "Preparation requires the original legacy schema.")
+        require(
+            not exists(cur, CAPACITY_EVIDENCE_TABLE) and not exists(cur, LEGACY_EVIDENCE_TABLE),
+            "Unexpected rebuild evidence tables on the legacy source.",
+        )
     execute_batch(
         conn,
         f"""BEGIN TRANSACTION;
@@ -2935,10 +3214,11 @@ def prepare_account_reconciliation(conn, server):
         )
         repair(conn)
         require(REPAIR in markers(conn.cursor()), "Reviewed capacity repair marker is missing.")
-        execute_batch(
-            conn,
-            f"BEGIN TRANSACTION; INSERT dbo.schema_migrations(name) VALUES (N'{PREPARED}'); COMMIT TRANSACTION;",
-        )
+        if PREPARED not in markers(conn.cursor()):
+            execute_batch(
+                conn,
+                f"BEGIN TRANSACTION; INSERT dbo.schema_migrations(name) VALUES (N'{PREPARED}'); COMMIT TRANSACTION;",
+            )
     finally:
         conn.close()
 
@@ -2949,24 +3229,43 @@ def continue_after_account_reconciliation(args, conn, *, grants_already_applied=
     cur = conn.cursor()
     current = markers(cur)
     if grants_already_applied:
-        require(classify_rebuild_checkpoint(current) == "post_grant_pre_setting",
-                "Resume requires the exact two-grant/pre-setting checkpoint.")
-        diagnose_post_grant_checkpoint(conn, compatibility_enabled=args.legacy_rehearsal_compatibility)
-        verify_sql_reconciliation(cur, verify_capacity=False, verify_settings=True)
+        require(
+            set(GRANTS) <= current <= expected_migration_markers(require_complete=False),
+            "Resume markers are not a supported committed post-grant stage.",
+        )
+        require(ACCOUNT_RECONCILIATION in current, "Post-grant resume lacks durable account reconciliation.")
+        require(not (current & set(GRANTS)) or set(GRANTS) <= current,
+                "Only one grant marker exists; run read-only partial-grant diagnosis and stop for review.")
+        if classify_rebuild_checkpoint(current) == "post_grant_pre_setting":
+            diagnose_post_grant_checkpoint(conn, compatibility_enabled=args.legacy_rehearsal_compatibility)
+        verify_sql_reconciliation(
+            cur,
+            verify_capacity=False,
+            verify_settings=SETTING_REPAIR not in current,
+        )
+        baseline = verify_capacity_baseline(conn, require_live_pregrant=False)
+        verify_post_grant_capacity_state(cur, baseline["snapshot"])
     else:
         validate_pre_grant_checkpoint(current)
         verify_sql_reconciliation(cur)
-    snapshot = legacy_duplicate_snapshot(cur)
-    validate_post_account_inventory(
-        snapshot["phone_groups"],
-        snapshot["setting_groups"],
-        compatibility_enabled=args.legacy_rehearsal_compatibility,
-    )
-    if args.legacy_rehearsal_compatibility:
-        validate_setting_repair_snapshot(snapshot)
-    if grants_already_applied:
-        legacy_snapshot = snapshot
+    if grants_already_applied and SETTING_REPAIR in current:
+        legacy_snapshot = rebuild_legacy_snapshot_after_setting_repair(
+            cur, args.legacy_rehearsal_compatibility
+        )
     else:
+        snapshot = legacy_duplicate_snapshot(cur)
+        validate_post_account_inventory(
+            snapshot["phone_groups"],
+            snapshot["setting_groups"],
+            compatibility_enabled=args.legacy_rehearsal_compatibility,
+        )
+        if args.legacy_rehearsal_compatibility:
+            validate_setting_repair_snapshot(snapshot)
+        if grants_already_applied:
+            legacy_snapshot = snapshot
+        else:
+            legacy_snapshot = None
+    if not grants_already_applied:
         before = balance_snapshot(cur)
         audit_before = grant_audit_snapshot(cur)
         role_rows = cur.execute("SELECT user_id,role FROM dbo.users WHERE role IN ('ins','sch','ocon')").fetchall()
@@ -2992,6 +3291,8 @@ def continue_after_account_reconciliation(args, conn, *, grants_already_applied=
         require(set(GRANTS).issubset(markers(cur)), "Both purchaser grant migrations must be present.")
         verify_grant_audit_delta(audit_before, grant_audit_snapshot(cur), grant_users)
         legacy_snapshot = legacy_duplicate_snapshot(cur)
+    elif legacy_snapshot is None:
+        legacy_snapshot = legacy_duplicate_snapshot(cur)
     repaired_setting_snapshot = repair_reviewed_setting(conn, args.legacy_rehearsal_compatibility)
     if not grants_already_applied:
         expected = expected_balances(before, grant_users)
@@ -3009,12 +3310,13 @@ def continue_after_account_reconciliation(args, conn, *, grants_already_applied=
     require(supplied == counts, "Reviewed dynamic quiz source counts are required and must match.")
     conn.close()
 
-    quiz_options = options(counts)
-    run_script(args.expected_server, "migrate_quiz_answers.py", "--dry-run", *quiz_options)
-    run_script(args.expected_server, "migrate_quiz_answers.py", "--apply", *quiz_options)
     conn = connect(args.expected_server)
     try:
-        run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *quiz_options)
+        run_quiz_backfill(args.expected_server, conn.cursor(), counts)
+    finally:
+        conn.close()
+    conn = connect(args.expected_server)
+    try:
         verify(
             conn,
             counts,
@@ -3074,8 +3376,8 @@ def continue_after_account_reconciliation(args, conn, *, grants_already_applied=
         final_conn.close()
     if commit_error is not None:
         print("REBUILD_COMPLETION_COMMIT_CONFIRMED_BY_FRESH_CONNECTION", flush=True)
-    run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *quiz_options)
-    print("REBUILD_COMPLETE; run rollback-only purchase smoke separately.", flush=True)
+    run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
+    print("REBUILD_COMPLETE; independent verification passed.", flush=True)
 
 
 def generated_sql_syntax_batches(compatibility_enabled):
@@ -3182,11 +3484,19 @@ def main():
     modes.add_argument("--diagnose-purchase-schema", action="store_true")
     modes.add_argument("--finalize-post-backfill", action="store_true")
     modes.add_argument("--validate-sql-syntax", action="store_true")
+    modes.add_argument(
+        "--final-copy",
+        action="store_true",
+        help="Run the complete guarded workflow on AGB2B_COPY; pause for current account approval when needed.",
+    )
     parser.add_argument(
-        "--target-database", required=True, help="Must be the newly restored AGB2B_REHEARSAL_COPY target."
+        "--target-database", required=True, help="Must be an explicitly authorized copy target."
     )
     parser.add_argument("--expected-server", required=True)
     parser.add_argument("--confirm-offline-and-verified-backup", action="store_true")
+    parser.add_argument("--runtime-manifest", help="Private account approval and verified phone corrections JSON.")
+    parser.add_argument("--preview-file", help="Private current account preview output.")
+    parser.add_argument("--approval-template", help="Private current account approval template output.")
     parser.add_argument(
         "--legacy-rehearsal-compatibility",
         action="store_true",
@@ -3195,11 +3505,19 @@ def main():
     for name in ("attempts", "answers", "skipped", "duplicates"):
         parser.add_argument("--expected-" + name, type=int)
     args = parser.parse_args()
+    global TARGET
+    TARGET = args.target_database
     validate_target(args.target_database, os.environ.get("AG_DB_DATABASE"))
+    if args.final_copy:
+        require(TARGET == "AGB2B_COPY", "--final-copy is exclusively authorized for AGB2B_COPY.")
+        os.environ["AG_FINAL_COPY_MODE"] = "1"
     conn = connect(args.expected_server)
     try:
         cur = conn.cursor()
         current = markers(cur)
+        if args.final_copy:
+            run_final_copy(args, conn)
+            return
         if args.diagnose_purchase_schema:
             diagnose_purchase_schema(conn)
             return

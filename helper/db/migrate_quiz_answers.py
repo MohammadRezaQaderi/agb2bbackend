@@ -1,4 +1,4 @@
-"""Guarded, batched legacy quiz backfill for AGB2B_REHEARSAL_COPY only.
+"""Guarded, batched legacy quiz backfill for explicitly authorized COPY databases.
 Run from the repository root as helper/db/migrate_quiz_answers.py. Requires already-migrated schema and an offline test app.
 No legacy rows are changed. Existing target rows are verified, never overwritten.
 """
@@ -322,8 +322,10 @@ def run(args):
 
         verify_rebuild_connection(conn)
         target = os.environ.get("AG_DB_DATABASE", "")
-        if target != "AGB2B_REHEARSAL_COPY" or cur.execute("SELECT DB_NAME()").fetchone()[0] != target:
-            raise RuntimeError("STOP: explicitly configured AGB2B_REHEARSAL_COPY target required.")
+        if target not in {"AGB2B_REHEARSAL_COPY", "AGB2B_COPY"} or cur.execute("SELECT DB_NAME()").fetchone()[0] != target:
+            raise RuntimeError("STOP: explicitly configured rehearsal or final COPY target required.")
+        if target == "AGB2B":
+            raise RuntimeError("STOP: production AGB2B is never a quiz migration write target.")
         if cur.execute("SELECT compatibility_level FROM sys.databases WHERE database_id=DB_ID()").fetchone()[0] < 130:
             raise RuntimeError("OPENJSON requires compatibility level >= 130.")
         for table, index in [

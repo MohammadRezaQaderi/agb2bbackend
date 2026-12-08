@@ -1,9 +1,10 @@
-"""Run actual purchase domain services on AGB2B_REHEARSAL_COPY; always roll back.
+"""Run actual purchase domain services on an explicitly authorized COPY; always roll back.
 Run from the repository root. Stop COPY writers first.
 No external bank request, schema change, or permanent purchase is intended.
 SQL Server IDENTITY gaps may remain after rollback.
 """
 import argparse
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,6 +71,9 @@ def check_balance(before, after, granted):
 
 def run(expected_server):
     require(not config.MELLAT_ENABLED, "Disable AG_MELLAT_ENABLED first")
+    target = os.environ.get("AG_REBUILD_EXPECTED_DATABASE")
+    require(target in {"AGB2B_REHEARSAL_COPY", "AGB2B_COPY"}, "Explicit copied database target required")
+    require(target == os.environ.get("AG_DB_DATABASE") == config.DB_DATABASE, "Configured smoke target mismatch")
     engine = get_engine()
     initial = None
     snapshots = {}
@@ -80,10 +84,10 @@ def run(expected_server):
             server, database = conn.execute(text(
                 "SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')), DB_NAME()"
             )).one()
-            require(database == "AGB2B_REHEARSAL_COPY", "Wrong database; refused")
+            require(database == target and database != "AGB2B", "Wrong or protected database; refused")
             require(server.casefold() == expected_server.casefold(), "Wrong SQL Server instance; refused")
             initial = counts(conn)
-            print("TARGET=AGB2B_REHEARSAL_COPY; real gateway disabled", flush=True)
+            print(f"TARGET={target}; real gateway disabled", flush=True)
             session = Session(bind=conn, autoflush=False, expire_on_commit=False, join_transaction_mode="rollback_only")
             for role in ("ins", "sch", "ocon"):
                 uid = choose(conn, role)
@@ -127,7 +131,7 @@ def run(expected_server):
         server, database = conn.execute(text(
             "SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')), DB_NAME()"
         )).one()
-        require(database == "AGB2B_REHEARSAL_COPY", "Wrong database on verification")
+        require(database == target and database != "AGB2B", "Wrong or protected database on verification")
         require(server.casefold() == expected_server.casefold(), "Wrong server on verification")
         require(counts(conn) == initial, "Counts differ after rollback (or concurrent writer)")
         for uid, before in snapshots.items():
