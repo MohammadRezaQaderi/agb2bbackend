@@ -43,6 +43,8 @@ ACCOUNT_RETIREMENTS = {
     1685: "retire_profileless_ocon_after_dependency_and_capacity_checks",
 }
 REMOVED_ACCOUNT_IDS = set(ACCOUNT_MERGES) | set(ACCOUNT_RETIREMENTS)
+# Physical identity map for the accepted rehearsal only. Final COPY approval
+# resolves these packages by package_name and binds its current IDs in preview.
 REVIEWED_RETIREMENT_PSY_PACKAGES = {
     22717: "PSY_ANX",
     22718: "PSY_COPING_STRATEGIES",
@@ -59,6 +61,7 @@ REVIEWED_RETIREMENT_PSY_PACKAGES = {
     22729: "PSY_SOCIAL",
     22730: "PSY_STUDY_SKILLS",
 }
+REVIEWED_RETIREMENT_PSY_PACKAGE_NAMES = frozenset(REVIEWED_RETIREMENT_PSY_PACKAGES.values())
 PHONE_CORRECTION_IDS = (11984, 12554)
 UNRESOLVED_GROUPS = ((9241, 11468), (5901, 11926))
 EXPECTED_LEGACY_PHONE_GROUPS = {
@@ -405,6 +408,8 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         any(item["loser"] == 11589 for item in setting_decisions_required),
         "Expected user 11589 setting was not found for explicit preservation.",
     )
+    # 1072/1073 are IDs of existing legacy setting rows, not migration-created
+    # capacity IDs; their identity and identical content remain review-bound.
     require(
         snapshot.get("setting_duplicate_groups") == [(4768, "AG", 3, (1072, 1073))],
         "Setting duplicate inventory differs from the exact reviewed pair.",
@@ -456,15 +461,12 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
             f"Profile-less ocon {user_id} must have no capacity parent or package rows.",
         )
     school_packages = packages_by_user[11589]
-    require(
-        int(parent_by_user[11589]["capacity_id"]) == 2341
-        and len(school_packages) == 16
-        and {(int(row["capacity_package_id"]), str(row["package_name"])) for row in school_packages}
-        == {
-            (2687, "AG"),
-            (2688, "SCL"),
-            *((package_id, package_name) for package_id, package_name in REVIEWED_RETIREMENT_PSY_PACKAGES.items()),
-        }
+    school_package_names = [str(row["package_name"]) for row in school_packages]
+    expected_school_package_names = {"AG", "SCL", *REVIEWED_RETIREMENT_PSY_PACKAGE_NAMES}
+    school_capacity_valid = (
+        len(school_packages) == 16
+        and len({int(row["capacity_package_id"]) for row in school_packages}) == 16
+        and set(school_package_names) == expected_school_package_names
         and all(
             int(row["allowed"]) == 1 and int(row["used"]) == 0 and int(row["total_allowed"]) == 1
             for row in school_packages
@@ -473,10 +475,26 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         and all(
             int(row["allowed"]) == int(row["used"]) == int(row["total_allowed"]) == 0
             for row in school_packages
-            if int(row["capacity_package_id"]) in REVIEWED_RETIREMENT_PSY_PACKAGES
-        ),
-        "School 11589 capacity differs from the exact reviewed parent and 16 package inventory.",
+            if str(row["package_name"]) in REVIEWED_RETIREMENT_PSY_PACKAGE_NAMES
+        )
     )
+    if TARGET == FINAL_COPY_TARGET:
+        require(
+            school_capacity_valid,
+            "School 11589 capacity differs from the exact reviewed parent and 16 package inventory.",
+        )
+    else:
+        require(
+            int(parent_by_user[11589]["capacity_id"]) == 2341
+            and school_capacity_valid
+            and {(int(row["capacity_package_id"]), str(row["package_name"])) for row in school_packages}
+            == {
+                (2687, "AG"),
+                (2688, "SCL"),
+                *((package_id, package_name) for package_id, package_name in REVIEWED_RETIREMENT_PSY_PACKAGES.items()),
+            },
+            "School 11589 capacity differs from the exact reviewed parent and 16 package inventory.",
+        )
     require(
         not any(int(row["user_id"]) in ACCOUNT_RETIREMENTS for row in snapshot.get("capacity_audit_rows", [])),
         "Retirement capacity audit inventory differs from the verified empty history.",
@@ -1105,7 +1123,15 @@ def _reconcile_retirement_capacity(cursor, plan: dict[str, Any]) -> None:
             cursor, "dbo.capacity_package", "capacity_package_id=? AND user_id=?", package_id, user_id
         )
         require(current is not None, f"Retirement capacity package {package_id} disappeared after preview.")
-        for field in ("capacity_id", "package_name", "allowed", "used", "total_allowed"):
+        for field in (
+            "capacity_id",
+            "package_name",
+            "allowed",
+            "used",
+            "total_allowed",
+            "created_time",
+            "edited_time",
+        ):
             require(
                 current.get(field) == package.get(field),
                 f"Retirement capacity package {package_id}.{field} changed after preview.",
@@ -1711,7 +1737,7 @@ def read_snapshot(cursor) -> dict[str, Any]:
         capacity_parents = [dict(zip([c[0] for c in cur.description], row)) for row in cur.fetchall()]
     if cursor.execute("SELECT OBJECT_ID(N'dbo.capacity_package','U')").fetchone()[0]:
         cur = cursor.execute(
-            f"SELECT capacity_package_id,capacity_id,user_id,package_name,allowed,used,total_allowed "
+            f"SELECT capacity_package_id,capacity_id,user_id,package_name,allowed,used,total_allowed,created_time,edited_time "
             f"FROM dbo.capacity_package WHERE user_id IN ({','.join('?' for _ in affected)}) ORDER BY user_id,package_name,capacity_package_id",
             *affected,
         )

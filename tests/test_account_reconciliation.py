@@ -28,6 +28,7 @@ from helper.db.account_reconciliation import (
     apply_state_transactionally,
     approval_template,
     build_preview,
+    sha256,
     validate_account_reconciliation_checkpoint,
     validate_approval_manifest,
     validate_capacity_decision,
@@ -353,6 +354,9 @@ def test_school_retirement_is_archived_not_cross_role_merged_and_ocon_retirement
 
 def test_preview_approval_and_capacity_apply_archive_physical_shape_retirement_rows():
     snapshot = make_snapshot()
+    snapshot["capacity_parents"][0].update(created_time="2026-01-01T10:00:00", edited_time="2026-01-02T10:00:00")
+    for package in snapshot["capacity_rows"]:
+        package.update(created_time="2026-01-01T10:00:00", edited_time="2026-01-02T10:00:00")
     plan = build_preview(snapshot, {11984: "09123456001", 12554: "09123456002"})
     manifest = approved_manifest(plan)
     validate_approval_manifest(plan, manifest)
@@ -480,6 +484,57 @@ def test_preview_approval_and_capacity_apply_archive_physical_shape_retirement_r
     changed_cursor.packages[0]["allowed"] = 2
     with pytest.raises(ReconciliationError, match="changed after preview"):
         _reconcile_retirement_capacity(changed_cursor, plan)
+    changed_timestamp_cursor = CapacityCursor()
+    changed_timestamp_cursor.packages[0]["edited_time"] = "2026-01-03T10:00:00"
+    with pytest.raises(ReconciliationError, match="edited_time changed after preview"):
+        _reconcile_retirement_capacity(changed_timestamp_cursor, plan)
+
+
+def test_final_copy_preview_binds_shifted_capacity_identity_values_and_dynamic_user_inventory(monkeypatch):
+    import helper.db.account_reconciliation as account_reconciliation
+
+    monkeypatch.setattr(account_reconciliation, "TARGET", "AGB2B_COPY")
+    snapshot = make_snapshot()
+    snapshot["users"].append({"user_id": 20000, "phone": "19999999999", "role": "admin", "name": "new-admin"})
+    snapshot["capacity_parents"][0]["capacity_id"] = 9011
+    shifted_package_ids = {}
+    for package_id, row in enumerate(snapshot["capacity_rows"], start=51001):
+        row["capacity_package_id"] = package_id
+        row["capacity_id"] = 9011
+        shifted_package_ids[row["package_name"]] = package_id
+
+    plan = build_preview(snapshot, {11984: "09123456001", 12554: "09123456002"})
+    manifest = approved_manifest(plan)
+    validate_approval_manifest(plan, manifest)
+    assert plan["source_user_count"] == 18851
+    assert plan["expected_user_count_after"] == 18837
+    assert plan["retirement_capacity_inventory"]["parents"][0]["capacity_id"] == 9011
+    assert {
+        row["package_name"]: row["capacity_package_id"] for row in plan["retirement_capacity_inventory"]["packages"]
+    } == shifted_package_ids
+    assert plan["retirement_capacity_inventory_sha256"] == sha256(plan["retirement_capacity_inventory"])
+    assert plan["preview_sha256"] != make_plan()["preview_sha256"]
+
+
+@pytest.mark.parametrize(
+    ("package_name", "allowed", "used", "total_allowed"),
+    [("AG", 2, 0, 2), ("PSY_ANX", 0, 1, 1)],
+)
+def test_final_copy_shifted_capacity_ids_do_not_approve_changed_retirement_balances(
+    monkeypatch, package_name, allowed, used, total_allowed
+):
+    import helper.db.account_reconciliation as account_reconciliation
+
+    monkeypatch.setattr(account_reconciliation, "TARGET", "AGB2B_COPY")
+    snapshot = make_snapshot()
+    snapshot["capacity_parents"][0]["capacity_id"] = 9011
+    for package_id, row in enumerate(snapshot["capacity_rows"], start=51001):
+        row["capacity_package_id"] = package_id
+        row["capacity_id"] = 9011
+        if row["package_name"] == package_name:
+            row["allowed"], row["used"], row["total_allowed"] = allowed, used, total_allowed
+    with pytest.raises(ReconciliationError, match="16 package inventory"):
+        make_plan(snapshot)
 
 
 def test_unexpected_phone_group_or_incorrect_identity_inventory_stops_preview():
