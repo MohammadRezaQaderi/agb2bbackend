@@ -724,7 +724,7 @@ def normalize_purchase_expression(value):
     position = 0
     source = str(value).strip()
     if not source:
-        return repr(("empty",))
+        raise ValueError("An empty SQL expression has no canonical representation.")
     while position < len(source):
         match = token_re.match(source, position)
         if match is None:
@@ -878,7 +878,14 @@ def purchase_index_manifest(sql):
             (column.casefold(), (direction or "ASC").casefold() == "desc")
             for column, direction in re.findall(r"\[([^]]+)\](?:\s+(ASC|DESC))?", columns, re.I)
         )
-        result[name] = (table.casefold(), bool(unique), keys, normalize_purchase_expression(filter_expression or ""))
+        filter_present = bool(filter_expression and filter_expression.strip())
+        result[name] = (
+            table.casefold(),
+            bool(unique),
+            keys,
+            filter_present,
+            normalize_purchase_expression(filter_expression) if filter_present else None,
+        )
     return result
 
 
@@ -920,6 +927,41 @@ def valid_purchase_default(actual, table, column, expression):
         and str(actual[1]).casefold() == column
         and normalize_purchase_expression(actual[2]) == expression
     )
+
+
+def purchase_index_mismatches(name, expected, rows):
+    table, unique, expected_keys, filter_present, expected_filter = expected
+    actual_keys = tuple(
+        (str(row[4]).casefold(), bool(row[7]))
+        for row in sorted(rows, key=lambda row: int(row[5] or 0))
+        if int(row[5] or 0) > 0
+    )
+    actual_included = any(bool(row[6]) for row in rows)
+    try:
+        actual_filter = normalize_purchase_expression(rows[0][3]) if rows and rows[0][3] is not None else None
+    except ValueError:
+        actual_filter = f"unsupported:{rows[0][3]}" if rows else None
+    actual = {
+        "unique": bool(rows[0][0]) if rows else None,
+        "enabled": not bool(rows[0][1]) if rows else None,
+        "filter_present": bool(rows[0][2]) if rows else None,
+        "filter": actual_filter,
+        "keys": actual_keys,
+        "included_columns": actual_included if rows else None,
+    }
+    wanted = {
+        "unique": unique,
+        "enabled": True,
+        "filter_present": filter_present,
+        "filter": expected_filter,
+        "keys": expected_keys,
+        "included_columns": False,
+    }
+    return {
+        attribute: {"expected": wanted[attribute], "actual": actual[attribute]}
+        for attribute in wanted
+        if wanted[attribute] != actual[attribute]
+    }
 
 
 def verify_purchase_constraints(cur, sql):
@@ -1040,7 +1082,8 @@ def verify_purchase_constraints(cur, sql):
             f"index inventory missing={sorted(expected_indexes - actual_indexes)}, "
             f"extra={sorted(actual_indexes - expected_indexes)}"
         )
-    for name, (table, unique, expected_keys, expected_filter) in index_manifest.items():
+    for name, expected in index_manifest.items():
+        table = expected[0]
         rows = cur.execute(
             """SELECT i.is_unique,i.is_disabled,i.has_filter,i.filter_definition,c.name,ic.key_ordinal,
                       ic.is_included_column,ic.is_descending_key
@@ -1051,27 +1094,9 @@ def verify_purchase_constraints(cur, sql):
             "dbo." + table,
             name,
         ).fetchall()
-        actual_keys = tuple(
-            (str(row[4]).casefold(), bool(row[7])) for row in rows if int(row[5] or 0) > 0
-        )
-        actual_included = any(bool(row[6]) for row in rows)
-        try:
-            actual_filter = normalize_purchase_expression(rows[0][3] or "") if rows else None
-            valid = (
-            rows
-            and bool(rows[0][0]) == unique
-            and not bool(rows[0][1])
-            and bool(rows[0][2]) == bool(expected_filter)
-            and actual_filter == expected_filter
-            and actual_keys == expected_keys
-            and not actual_included
-            )
-        except ValueError:
-            valid = False
-        if not valid:
-            mismatches.append(
-                f"index dbo.{table}.{name} uniqueness, status, filter, key order/direction or includes differ"
-            )
+        differences = purchase_index_mismatches(name, expected, rows)
+        if differences:
+            mismatches.append(f"index dbo.{table}.{name} attributes={differences}")
 
     require(not mismatches, "Purchase constraint/index drift: " + "; ".join(mismatches))
 

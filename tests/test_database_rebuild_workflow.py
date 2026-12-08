@@ -189,11 +189,12 @@ def test_purchase_schema_manifest_captures_types_and_nullability_from_canonical_
         "purchase_order",
         False,
         (("purchaser_user_id", False), ("created_time", True)),
-        rebuild_database.normalize_purchase_expression(""),
+        False, None,
     )
     assert indexes["uq_payment_attempt_provider_payment"][1:] == (
         True,
         (("provider", False), ("provider_payment_id", False)),
+        True,
         rebuild_database.normalize_purchase_expression(
             "provider IS NOT NULL AND provider_payment_id IS NOT NULL"
         ),
@@ -260,6 +261,91 @@ def test_purchase_default_constraint_is_bound_to_the_expected_column():
         ("purchase_order", "edited_time", "sysutcdatetime()"),
         expected[1], expected[2], expected[3],
     )
+
+
+def test_all_seven_purchase_indexes_verify_filter_presence_and_catalog_attributes():
+    sql = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
+    manifest = rebuild_database.purchase_index_manifest(sql)
+    assert set(manifest) == {
+        "ix_purchase_order_purchaser_created",
+        "ix_purchase_order_state_expires",
+        "ix_purchase_order_item_order",
+        "uq_payment_attempt_provider_payment",
+        "ix_payment_attempt_order_state",
+        "ix_payment_verification_order",
+        "ix_capacity_allocation_order",
+    }
+    assert sum(expected[3] for expected in manifest.values()) == 1
+    assert sum(not expected[3] for expected in manifest.values()) == 6
+
+    def catalog_rows(expected):
+        _table, unique, keys, filter_present, filter_definition = expected
+        rows = [
+            (unique, False, filter_present, filter_definition, column, ordinal, False, descending)
+            for ordinal, (column, descending) in enumerate(keys, 1)
+        ]
+        if filter_present:
+            rows = [
+                (unique, False, True, "([provider] IS NOT NULL AND [provider_payment_id] IS NOT NULL)",
+                 column, ordinal, False, descending)
+                for ordinal, (column, descending) in enumerate(keys, 1)
+            ]
+        return rows
+
+    for name, expected in manifest.items():
+        assert rebuild_database.purchase_index_mismatches(name, expected, catalog_rows(expected)) == {}
+
+    descending_name = "ix_purchase_order_purchaser_created"
+    expected = manifest[descending_name]
+    wrong_direction = [list(row) for row in catalog_rows(expected)]
+    wrong_direction[1][7] = False
+    differences = rebuild_database.purchase_index_mismatches(
+        descending_name, expected, [tuple(row) for row in wrong_direction]
+    )
+    assert differences["keys"]["expected"] != differences["keys"]["actual"]
+    wrong_order = [list(row) for row in catalog_rows(expected)]
+    wrong_order[0][5], wrong_order[1][5] = wrong_order[1][5], wrong_order[0][5]
+    differences = rebuild_database.purchase_index_mismatches(
+        descending_name, expected, [tuple(row) for row in wrong_order]
+    )
+    assert differences["keys"]["expected"] != differences["keys"]["actual"]
+
+    filtered_name = "uq_payment_attempt_provider_payment"
+    filtered_expected = manifest[filtered_name]
+    bad_filter = [list(row) for row in catalog_rows(filtered_expected)]
+    bad_filter[0][3] = "([provider] IS NOT NULL)"
+    differences = rebuild_database.purchase_index_mismatches(
+        filtered_name, filtered_expected, [tuple(row) for row in bad_filter]
+    )
+    assert differences["filter"]["expected"] != differences["filter"]["actual"]
+
+    for column, replacement, attribute in (
+        (0, False, "unique"),
+        (1, True, "enabled"),
+        (2, False, "filter_present"),
+    ):
+        changed = [list(row) for row in catalog_rows(filtered_expected)]
+        changed[0][column] = replacement
+        actual = rebuild_database.purchase_index_mismatches(
+            filtered_name, filtered_expected, [tuple(row) for row in changed]
+        )
+        assert attribute in actual
+
+    with_included = [
+        *catalog_rows(expected),
+        (False, False, False, None, "included_col", 0, True, False),
+    ]
+    assert rebuild_database.purchase_index_mismatches(
+        descending_name, expected, with_included
+    )["included_columns"]["actual"] is True
+
+    no_filter_name = "ix_purchase_order_state_expires"
+    differences = rebuild_database.purchase_index_mismatches(
+        no_filter_name, manifest[no_filter_name], []
+    )
+    assert set(differences) == {
+        "unique", "enabled", "filter_present", "keys", "included_columns"
+    }
 
 
 def test_purchase_check_normalization_is_token_aware_and_preserves_semantics():
