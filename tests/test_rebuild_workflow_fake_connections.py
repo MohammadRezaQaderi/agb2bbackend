@@ -663,3 +663,54 @@ def test_quiz_verify_only_reports_progress_each_thousand_attempts(monkeypatch, c
     assert verified == (2100, 2100)
     progress = [line for line in capsys.readouterr().out.splitlines() if line.startswith("VERIFY_PROGRESS")]
     assert progress == ["VERIFY_PROGRESS attempts=1000 answers=1000", "VERIFY_PROGRESS attempts=2000 answers=2000"]
+
+
+def test_fast_purchase_schema_diagnostic_collects_all_sections_without_quiz_scan(monkeypatch, capsys):
+    errors = {
+        "columns": "missing paid_at",
+        "constraints/defaults/indexes": "invalid category check",
+        "triggers": "disabled immutable trigger",
+    }
+    monkeypatch.setattr(
+        rebuild,
+        "verify_purchase_columns",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError(errors["columns"])),
+    )
+    monkeypatch.setattr(
+        rebuild,
+        "verify_purchase_constraints",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError(errors["constraints/defaults/indexes"])),
+    )
+    monkeypatch.setattr(
+        rebuild,
+        "verify_purchase_triggers",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError(errors["triggers"])),
+    )
+    report = rebuild.purchase_schema_diagnostics(object(), "canonical purchase DDL")
+    assert len(report) == 3
+    assert all(any(label in item and message in item for item in report) for label, message in errors.items())
+
+
+def test_purchase_schema_cli_mode_does_not_run_quiz_or_mutation_stages(monkeypatch):
+    calls = []
+
+    class Connection:
+        def cursor(self):
+            return object()
+
+        def close(self):
+            calls.append("close")
+
+    monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
+    monkeypatch.setattr("sys.argv", [
+        "rebuild_database.py", "--diagnose-purchase-schema",
+        "--target-database", rebuild.TARGET, "--expected-server", "offline-fake",
+    ])
+    monkeypatch.setattr(rebuild, "connect", lambda _server: Connection())
+    monkeypatch.setattr(rebuild, "markers", lambda _cur: set())
+    monkeypatch.setattr(rebuild, "diagnose_purchase_schema", lambda _conn: calls.append("purchase-diagnostic"))
+    monkeypatch.setattr(rebuild, "quiz_plan", lambda *_args: pytest.fail("quiz inventory must not be scanned"))
+    monkeypatch.setattr(rebuild, "run_script", lambda *_args: pytest.fail("no subprocess is allowed"))
+
+    rebuild.main()
+    assert calls == ["purchase-diagnostic", "close"]

@@ -376,6 +376,15 @@ the marker inventory differs. The finalization command invokes only read-only
 quiz verification; it does not rerun grants, account reconciliation, setting
 repair, product/purchase DDL, or quiz backfill.
 
+For a quick, read-only purchase schema check that does not inspect quiz data,
+run this before post-backfill finalization. It reports column, constraint,
+default, index, and trigger mismatches together while retaining strict
+verification semantics:
+
+```bat
+python helper\db\rebuild_database.py --diagnose-purchase-schema --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
+```
+
 The purchase smoke uses mock payment evidence and rolls its transaction back.
 Capture the server/version query, all command output, marker inventory, and
 schema inventory in the rehearsal record. Durable `rehearsal_rebuild_started`,

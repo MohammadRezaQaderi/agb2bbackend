@@ -176,25 +176,27 @@ def test_purchase_schema_manifest_captures_types_and_nullability_from_canonical_
     assert constraints["ck_capacity_allocation_quantity_positive"] == (
         "CHECK_CONSTRAINT",
         "capacity_allocation",
-        "quantity>0",
+        rebuild_database.normalize_purchase_expression("quantity>0"),
     )
     assert constraints["df_purchase_order_created"] == (
         "DEFAULT_CONSTRAINT",
         "purchase_order",
         "created_time",
-        "sysutcdatetime",
+        rebuild_database.normalize_purchase_expression("SYSUTCDATETIME()"),
     )
     indexes = rebuild_database.purchase_index_manifest(sql)
     assert indexes["ix_purchase_order_purchaser_created"] == (
         "purchase_order",
         False,
         (("purchaser_user_id", False), ("created_time", True)),
-        "",
+        rebuild_database.normalize_purchase_expression(""),
     )
     assert indexes["uq_payment_attempt_provider_payment"][1:] == (
         True,
         (("provider", False), ("provider_payment_id", False)),
-        "providerisnotnullandprovider_payment_idisnotnull",
+        rebuild_database.normalize_purchase_expression(
+            "provider IS NOT NULL AND provider_payment_id IS NOT NULL"
+        ),
     )
     assert rebuild_database.normalize_purchase_expression(
         "([purchaser_role]='ins' OR [purchaser_role]='sch' OR [purchaser_role]='ocon')"
@@ -244,7 +246,12 @@ def test_purchase_foreign_key_catalog_uses_unqualified_name_and_checks_real_cata
 def test_purchase_default_constraint_is_bound_to_the_expected_column():
     sql = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
     expected = rebuild_database.purchase_constraint_manifest(sql)["df_purchase_order_created"]
-    assert expected == ("DEFAULT_CONSTRAINT", "purchase_order", "created_time", "sysutcdatetime")
+    assert expected == (
+        "DEFAULT_CONSTRAINT",
+        "purchase_order",
+        "created_time",
+        rebuild_database.normalize_purchase_expression("SYSUTCDATETIME()"),
+    )
     assert rebuild_database.valid_purchase_default(
         ("purchase_order", "created_time", "sysutcdatetime()"),
         expected[1], expected[2], expected[3],
@@ -253,6 +260,47 @@ def test_purchase_default_constraint_is_bound_to_the_expected_column():
         ("purchase_order", "edited_time", "sysutcdatetime()"),
         expected[1], expected[2], expected[3],
     )
+
+
+def test_purchase_check_normalization_is_token_aware_and_preserves_semantics():
+    normalize = rebuild_database.normalize_purchase_expression
+    actual_sql_server_category = "([category]='PSY' OR [category]='SCL' OR [category]='AG')"
+    expected_category = "[category] IN ('AG','SCL','PSY')"
+    assert normalize(actual_sql_server_category) == normalize(expected_category)
+    assert normalize("category='PSY' OR (category='AG' OR category='SCL')") == normalize(
+        "category IN ('SCL','PSY','AG')"
+    )
+
+    source = (ROOT / "helper/db/migrations/2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
+    checks = {
+        name: signature[2]
+        for name, signature in rebuild_database.purchase_constraint_manifest(source).items()
+        if signature[0] == "CHECK_CONSTRAINT"
+    }
+    assert len(checks) == 14
+    raw_checks = {}
+    for match in re.finditer(r"CONSTRAINT\s+\[([^]]+)\]\s+CHECK\s*\(", source, re.I):
+        depth = 1
+        end = match.end()
+        while end < len(source) and depth:
+            if source[end] == "(":
+                depth += 1
+            elif source[end] == ")":
+                depth -= 1
+            end += 1
+        raw_checks[match.group(1)] = source[match.end() : end - 1]
+    assert raw_checks.keys() == checks.keys()
+    for expression in raw_checks.values():
+        assert normalize(f"({expression})") == normalize(expression)
+
+    assert normalize("order_id='A' OR order_id='B'") == normalize("order_id IN ('B','A')")
+    assert normalize("category IN ('AG','SCL','PSY')") != normalize("category IN ('AG','SCL','PSY','OTHER')")
+    assert normalize("category='AG' OR category='SCL'") != normalize("category='ag' OR category='SCL'")
+    assert normalize("category='AG'") != normalize("Category='AG'")
+    assert normalize("a=1 OR b=2 AND c=3") != normalize("(a=1 OR b=2) AND c=3")
+    assert normalize("category='OR' OR category='SCL'") != normalize("category='or' OR category='SCL'")
+    with pytest.raises(ValueError, match="Unsupported"):
+        normalize("category LIKE 'A%'")
 
 
 def test_purchase_column_verifier_reports_exact_missing_extra_and_type_drift():
@@ -294,7 +342,13 @@ def test_purchase_column_verifier_reports_exact_missing_extra_and_type_drift():
     changed = {table: list(rows) for table, rows in correct.items()}
     changed["purchase_order"] = [row for row in changed["purchase_order"] if row[0] != "paid_at"]
     changed["purchase_order"].append(("unexpected_col", "int", 4, 10, 0, False))
-    with pytest.raises(RuntimeError, match=r"missing=\['paid_at'\].*extra=\['unexpected_col'\]"):
+    changed["purchase_order_item"] = [
+        row for row in changed["purchase_order_item"] if row[0] != "edited_time"
+    ]
+    with pytest.raises(
+        RuntimeError,
+        match=r"dbo.purchase_order: missing=\['paid_at'\].*dbo.purchase_order_item: missing=\['edited_time'\]",
+    ):
         rebuild_database.verify_purchase_columns(ColumnCursor(changed), sql)
     incompatible = {table: list(rows) for table, rows in correct.items()}
     incompatible["purchase_order"] = [

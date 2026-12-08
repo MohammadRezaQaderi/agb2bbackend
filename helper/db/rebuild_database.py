@@ -621,8 +621,9 @@ def purchase_column_manifest(sql):
 def verify_purchase_columns(cur, sql):
     manifest, actual_inventory = purchase_table_column_inventory(cur, sql)
     require(set(manifest) == set(TABLES), "Purchase migration column manifest is incomplete.")
+    mismatches = []
     for table, expected in manifest.items():
-        actual = actual_inventory[table]
+        actual = actual_inventory.get(table, {})
         missing = sorted(set(expected) - set(actual))
         extra = sorted(set(actual) - set(expected))
         incompatible = {
@@ -630,10 +631,11 @@ def verify_purchase_columns(cur, sql):
             for name in sorted(set(expected) & set(actual))
             if expected[name] != actual[name]
         }
-        require(
-            not missing and not extra and not incompatible,
-            f"Purchase table dbo.{table} column drift: missing={missing}, extra={extra}, incompatible={incompatible}",
-        )
+        if missing or extra or incompatible:
+            mismatches.append(
+                f"dbo.{table}: missing={missing}, extra={extra}, incompatible={incompatible}"
+            )
+    require(not mismatches, "Purchase column drift: " + "; ".join(mismatches))
 
 
 def purchase_table_column_inventory(cur, sql):
@@ -708,18 +710,159 @@ def purchase_constraint_manifest(sql):
 
 
 def normalize_purchase_expression(value):
-    normalized = re.sub(r"[\[\]]|\s+", "", str(value)).casefold()
-    membership = re.fullmatch(r"([a-z_][a-z0-9_]*)in\((.*)\)", normalized)
-    if membership:
-        values = re.findall(r"'(?:''|[^'])*'", membership.group(2))
-        return f"{membership.group(1)}in({','.join(sorted(values))})"
-    normalized = normalized.replace("(", "").replace(")", "")
-    disjunction = re.split(r"or(?=[a-z_][a-z0-9_]*=)", normalized)
-    if len(disjunction) > 1:
-        terms = [re.fullmatch(r"([a-z_][a-z0-9_]*)=('(?:''|[^'])*')", term) for term in disjunction]
-        if all(terms) and len({term.group(1) for term in terms}) == 1:
-            return f"{terms[0].group(1)}in({','.join(sorted(term.group(2) for term in terms))})"
-    return normalized
+    """Normalize supported purchase catalog expressions without changing meaning.
+
+    Only equality disjunctions over one identifier are canonicalized as IN.
+    Unsupported SQL syntax fails closed instead of being string-normalized.
+    """
+    token_re = re.compile(
+        r"\s*(?:(\[((?:[^\]]|\]\])+)\])|('(?:''|[^'])*')|"
+        r"(>=|<=|<>|!=|=|>|<|[+*/-])|([(),])|([A-Za-z_][A-Za-z0-9_#$@]*)|"
+        r"(\d+(?:\.\d+)?))"
+    )
+    tokens = []
+    position = 0
+    source = str(value).strip()
+    if not source:
+        return repr(("empty",))
+    while position < len(source):
+        match = token_re.match(source, position)
+        if match is None:
+            raise ValueError(f"Unsupported purchase CHECK expression near {source[position:position + 24]!r}.")
+        bracketed, identifier, string, operator, punctuation, bare, number = match.groups()
+        if bracketed is not None:
+            tokens.append(("identifier", identifier.replace("]]", "]")))
+        elif string is not None:
+            tokens.append(("literal", string))
+        elif operator is not None:
+            tokens.append(("operator", operator))
+        elif punctuation is not None:
+            tokens.append((punctuation, punctuation))
+        elif bare is not None:
+            keyword = bare.casefold()
+            tokens.append(
+                (keyword.upper(), keyword)
+                if keyword in {"and", "or", "in", "is", "not", "null"}
+                else ("identifier", bare)
+            )
+        else:
+            tokens.append(("literal", number))
+        position = match.end()
+
+    class Parser:
+        def __init__(self, values):
+            self.values = values
+            self.index = 0
+
+        def peek(self, kind=None):
+            if self.index >= len(self.values):
+                return False if kind else None
+            return self.values[self.index][0] == kind if kind else self.values[self.index]
+
+        def take(self, kind):
+            if not self.peek(kind):
+                raise ValueError(f"Unsupported purchase CHECK expression: expected {kind}.")
+            token = self.values[self.index]
+            self.index += 1
+            return token[1]
+
+        def expression(self):
+            return self.disjunction()
+
+        def disjunction(self):
+            nodes = [self.conjunction()]
+            while self.peek("OR"):
+                self.take("OR")
+                nodes.append(self.conjunction())
+            if len(nodes) == 1:
+                return nodes[0]
+            flattened = []
+            for node in nodes:
+                if node[0] == "or":
+                    flattened.extend(node[1])
+                elif node[0] == "in":
+                    flattened.extend(("compare", "=", node[1], literal) for literal in node[2])
+                else:
+                    flattened.append(node)
+            nodes = flattened
+            equalities = [node for node in nodes if node[0] == "compare" and node[1] == "="]
+            if len(equalities) == len(nodes):
+                identifiers = {node[2] for node in equalities}
+                literals = [node[3] for node in equalities]
+                if len(identifiers) == 1 and all(literal[0] == "literal" for literal in literals):
+                    return ("in", equalities[0][2], tuple(sorted(literals)))
+            return ("or", tuple(nodes))
+
+        def conjunction(self):
+            nodes = [self.predicate()]
+            while self.peek("AND"):
+                self.take("AND")
+                nodes.append(self.predicate())
+            return nodes[0] if len(nodes) == 1 else ("and", tuple(nodes))
+
+        def predicate(self):
+            left = self.arithmetic()
+            if self.peek("IS"):
+                self.take("IS")
+                negated = bool(self.peek("NOT"))
+                if negated:
+                    self.take("NOT")
+                self.take("NULL")
+                return ("is-null", left, negated)
+            if self.peek("IN"):
+                self.take("IN")
+                self.take("(")
+                values = [self.primary()]
+                while self.peek(","):
+                    self.take(",")
+                    values.append(self.primary())
+                self.take(")")
+                if left[0] != "identifier" or not all(item[0] == "literal" for item in values):
+                    raise ValueError("Unsupported purchase CHECK IN expression.")
+                return ("in", left, tuple(sorted(values)))
+            if self.peek("operator"):
+                operator = self.values[self.index][1]
+                if operator in {"=", "!=", "<>", ">", "<", ">=", "<="}:
+                    self.take("operator")
+                    return ("compare", operator, left, self.arithmetic())
+            return left
+
+        def arithmetic(self):
+            node = self.term()
+            while self.peek("operator") and self.values[self.index][1] in {"+", "-"}:
+                node = ("arithmetic", self.take("operator"), node, self.term())
+            return node
+
+        def term(self):
+            node = self.primary()
+            while self.peek("operator") and self.values[self.index][1] in {"*", "/"}:
+                node = ("arithmetic", self.take("operator"), node, self.primary())
+            return node
+
+        def primary(self):
+            if self.peek("("):
+                self.take("(")
+                node = self.expression()
+                self.take(")")
+                return node
+            if self.peek("identifier"):
+                identifier = self.take("identifier")
+                if self.peek("("):
+                    self.take("(")
+                    self.take(")")
+                    if identifier.casefold() != "sysutcdatetime":
+                        raise ValueError(f"Unsupported purchase CHECK function {identifier!r}.")
+                    return ("call", identifier.casefold())
+                return ("identifier", identifier)
+            if self.peek("literal"):
+                return ("literal", self.take("literal"))
+            raise ValueError("Unsupported purchase CHECK expression operand.")
+
+    parser = Parser(tokens)
+    tree = parser.expression()
+    if parser.index != len(tokens):
+        raise ValueError("Unsupported trailing tokens in purchase CHECK expression.")
+    return repr(tree)
 
 
 def purchase_index_manifest(sql):
@@ -781,6 +924,7 @@ def valid_purchase_default(actual, table, column, expression):
 
 def verify_purchase_constraints(cur, sql):
     manifest = purchase_constraint_manifest(sql)
+    mismatches = []
     expected_named = {
         (expected[1], name.casefold(), expected[0]) for name, expected in manifest.items()
     }
@@ -793,19 +937,19 @@ def verify_purchase_constraints(cur, sql):
             *["dbo." + table for table in TABLES],
         ).fetchall()
     }
-    require(
-        actual_named == expected_named,
-        f"Purchase constraint inventory differs: missing={sorted(expected_named - actual_named)}, "
-        f"extra={sorted(actual_named - expected_named)}",
-    )
+    if actual_named != expected_named:
+        mismatches.append(
+            f"constraint inventory missing={sorted(expected_named - actual_named)}, "
+            f"extra={sorted(actual_named - expected_named)}"
+        )
     for name, expected in manifest.items():
         table = expected[1]
         if expected[0] == "FOREIGN_KEY_CONSTRAINT":
             rows = purchase_foreign_key_catalog_rows(cur, name, table)
-            require(
-                valid_purchase_foreign_key_rows(rows, expected, table),
-                f"Purchase foreign key dbo.{table}.{name} has incorrect ownership, columns, target, order or trust.",
-            )
+            if not valid_purchase_foreign_key_rows(rows, expected, table):
+                mismatches.append(
+                    f"foreign key dbo.{table}.{name} ownership, columns, target, order, trust or actions differ"
+                )
         elif expected[0] == "UNIQUE_CONSTRAINT":
             rows = cur.execute(
                 """SELECT OBJECT_NAME(k.parent_object_id),c.name,ic.key_ordinal,i.is_unique,i.is_disabled,i.has_filter
@@ -817,12 +961,13 @@ def verify_purchase_constraints(cur, sql):
                 name,
                 "dbo." + table,
             ).fetchall()
-            require(
+            valid = (
                 tuple((str(row[1]).casefold(), int(row[2])) for row in rows)
                 == tuple((column, ordinal) for ordinal, column in enumerate(expected[2], 1))
-                and all(str(row[0]).casefold() == table and bool(row[3]) and not bool(row[4]) and not bool(row[5]) for row in rows),
-                f"Purchase unique constraint dbo.{table}.{name} has different ownership, keys, order or status.",
+                and all(str(row[0]).casefold() == table and bool(row[3]) and not bool(row[4]) and not bool(row[5]) for row in rows)
             )
+            if not valid:
+                mismatches.append(f"unique constraint dbo.{table}.{name} ownership, keys, order or status differ")
         elif expected[0] == "CHECK_CONSTRAINT":
             actual_definition = cur.execute(
                 "SELECT OBJECT_NAME(parent_object_id),definition,is_disabled,is_not_trusted "
@@ -830,14 +975,20 @@ def verify_purchase_constraints(cur, sql):
                 name,
                 "dbo." + table,
             ).fetchone()
-            require(
-                actual_definition is not None
-                and str(actual_definition[0]).casefold() == table
-                and normalize_purchase_expression(actual_definition[1]) == expected[2]
-                and not bool(actual_definition[2])
-                and not bool(actual_definition[3]),
-                f"Purchase check constraint dbo.{table}.{name} definition, ownership or trust differs from migration DDL.",
-            )
+            try:
+                valid = (
+                    actual_definition is not None
+                    and str(actual_definition[0]).casefold() == table
+                    and normalize_purchase_expression(actual_definition[1]) == expected[2]
+                    and not bool(actual_definition[2])
+                    and not bool(actual_definition[3])
+                )
+            except ValueError:
+                valid = False
+            if not valid:
+                mismatches.append(
+                    f"check constraint dbo.{table}.{name} definition, ownership, enabled or trusted status differs"
+                )
         elif expected[0] == "DEFAULT_CONSTRAINT":
             actual_default = cur.execute(
                 """SELECT OBJECT_NAME(d.parent_object_id),c.name,d.definition
@@ -847,10 +998,12 @@ def verify_purchase_constraints(cur, sql):
                 name,
                 "dbo." + table,
             ).fetchone()
-            require(
-                valid_purchase_default(actual_default, table, expected[2], expected[3]),
-                f"Purchase default dbo.{table}.{name} column, expression or ownership differs from migration DDL.",
-            )
+            try:
+                valid = valid_purchase_default(actual_default, table, expected[2], expected[3])
+            except ValueError:
+                valid = False
+            if not valid:
+                mismatches.append(f"default dbo.{table}.{name} column, expression or ownership differs")
 
     primary = cur.execute(
         f"""SELECT OBJECT_NAME(k.parent_object_id),c.name,ic.key_ordinal,i.is_unique,i.is_disabled
@@ -867,10 +1020,8 @@ def verify_purchase_constraints(cur, sql):
         primary_by_table.setdefault(str(table).casefold(), []).append(
             (str(column).casefold(), int(ordinal), bool(unique), bool(disabled))
         )
-    require(
-        primary_by_table == {table: [("id", 1, True, False)] for table in TABLES},
-        f"Purchase primary key inventory differs: {primary_by_table}",
-    )
+    if primary_by_table != {table: [("id", 1, True, False)] for table in TABLES}:
+        mismatches.append(f"primary key inventory differs: {primary_by_table}")
 
     index_manifest = purchase_index_manifest(sql)
     actual_indexes = {
@@ -884,11 +1035,11 @@ def verify_purchase_constraints(cur, sql):
         ).fetchall()
     }
     expected_indexes = {(value[0], name.casefold()) for name, value in index_manifest.items()}
-    require(
-        actual_indexes == expected_indexes,
-        f"Purchase index inventory differs: missing={sorted(expected_indexes - actual_indexes)}, "
-        f"extra={sorted(actual_indexes - expected_indexes)}",
-    )
+    if actual_indexes != expected_indexes:
+        mismatches.append(
+            f"index inventory missing={sorted(expected_indexes - actual_indexes)}, "
+            f"extra={sorted(actual_indexes - expected_indexes)}"
+        )
     for name, (table, unique, expected_keys, expected_filter) in index_manifest.items():
         rows = cur.execute(
             """SELECT i.is_unique,i.is_disabled,i.has_filter,i.filter_definition,c.name,ic.key_ordinal,
@@ -904,17 +1055,85 @@ def verify_purchase_constraints(cur, sql):
             (str(row[4]).casefold(), bool(row[7])) for row in rows if int(row[5] or 0) > 0
         )
         actual_included = any(bool(row[6]) for row in rows)
-        actual_filter = normalize_purchase_expression(rows[0][3] or "") if rows else None
-        require(
+        try:
+            actual_filter = normalize_purchase_expression(rows[0][3] or "") if rows else None
+            valid = (
             rows
             and bool(rows[0][0]) == unique
             and not bool(rows[0][1])
             and bool(rows[0][2]) == bool(expected_filter)
             and actual_filter == expected_filter
             and actual_keys == expected_keys
-            and not actual_included,
-            f"Purchase index dbo.{table}.{name} differs in uniqueness, status, filter, key order/direction or includes.",
+            and not actual_included
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            mismatches.append(
+                f"index dbo.{table}.{name} uniqueness, status, filter, key order/direction or includes differ"
+            )
+
+    require(not mismatches, "Purchase constraint/index drift: " + "; ".join(mismatches))
+
+
+def verify_purchase_triggers(cur):
+    expected = {
+        ("dbo", "purchase_order_item", "trg_purchase_order_item_immutable"),
+        ("dbo", "purchase_order", "trg_purchase_order_snapshot_immutable"),
+        ("dbo", "purchase_order", "trg_purchase_order_no_delete"),
+    }
+    rows = cur.execute(
+        f"""SELECT s.name,t.name,tr.name,tr.is_disabled,OBJECT_SCHEMA_NAME(tr.object_id),
+                   OBJECT_DEFINITION(tr.object_id)
+            FROM sys.triggers tr JOIN sys.tables t ON t.object_id=tr.parent_id
+            JOIN sys.schemas s ON s.schema_id=t.schema_id
+            WHERE tr.parent_id IN ({','.join('OBJECT_ID(?)' for _ in TABLES)})""",
+        *["dbo." + table for table in TABLES],
+    ).fetchall()
+    actual = {
+        (str(schema).casefold(), str(table).casefold(), str(name).casefold())
+        for schema, table, name, _disabled, _trigger_schema, _definition in rows
+    }
+    mismatches = []
+    if actual != expected:
+        mismatches.append(
+            f"trigger inventory missing={sorted(expected - actual)}, extra={sorted(actual - expected)}"
         )
+    for schema, table, name, disabled, trigger_schema, definition in rows:
+        key = (str(schema).casefold(), str(table).casefold(), str(name).casefold())
+        if key in expected and (
+            bool(disabled) or str(trigger_schema).casefold() != "dbo" or definition is None
+        ):
+            mismatches.append(f"trigger dbo.{table}.{name} is disabled or has invalid ownership/definition")
+    require(not mismatches, "Purchase trigger drift: " + "; ".join(mismatches))
+
+
+def purchase_schema_diagnostics(cur, sql):
+    mismatches = []
+    for label, check in (
+        ("columns", lambda: verify_purchase_columns(cur, sql)),
+        ("constraints/defaults/indexes", lambda: verify_purchase_constraints(cur, sql)),
+        ("triggers", lambda: verify_purchase_triggers(cur)),
+    ):
+        try:
+            check()
+        except RuntimeError as exc:
+            mismatches.append(f"{label}: {exc}")
+    return mismatches
+
+
+def diagnose_purchase_schema(conn):
+    sql = (DB_DIR / "migrations" / "2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
+    mismatches = purchase_schema_diagnostics(conn.cursor(), sql)
+    report = {
+        "status": "PURCHASE_SCHEMA_DIAGNOSTIC_FAIL" if mismatches else "PURCHASE_SCHEMA_DIAGNOSTIC_PASS",
+        "mismatches": mismatches,
+        "writes_performed": False,
+        "quiz_scan_performed": False,
+    }
+    print(json.dumps(report, sort_keys=True), flush=True)
+    require(not mismatches, "Purchase schema diagnostic found mismatches; no database changes were made.")
+    return report
 
 
 LEGACY_SCHEMA_EXCEPTIONS = {
@@ -2032,28 +2251,7 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
         ),
         "Setting uniqueness is missing; review duplicate settings before completing the rebuild.",
     )
-    expected_triggers = {
-        "trg_purchase_order_item_immutable": "purchase_order_item",
-        "trg_purchase_order_snapshot_immutable": "purchase_order",
-        "trg_purchase_order_no_delete": "purchase_order",
-    }
-    for trigger, parent in expected_triggers.items():
-        actual = cur.execute(
-            """SELECT s.name, t.name, OBJECT_SCHEMA_NAME(tr.object_id), tr.is_disabled,
-                      OBJECT_DEFINITION(tr.object_id)
-               FROM sys.triggers tr JOIN sys.tables t ON t.object_id=tr.parent_id
-               JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE tr.name=?""",
-            trigger,
-        ).fetchone()
-        require(
-            actual is not None
-            and str(actual[0]).casefold() == "dbo"
-            and str(actual[1]).casefold() == parent
-            and str(actual[2]).casefold() == "dbo"
-            and not bool(actual[3])
-            and actual[4] is not None,
-            f"Purchase trigger {trigger} is missing, disabled, or owned by the wrong table/schema.",
-        )
+    verify_purchase_triggers(cur)
     verify_fresh_schema_parity(cur)
     require(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_attempt") == counts[0], "Attempt count mismatch.")
     require(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer") == counts[1], "Answer count mismatch.")
@@ -2956,6 +3154,7 @@ def main():
     modes.add_argument("--verify", action="store_true")
     modes.add_argument("--diagnose-post-grant", action="store_true")
     modes.add_argument("--diagnose-post-backfill", action="store_true")
+    modes.add_argument("--diagnose-purchase-schema", action="store_true")
     modes.add_argument("--finalize-post-backfill", action="store_true")
     modes.add_argument("--validate-sql-syntax", action="store_true")
     parser.add_argument(
@@ -2976,6 +3175,9 @@ def main():
     try:
         cur = conn.cursor()
         current = markers(cur)
+        if args.diagnose_purchase_schema:
+            diagnose_purchase_schema(conn)
+            return
         if args.diagnose_post_backfill:
             diagnose_post_backfill(args, conn)
             return
