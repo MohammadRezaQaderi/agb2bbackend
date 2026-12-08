@@ -173,6 +173,37 @@ def test_prepare_command_passes_live_connection_through_to_preparation(monkeypat
     assert rebuild.PREPARED in applied
 
 
+def test_preparation_resumes_after_all_live_schema_markers_without_rerunning_completed_children(monkeypatch):
+    first, second = StrictConnection(), StrictConnection()
+    applied = set(rebuild.LIVE_MARKERS + (rebuild.STARTED,))
+    batches = []
+    monkeypatch.setattr(rebuild, "TARGET", "AGB2B_COPY")
+    monkeypatch.setenv("AG_DB_DATABASE", "AGB2B_COPY")
+    monkeypatch.setattr(rebuild, "connect", lambda _server: second)
+    monkeypatch.setattr(rebuild, "markers", lambda _cursor: set(applied))
+
+    def execute_batch(_conn, sql):
+        batches.append(sql)
+        if rebuild.PREPARED in sql:
+            applied.add(rebuild.PREPARED)
+        if rebuild.STARTED in sql:
+            applied.add(rebuild.STARTED)
+
+    monkeypatch.setattr(rebuild, "execute_batch", execute_batch)
+    monkeypatch.setattr(rebuild, "repair", lambda _conn: applied.add(rebuild.REPAIR))
+    monkeypatch.setattr(
+        rebuild,
+        "run_script",
+        lambda *_args: pytest.fail("architecture and all five Live schema stages are already committed"),
+    )
+
+    rebuild.prepare_account_reconciliation(first, "sql-copy")
+
+    assert first.closed and second.closed
+    assert rebuild.REPAIR in applied and rebuild.PREPARED in applied
+    assert len(batches) == 2  # idempotent evidence/start checkpoint and prepared marker only
+
+
 def test_apply_command_passes_live_connection_to_continuation(monkeypatch):
     conn = StrictConnection()
     markers = set(

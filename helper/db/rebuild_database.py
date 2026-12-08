@@ -80,6 +80,7 @@ EXPECTED_INITIAL_PHONE_GROUPS = {
 }
 EXPECTED_PHONE_GROUPS = {(9241, 11468), (5901, 11926)}
 EXPECTED_SETTING_GROUP = (4768, "AG", 3, (1072, 1073))
+REPAIR_TARGET_DECLARATION = "DECLARE @ExpectedDatabase sysname = N'AGB2B_REHEARSAL_COPY';"
 
 
 def require(condition, message):
@@ -92,6 +93,13 @@ def validate_target(target, configured):
     require(target != PROTECTED_TARGET, "Production AGB2B is never a migration write target.")
     require(configured == target, "AG_DB_DATABASE must exactly match the explicit target.")
     return target
+
+
+def bind_repair_sql_target(sql):
+    """Bind reviewed SQL templates to the already validated central-runner target."""
+    validate_target(TARGET, TARGET)
+    require(sql.count(REPAIR_TARGET_DECLARATION) == 1, "Reviewed SQL target guard declaration changed unexpectedly.")
+    return sql.replace(REPAIR_TARGET_DECLARATION, f"DECLARE @ExpectedDatabase sysname = N'{TARGET}';")
 
 
 def connect(server):
@@ -392,6 +400,7 @@ def run_final_copy(args, conn):
     require(args.confirm_offline_and_verified_backup, "Confirm the latest production COPY_ONLY backup and isolated COPY target.")
     _validate_final_copy_artifact_paths(args)
     current = markers(conn.cursor())
+    validate_final_copy_marker_order(current)
     if COMPLETE in current:
         require(current == expected_migration_markers(), "Completed COPY has unexpected or missing migration markers.")
         counts = quiz_plan(conn.cursor())
@@ -517,7 +526,9 @@ def repair(conn):
             f"BEGIN TRANSACTION; INSERT INTO dbo.schema_migrations(name) VALUES (N'{REPAIR}'); COMMIT TRANSACTION;",
         )
         return
-    sql = (DB_DIR / "repair_reviewed_capacity_duplicates.sql").read_text(encoding="utf-8-sig")
+    sql = bind_repair_sql_target(
+        (DB_DIR / "repair_reviewed_capacity_duplicates.sql").read_text(encoding="utf-8-sig")
+    )
     execute_batch(conn, sql)
     require(
         sql.count("DECLARE @Apply bit = 0;") == 1 and sql.count("DECLARE @SclPolicy nvarchar(20) = NULL;") == 1,
@@ -625,7 +636,9 @@ def validate_setting_old_identity_exception(cur):
 
 
 def reviewed_setting_repair_batch(compatibility_enabled):
-    sql = (DB_DIR / "repair_reviewed_duplicate_settings.sql").read_text(encoding="utf-8-sig")
+    sql = bind_repair_sql_target(
+        (DB_DIR / "repair_reviewed_duplicate_settings.sql").read_text(encoding="utf-8-sig")
+    )
     require(
         sql.count("DECLARE @Apply bit = 0;") == 1
         and sql.count("DECLARE @AllowReviewedDuplicate bit = 0;") == 1,
@@ -2776,6 +2789,35 @@ def classify_rebuild_checkpoint(current):
     return "unknown_checkpoint"
 
 
+def validate_final_copy_marker_order(current):
+    current = set(current)
+    allowed = expected_migration_markers(require_complete=False)
+    require(current <= allowed | {COMPLETE}, "COPY contains unrecognized migration markers.")
+    schema_complete = set(LIVE_MARKERS)
+    if REPAIR in current:
+        require(
+            STARTED in current and schema_complete <= current,
+            "Capacity repair marker exists before the started and complete live-schema checkpoints.",
+        )
+    if PREPARED in current:
+        require(
+            STARTED in current and REPAIR in current and schema_complete <= current,
+            "Prepared marker exists before architecture/live schema and capacity repair completion.",
+        )
+    if ACCOUNT_RECONCILIATION in current:
+        require(PREPARED in current, "Account reconciliation marker exists before preparation completed.")
+    if current.intersection(GRANTS):
+        require(ACCOUNT_RECONCILIATION in current, "PSY grant marker exists before account reconciliation.")
+    if SETTING_REPAIR in current:
+        require(set(GRANTS) <= current, "Setting repair marker exists before both PSY grants.")
+    if PRODUCT in current:
+        require(SETTING_REPAIR in current, "Product schema marker exists before setting repair.")
+    if PAYMENT in current:
+        require(PRODUCT in current, "Purchase schema marker exists before product schema.")
+    if COMPLETE in current:
+        require(current == expected_migration_markers(), "Completion marker exists with a non-exact marker inventory.")
+
+
 def validate_grant_inventory(role_rows, package_rows, audit_rows):
     """Prove each current purchaser/package row and grant audit row exactly once."""
     purchasers = {}
@@ -3161,11 +3203,15 @@ def prepare_account_reconciliation(conn, server):
         current <= preparatory_markers,
         "Preparation has unknown or post-grant markers; use checkpoint diagnostics.",
     )
+    schema_migrations_committed = set(LIVE_MARKERS) <= current
     started = STARTED in current
     if not started:
-        require(not exists(cur, "ocon") and exists(cur, "wCon"), "Preparation requires the original legacy schema.")
+        if not schema_migrations_committed:
+            require(not exists(cur, "ocon") and exists(cur, "wCon"), "Preparation requires the original legacy schema.")
         require(
-            not exists(cur, CAPACITY_EVIDENCE_TABLE) and not exists(cur, LEGACY_EVIDENCE_TABLE),
+            not exists(cur, CAPACITY_EVIDENCE_TABLE)
+            and not exists(cur, CAPACITY_BASELINE_TABLE)
+            and not exists(cur, LEGACY_EVIDENCE_TABLE),
             "Unexpected rebuild evidence tables on the legacy source.",
         )
     execute_batch(
@@ -3204,8 +3250,11 @@ def prepare_account_reconciliation(conn, server):
         COMMIT TRANSACTION;""",
     )
     conn.close()
-    run_script(server, "architecture_migration.py")
-    run_script(server, "live_migration.py", "--stop-before-grants")
+    if schema_migrations_committed:
+        print("PREPARATION_RESUME architecture_and_live_schema_already_committed; skipping completed stages.", flush=True)
+    else:
+        run_script(server, "architecture_migration.py")
+        run_script(server, "live_migration.py", "--stop-before-grants")
     conn = connect(server)
     try:
         require(
@@ -3399,7 +3448,9 @@ def generated_sql_syntax_batches(compatibility_enabled):
         ("completion_marker", f"BEGIN TRANSACTION; INSERT dbo.schema_migrations(name) VALUES (N'{COMPLETE}'); COMMIT TRANSACTION;", ()),
     ]
 
-    capacity_sql = (DB_DIR / "repair_reviewed_capacity_duplicates.sql").read_text(encoding="utf-8-sig")
+    capacity_sql = bind_repair_sql_target(
+        (DB_DIR / "repair_reviewed_capacity_duplicates.sql").read_text(encoding="utf-8-sig")
+    )
     require(capacity_sql.count("DECLARE @Apply bit = 0;") == 1, "Unexpected capacity repair script.")
     capacity_sql = capacity_sql.replace("DECLARE @Apply bit = 0;", "DECLARE @Apply bit = 1;")
     require(capacity_sql.count("DECLARE @SclPolicy nvarchar(20) = NULL;") == 1,

@@ -1,8 +1,11 @@
-/* Reviewed SQL Server 2022 rehearsal repair. The runner explicitly opts in. */
+/* Reviewed SQL Server 2022 repair. The guarded runner binds and explicitly opts in. */
 SET XACT_ABORT ON;
-IF DB_NAME() <> N'AGB2B_REHEARSAL_COPY'
+DECLARE @ExpectedDatabase sysname = N'AGB2B_REHEARSAL_COPY'; -- central runner binds its validated exact target
+IF @ExpectedDatabase NOT IN (N'AGB2B_REHEARSAL_COPY',N'AGB2B_COPY')
+   OR @ExpectedDatabase=N'AGB2B'
+   OR DB_NAME()<>@ExpectedDatabase
 BEGIN
-    ;THROW 51100, 'Setting repair is restricted to AGB2B_REHEARSAL_COPY.', 1;
+    ;THROW 51100, 'Setting repair target is wrong or unauthorized.', 1;
 END;
 IF @@TRANCOUNT <> 0
 BEGIN

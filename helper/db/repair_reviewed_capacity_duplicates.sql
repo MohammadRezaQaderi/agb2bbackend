@@ -1,4 +1,4 @@
-/* Reviewed repair mapping for the isolated AGB2B_REHEARSAL_COPY restore only.
+/* Reviewed repair mapping for an explicitly authorized isolated COPY restore.
    Stop test writers and verify a backup before enabling @Apply.
    Default: read-only preview. Explicit policy required for writes.
    keep_one: SCL remains 1 for each account (treat duplicates as copies).
@@ -6,9 +6,15 @@
    Never run against production. Refuses unexpected rows or references. */
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
+DECLARE @ExpectedDatabase sysname = N'AGB2B_REHEARSAL_COPY'; -- central runner binds its validated exact target
 DECLARE @Apply bit = 0;
 DECLARE @SclPolicy nvarchar(20) = NULL; -- N'keep_one' or N'preserve_sum'
-IF DB_NAME() <> N'AGB2B_REHEARSAL_COPY' BEGIN ;THROW 51001, 'Wrong database.', 1; END;
+IF @ExpectedDatabase NOT IN (N'AGB2B_REHEARSAL_COPY',N'AGB2B_COPY')
+   OR @ExpectedDatabase=N'AGB2B'
+   OR DB_NAME()<>@ExpectedDatabase
+BEGIN
+   ;THROW 51001, 'Wrong or unauthorized database.', 1;
+END;
 IF @@TRANCOUNT <> 0 BEGIN ;THROW 51002, 'Run in a new SSMS session without an open transaction.', 1; END;
 IF @Apply = 1 AND (@SclPolicy IS NULL OR @SclPolicy NOT IN (N'keep_one', N'preserve_sum'))
 BEGIN

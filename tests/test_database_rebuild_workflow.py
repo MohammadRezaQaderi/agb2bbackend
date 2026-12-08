@@ -267,6 +267,23 @@ def test_final_copy_resume_after_grants_does_not_repeat_grants_and_completed_rer
     assert scripts == ["migrate_quiz_answers.py", "sqlserver_purchase_smoke.py"]
 
 
+def test_final_copy_marker_order_rejects_later_stage_without_its_committed_prerequisites():
+    base = set(rebuild_database.pre_grant_checkpoint_markers() - {rebuild_database.ACCOUNT_RECONCILIATION})
+    rebuild_database.validate_final_copy_marker_order(base)
+    with pytest.raises(RuntimeError, match="before account reconciliation"):
+        rebuild_database.validate_final_copy_marker_order(base | {rebuild_database.GRANTS[0]})
+    pregrant = base | {rebuild_database.ACCOUNT_RECONCILIATION}
+    rebuild_database.validate_final_copy_marker_order(pregrant | set(rebuild_database.GRANTS))
+    with pytest.raises(RuntimeError, match="before both PSY grants"):
+        rebuild_database.validate_final_copy_marker_order(
+            pregrant | {rebuild_database.GRANTS[0], rebuild_database.SETTING_REPAIR}
+        )
+    with pytest.raises(RuntimeError, match="before setting repair"):
+        rebuild_database.validate_final_copy_marker_order(
+            pregrant | set(rebuild_database.GRANTS) | {rebuild_database.PRODUCT}
+        )
+
+
 def test_purchase_smoke_child_uses_module_entrypoint_and_explicit_copy_environment(monkeypatch):
     seen = {}
     monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
@@ -1569,13 +1586,54 @@ def test_purchase_index_guard_uses_valid_tsql_if_block():
 
 def test_reviewed_capacity_repair_is_targeted_and_rejects_unknown_rows():
     sql = (ROOT / "helper/db/repair_reviewed_capacity_duplicates.sql").read_text(encoding="utf-8")
-    assert "IF DB_NAME() <> N'AGB2B_REHEARSAL_COPY'" in sql
+    assert "DECLARE @ExpectedDatabase sysname = N'AGB2B_REHEARSAL_COPY'" in sql
+    assert "DB_NAME()<>@ExpectedDatabase" in sql
+    assert "@ExpectedDatabase NOT IN (N'AGB2B_REHEARSAL_COPY',N'AGB2B_COPY')" in sql
+    assert "@ExpectedDatabase=N'AGB2B'" in sql
     assert "DECLARE @Apply bit = 0" in sql
     assert "Unexpected duplicate parents elsewhere" in sql
     assert "Unexpected duplicate packages elsewhere" in sql
     assert "Duplicate package rows differ from inspected evidence" in sql
     assert "Historical capacity log found; review before repair" in sql
     assert "preserve_sum" in sql
+
+
+def test_both_reviewed_repair_batches_bind_only_the_central_authorized_copy_target(monkeypatch):
+    monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
+    capacity_sql = (ROOT / "helper/db/repair_reviewed_capacity_duplicates.sql").read_text(encoding="utf-8-sig")
+    generated_capacity = rebuild_database.bind_repair_sql_target(capacity_sql)
+    generated_setting = rebuild_database.reviewed_setting_repair_batch(True)
+    generated_batches = dict((name, sql) for name, sql, _params in rebuild_database.generated_sql_syntax_batches(True))
+    assert "N'AGB2B_COPY'" in generated_batches["reviewed_capacity_repair"]
+    assert "N'AGB2B_COPY'" in generated_batches["reviewed_setting_repair"]
+    for sql in (generated_capacity, generated_setting):
+        assert "DECLARE @ExpectedDatabase sysname = N'AGB2B_COPY'" in sql
+        assert "DB_NAME()<>@ExpectedDatabase" in sql
+        assert "@ExpectedDatabase NOT IN (N'AGB2B_REHEARSAL_COPY',N'AGB2B_COPY')" in sql
+        assert "@ExpectedDatabase=N'AGB2B'" in sql
+        assert "N'AGB2B_REHEARSAL_COPY'; -- central runner binds" not in sql
+
+    monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B")
+    with pytest.raises(RuntimeError, match="explicitly authorized"):
+        rebuild_database.bind_repair_sql_target(capacity_sql)
+    with pytest.raises(RuntimeError, match="explicitly authorized"):
+        rebuild_database.reviewed_setting_repair_batch(True)
+
+
+def test_capacity_repair_executes_bound_preview_and_preserve_sum_batches(monkeypatch):
+    monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
+    reviewed = (rebuild_database.EXPECTED_PARENT_GROUPS, rebuild_database.EXPECTED_PACKAGE_GROUPS)
+    duplicate_snapshots = iter((reviewed, (set(), set())))
+    batches = []
+    monkeypatch.setattr(rebuild_database, "duplicate_groups", lambda _cur: next(duplicate_snapshots))
+    monkeypatch.setattr(rebuild_database, "markers", lambda _cur: set())
+    monkeypatch.setattr(rebuild_database, "execute_batch", lambda _conn, sql: batches.append(sql))
+    rebuild_database.repair(_FakeRunnerConnection())
+    assert len(batches) == 2
+    assert all("DECLARE @ExpectedDatabase sysname = N'AGB2B_COPY'" in sql for sql in batches)
+    assert "DECLARE @Apply bit = 0;" in batches[0]
+    assert "DECLARE @Apply bit = 1;" in batches[1]
+    assert "DECLARE @SclPolicy nvarchar(20) = N'preserve_sum';" in batches[1]
 
 
 def test_fresh_creator_includes_payment_and_purchase_prerequisites():
