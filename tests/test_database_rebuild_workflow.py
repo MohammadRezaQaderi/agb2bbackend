@@ -189,15 +189,14 @@ def test_purchase_schema_manifest_captures_types_and_nullability_from_canonical_
         "purchase_order",
         False,
         (("purchaser_user_id", False), ("created_time", True)),
-        False, None,
+        False,
+        None,
     )
     assert indexes["uq_payment_attempt_provider_payment"][1:] == (
         True,
         (("provider", False), ("provider_payment_id", False)),
         True,
-        rebuild_database.normalize_purchase_expression(
-            "provider IS NOT NULL AND provider_payment_id IS NOT NULL"
-        ),
+        rebuild_database.normalize_purchase_expression("provider IS NOT NULL AND provider_payment_id IS NOT NULL"),
     )
     assert rebuild_database.normalize_purchase_expression(
         "([purchaser_role]='ins' OR [purchaser_role]='sch' OR [purchaser_role]='ocon')"
@@ -216,8 +215,18 @@ def test_purchase_foreign_key_catalog_uses_unqualified_name_and_checks_real_cata
     )["fk_purchase_order_purchaser"]
     catalog_rows = [
         (
-            "dbo", "purchase_order", "purchaser_user_id", "dbo", "users", "user_id", 1,
-            False, False, 0, 0, False,
+            "dbo",
+            "purchase_order",
+            "purchaser_user_id",
+            "dbo",
+            "users",
+            "user_id",
+            1,
+            False,
+            False,
+            0,
+            0,
+            False,
         )
     ]
 
@@ -233,9 +242,7 @@ def test_purchase_foreign_key_catalog_uses_unqualified_name_and_checks_real_cata
             return catalog_rows if self.params == ("fk_purchase_order_purchaser", "dbo.purchase_order") else []
 
     cursor = CatalogCursor()
-    rows = rebuild_database.purchase_foreign_key_catalog_rows(
-        cursor, "fk_purchase_order_purchaser", "purchase_order"
-    )
+    rows = rebuild_database.purchase_foreign_key_catalog_rows(cursor, "fk_purchase_order_purchaser", "purchase_order")
     assert cursor.params == ("fk_purchase_order_purchaser", "dbo.purchase_order")
     assert rows == catalog_rows
     assert rebuild_database.valid_purchase_foreign_key_rows(rows, expected, "purchase_order")
@@ -255,11 +262,15 @@ def test_purchase_default_constraint_is_bound_to_the_expected_column():
     )
     assert rebuild_database.valid_purchase_default(
         ("purchase_order", "created_time", "sysutcdatetime()"),
-        expected[1], expected[2], expected[3],
+        expected[1],
+        expected[2],
+        expected[3],
     )
     assert not rebuild_database.valid_purchase_default(
         ("purchase_order", "edited_time", "sysutcdatetime()"),
-        expected[1], expected[2], expected[3],
+        expected[1],
+        expected[2],
+        expected[3],
     )
 
 
@@ -286,8 +297,16 @@ def test_all_seven_purchase_indexes_verify_filter_presence_and_catalog_attribute
         ]
         if filter_present:
             rows = [
-                (unique, False, True, "([provider] IS NOT NULL AND [provider_payment_id] IS NOT NULL)",
-                 column, ordinal, False, descending)
+                (
+                    unique,
+                    False,
+                    True,
+                    "([provider] IS NOT NULL AND [provider_payment_id] IS NOT NULL)",
+                    column,
+                    ordinal,
+                    False,
+                    descending,
+                )
                 for ordinal, (column, descending) in enumerate(keys, 1)
             ]
         return rows
@@ -335,17 +354,16 @@ def test_all_seven_purchase_indexes_verify_filter_presence_and_catalog_attribute
         *catalog_rows(expected),
         (False, False, False, None, "included_col", 0, True, False),
     ]
-    assert rebuild_database.purchase_index_mismatches(
-        descending_name, expected, with_included
-    )["included_columns"]["actual"] is True
+    assert (
+        rebuild_database.purchase_index_mismatches(descending_name, expected, with_included)["included_columns"][
+            "actual"
+        ]
+        is True
+    )
 
     no_filter_name = "ix_purchase_order_state_expires"
-    differences = rebuild_database.purchase_index_mismatches(
-        no_filter_name, manifest[no_filter_name], []
-    )
-    assert set(differences) == {
-        "unique", "enabled", "filter_present", "keys", "included_columns"
-    }
+    differences = rebuild_database.purchase_index_mismatches(no_filter_name, manifest[no_filter_name], [])
+    assert set(differences) == {"unique", "enabled", "filter_present", "keys", "included_columns"}
 
 
 def test_purchase_check_normalization_is_token_aware_and_preserves_semantics():
@@ -428,9 +446,7 @@ def test_purchase_column_verifier_reports_exact_missing_extra_and_type_drift():
     changed = {table: list(rows) for table, rows in correct.items()}
     changed["purchase_order"] = [row for row in changed["purchase_order"] if row[0] != "paid_at"]
     changed["purchase_order"].append(("unexpected_col", "int", 4, 10, 0, False))
-    changed["purchase_order_item"] = [
-        row for row in changed["purchase_order_item"] if row[0] != "edited_time"
-    ]
+    changed["purchase_order_item"] = [row for row in changed["purchase_order_item"] if row[0] != "edited_time"]
     with pytest.raises(
         RuntimeError,
         match=r"dbo.purchase_order: missing=\['paid_at'\].*dbo.purchase_order_item: missing=\['edited_time'\]",
@@ -692,9 +708,10 @@ def test_final_verifier_rejects_changed_historical_setting_digest(monkeypatch):
     monkeypatch.setattr(rebuild_database, "exists", lambda *_args: True)
     monkeypatch.setattr(rebuild_database, "validate_setting_old_identity_exception", lambda _cur: True)
     monkeypatch.setattr(rebuild_database, "verify_setting_repair_evidence_schema", lambda _cur: None)
-    assert rebuild_database.verify_setting_old_repair_evidence(
-        EvidenceConnection(historical_json).cursor_value
-    ) == (1, expected_hash)
+    assert rebuild_database.verify_setting_old_repair_evidence(EvidenceConnection(historical_json).cursor_value) == (
+        1,
+        expected_hash,
+    )
     with pytest.raises(RuntimeError, match="differs from committed repair evidence"):
         rebuild_database.verify_setting_old_repair_evidence(
             EvidenceConnection('[{"setting_id":1,"value":"changed"}]').cursor_value
@@ -957,9 +974,7 @@ def test_pregrant_baseline_schema_requires_exact_catalog_shape():
         "snapshot_json": ("nvarchar", -1, False),
     }
     flags = {"check_enabled": True, "check_trusted": True, "pk_enabled": True}
-    assert rebuild_database.validate_capacity_baseline_schema(
-        columns, "([baseline_id]=(1))", ("baseline_id",), **flags
-    )
+    assert rebuild_database.validate_capacity_baseline_schema(columns, "([baseline_id]=(1))", ("baseline_id",), **flags)
     assert not rebuild_database.validate_capacity_baseline_schema(
         {**columns, "snapshot_json": ("varchar", -1, False)}, "([baseline_id]=(1))", ("baseline_id",), **flags
     )
@@ -1110,17 +1125,30 @@ def test_v3_postgrant_recovery_validates_exact_grant_delta_and_preserves_history
             if user_id == 7:
                 before = next(row for row in baseline["packages"] if row[2:4] == key)
                 current["packages"] = [
-                    (row[0], row[1], row[2], row[3], 1, 0, 1, row[7], grant_edited)
-                    if row[2:4] == key
-                    else row
+                    (row[0], row[1], row[2], row[3], 1, 0, 1, row[7], grant_edited) if row[2:4] == key else row
                     for row in current["packages"]
                 ]
                 package_id = before[0]
             else:
                 package_id = 1000 + index
-                current["packages"].append((package_id, capacity_id, user_id, name, 1, 0, 1, grant_edited, grant_edited))
+                current["packages"].append(
+                    (package_id, capacity_id, user_id, name, 1, 0, 1, grant_edited, grant_edited)
+                )
             package_ids[key] = package_id
-            current["audit"].append((2000 + user_id * 20 + index, user_id, capacity_id, package_id, name, 1, 0, 1, grant_edited, grant_edited))
+            current["audit"].append(
+                (
+                    2000 + user_id * 20 + index,
+                    user_id,
+                    capacity_id,
+                    package_id,
+                    name,
+                    1,
+                    0,
+                    1,
+                    grant_edited,
+                    grant_edited,
+                )
+            )
 
     report = rebuild_database.validate_post_grant_capacity_delta(baseline, current, current_roles)
     assert report == {
@@ -1132,7 +1160,13 @@ def test_v3_postgrant_recovery_validates_exact_grant_delta_and_preserves_history
     }
 
     changed_balance = {name: list(rows) for name, rows in current.items()}
-    changed_balance["packages"][0] = (*changed_balance["packages"][0][:4], 99, 3, 102, *changed_balance["packages"][0][7:])
+    changed_balance["packages"][0] = (
+        *changed_balance["packages"][0][:4],
+        99,
+        3,
+        102,
+        *changed_balance["packages"][0][7:],
+    )
     with pytest.raises(RuntimeError, match="Unrelated capacity package changed"):
         rebuild_database.validate_post_grant_capacity_delta(baseline, changed_balance, current_roles)
 
@@ -1167,8 +1201,7 @@ def test_v3_diagnosis_uses_actual_verified_baseline_snapshot_and_rejects_balance
     baseline = {
         "capacity": [(101, 7, created, created)],
         "packages": [
-            (201 + index, 101, 7, name, 0, 0, 0, created, created)
-            for index, name in enumerate(rebuild_database.PSY)
+            (201 + index, 101, 7, name, 0, 0, 0, created, created) for index, name in enumerate(rebuild_database.PSY)
         ],
         "audit": [(1, 7, 101, 900, "AG", 2, 3, 1, created, created)],
         "archives": [(7, None, "capacity", "retired", "retirement_capacity_parent", '{"id":9}', "a" * 64)],
@@ -1188,22 +1221,20 @@ def test_v3_diagnosis_uses_actual_verified_baseline_snapshot_and_rejects_balance
     counts = (1, len(rebuild_database.PSY), 1, 1)
     snapshot_json = json.dumps(baseline, separators=(",", ":"), default=str)
     stored_row = (reconciliation_hash, full_hash, *counts, snapshot_json)
-    projection_rows = {
-        query: baseline[name] for name, query in CAPACITY_BASELINE_PROJECTIONS.items()
-    }
+    projection_rows = {query: baseline[name] for name, query in CAPACITY_BASELINE_PROJECTIONS.items()}
     projection_rows.update(
-        {query: [tuple(row[index] for index in indexes) for row in baseline[name]]
-         for name, query in CAPACITY_RECONCILIATION_PROJECTIONS.items()
-         for indexes in [
-             {"capacity": (0, 1), "packages": (0, 1, 2, 3, 4, 5, 6), "logs": None, "archives": None}[name]
-         ]
-         if indexes is not None}
+        {
+            query: [tuple(row[index] for index in indexes) for row in baseline[name]]
+            for name, query in CAPACITY_RECONCILIATION_PROJECTIONS.items()
+            for indexes in [
+                {"capacity": (0, 1), "packages": (0, 1, 2, 3, 4, 5, 6), "logs": None, "archives": None}[name]
+            ]
+            if indexes is not None
+        }
     )
     projection_rows[CAPACITY_RECONCILIATION_PROJECTIONS["logs"]] = baseline["audit"]
     projection_rows[CAPACITY_RECONCILIATION_PROJECTIONS["archives"]] = baseline["archives"]
-    current_projection_rows = {
-        query: current[name] for name, query in CAPACITY_BASELINE_PROJECTIONS.items()
-    }
+    current_projection_rows = {query: current[name] for name, query in CAPACITY_BASELINE_PROJECTIONS.items()}
     current_projection_rows.update(
         {
             CAPACITY_RECONCILIATION_PROJECTIONS["capacity"]: [(row[0], row[1]) for row in current["capacity"]],
@@ -1247,13 +1278,13 @@ def test_v3_diagnosis_uses_actual_verified_baseline_snapshot_and_rejects_balance
                 self.rows = [(7, "ins")]
             elif normalized.startswith("select u.user_id,u.role,p.package_name"):
                 self.rows = [
-                    (7, "ins", row[3], row[0], row[1], 7, row[4], row[5], row[6])
-                    for row in current["packages"]
+                    (7, "ins", row[3], row[0], row[1], 7, row[4], row[5], row[6]) for row in current["packages"]
                 ]
             elif normalized.startswith("select l.user_id,l.package_name,l.capacity_id"):
                 self.rows = [
                     (row[1], row[4], row[2], row[3], row[5], row[6], row[7])
-                    for row in current["audit"] if row[4] in rebuild_database.PSY and row[7] == 1
+                    for row in current["audit"]
+                    if row[4] in rebuild_database.PSY and row[7] == 1
                 ]
             else:
                 raise AssertionError(f"Unexpected fake SQL: {sql}")
@@ -1291,7 +1322,9 @@ def test_v3_diagnosis_uses_actual_verified_baseline_snapshot_and_rejects_balance
     )
     monkeypatch.setattr(rebuild_database, "validate_post_account_inventory", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(rebuild_database, "exists", lambda _cursor, table: table == rebuild_database.CAPACITY_EVIDENCE_TABLE)
+    monkeypatch.setattr(
+        rebuild_database, "exists", lambda _cursor, table: table == rebuild_database.CAPACITY_EVIDENCE_TABLE
+    )
     monkeypatch.setattr(rebuild_database, "scalar", lambda _cursor, _sql, *_args: 0)
 
     verified = rebuild_database.verify_capacity_baseline(conn, require_live_pregrant=False)

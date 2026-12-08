@@ -209,7 +209,7 @@ not present in this repository.
    reviewed dynamic counts. Verify markers, quiz source-to-target counts,
    capacity aggregates, one capacity row per user/package, and purchase
    indexes, constraints and triggers.
-5. Run `python helper/db/sqlserver_purchase_smoke.py --expected-server "ACTUAL_SERVER_NAME"` on that target. It uses
+5. Run `python -u -m helper.db.sqlserver_purchase_smoke --expected-server "ACTUAL_SERVER_NAME"` on that target. It uses
    mock payment evidence, covers `ins`, `sch` and `ocon`, and rolls its
    transaction back. Then run the orchestrator with `--verify`, the same target
    and server arguments. Capture SQL Server version, outputs and schema
@@ -327,7 +327,7 @@ set /p QUIZ_SKIPPED=Reviewed skipped attempt count:
 set /p QUIZ_DUPLICATES=Reviewed duplicate count:
 python helper\db\rebuild_database.py --apply --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup --expected-attempts "%QUIZ_ATTEMPTS%" --expected-answers "%QUIZ_ANSWERS%" --expected-skipped "%QUIZ_SKIPPED%" --expected-duplicates "%QUIZ_DUPLICATES%"
 python helper\db\rebuild_database.py --verify --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
-python helper\db\sqlserver_purchase_smoke.py --expected-server "%AG_DB_SERVER%"
+python -u -m helper.db.sqlserver_purchase_smoke --expected-server "%AG_DB_SERVER%"
 ```
 
 For the confirmed V3 post-grant/pre-setting checkpoint, validate the exact
@@ -342,7 +342,7 @@ python helper\db\rebuild_database.py --validate-sql-syntax --legacy-rehearsal-co
 python helper\db\rebuild_database.py --diagnose-post-grant --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
 python helper\db\rebuild_database.py --apply --legacy-rehearsal-compatibility --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%" --confirm-offline-and-verified-backup --expected-attempts "%QUIZ_ATTEMPTS%" --expected-answers "%QUIZ_ANSWERS%" --expected-skipped "%QUIZ_SKIPPED%" --expected-duplicates "%QUIZ_DUPLICATES%"
 python helper\db\rebuild_database.py --verify --target-database AGB2B_REHEARSAL_COPY --expected-server "%AG_DB_SERVER%"
-python helper\db\sqlserver_purchase_smoke.py --expected-server "%AG_DB_SERVER%"
+python -u -m helper.db.sqlserver_purchase_smoke --expected-server "%AG_DB_SERVER%"
 ```
 
 The resume path requires the exact two-grant/pre-setting marker inventory,
@@ -436,6 +436,75 @@ should use a stable user ID. Do not select one duplicate account arbitrarily.
 Before production, move recovery flows to an unambiguous account identifier,
 resolve phone ownership with account holders, and only then enforce the unique
 phone index.
+
+## Later production-data copy migration plan
+
+The successful rehearsal does not authorize a production migration. Keep
+`AGB2B` untouched. Before migrating current production data, use a separately
+reviewed copy-target workflow:
+
+1. Stop or coordinate production writers for a consistent snapshot. Create a
+   new uniquely named `COPY_ONLY`/`CHECKSUM` backup of the latest `AGB2B` and
+   verify it. Do not edit or replace any existing backup artifact.
+2. Preserve the current `AGB2B_COPY` independently: create and verify a new
+   uniquely named backup of it, retain that backup immutably, and obtain owner
+   approval for its archival/displacement plan. Do not overwrite or drop the
+   current copy while that plan is unresolved.
+3. In an approved maintenance window, restore the latest production snapshot
+   into `AGB2B_COPY` using fresh data/log paths and the separately approved
+   preservation plan. Confirm server identity, `DB_NAME()`, restore checksum,
+   and that `AGB2B` was not selected as a write target.
+4. Run fresh read-only source inventories against this restored snapshot:
+   accounts, duplicate phones, profile and reference ownership, capacity rows
+   and audit history, settings and dependencies, migration markers, quiz
+   inventory, payment/product schema, and all relevant timestamps. Do not
+   reuse the rehearsal preview, backup baseline, approval manifest, or counts.
+5. Review any changed mappings and produce a new deterministic preview and
+   private runtime approval manifest. The account owner and database operator
+   must approve its exact preview hash and each profile, ownership, phone,
+   capacity, setting, and deletion decision before any apply step. Stop if the
+   inventory contains any unreviewed difference.
+6. Only after a separately reviewed copy-target implementation exists and its
+   safety checks pass should the approved migration run on `AGB2B_COPY`.
+   Verify durable markers, all source-to-target integrity evidence, capacity
+   and audit deltas, strict phone uniqueness, purchase schema, and a rollback
+   smoke before considering any later operational change.
+
+The current runner is not that copy-target implementation. Its write target
+is hard-guarded to `AGB2B_REHEARSAL_COPY` by `TARGET`, `validate_target()`,
+`connect()`, CLI validation, and child-process environment checks. Do not
+remove or broaden those guards in this PR. A separately reviewed adaptation
+must also revisit these rehearsal-bound assumptions before it can process a
+new production snapshot:
+
+- Account reconciliation constants require exactly 18,850 starting users and
+  18,836 after 14 approved removals; they pin the original 16 duplicate-phone
+  groups, 14 account decisions, two private phone correction identities,
+  ownership-transfer counts, final student counts, and protected groups.
+- Capacity repair/reconciliation pins duplicate parent/package groups,
+  retirement account 11589, its parent/package IDs 2341/2687/2688/22717–22730,
+  the reviewed 14 PSY package names, balances, and preserve-sum decisions.
+- Setting repair pins user 4768, key `(AG, quiz 3)`, survivor/deletion IDs
+  1072/1073, and its archived content/dependency evidence. The migration
+  markers encode the rehearsal dates and exact ordered checkpoints.
+- `EXPECTED_PHONE_GROUPS` permits only the two rehearsal exceptions
+  `9241/11468` and `5901/11926`; the V3 recovery commands also contain the
+  rehearsal quiz counts 64,881 attempts, 5,084,474 answers, one skipped source,
+  and 30 duplicates. These values describe that checkpoint only and must be
+  freshly inventoried for a later snapshot.
+
+These constants and inventories are intentional fail-closed rehearsal guards.
+Do not edit them to make a new snapshot pass. The copy-target adaptation must
+derive fresh inventories, require a newly reviewed mapping where data differs,
+and bind all approvals to the new preview.
+
+The two remaining duplicate-phone groups are `9241/11468` and `5901/11926`.
+All four accounts and their relationships were preserved in rehearsal, but
+the result is explicitly `REHEARSAL_PASS_WITH_LEGACY_EXCEPTIONS`, not
+production-ready. Strict production readiness requires owner-resolved account
+identity and recovery paths, no duplicate phone groups, an enabled trusted
+unique `users.phone` index, and fail-closed authentication/recovery behavior.
+No account may be selected, merged, or deleted based on phone lookup alone.
 
 ## Report template CI assets
 

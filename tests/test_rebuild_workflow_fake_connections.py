@@ -178,9 +178,7 @@ def test_apply_command_passes_live_connection_to_continuation(monkeypatch):
     monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
     monkeypatch.setattr(rebuild, "connect", lambda _server: conn)
     monkeypatch.setattr(rebuild, "markers", lambda _cursor: markers)
-    monkeypatch.setattr(
-        "helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor, **_kwargs: None
-    )
+    monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor, **_kwargs: None)
     continuation_called = []
 
     def continue_run(_args, connection):
@@ -226,9 +224,7 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
     monkeypatch.setattr(rebuild, "markers", lambda _cursor: pregrant | set(rebuild.GRANTS) if grants_done else pregrant)
     monkeypatch.setattr(rebuild, "legacy_duplicate_snapshot", lambda _cursor: snapshot)
     monkeypatch.setattr(rebuild, "validate_setting_repair_snapshot", lambda _snapshot: (1, "setting-hash"))
-    monkeypatch.setattr(
-        "helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor, **_kwargs: None
-    )
+    monkeypatch.setattr("helper.db.account_reconciliation.verify_sql_reconciliation", lambda _cursor, **_kwargs: None)
     monkeypatch.setattr(rebuild, "balance_snapshot", lambda _cursor: {})
     monkeypatch.setattr(rebuild, "grant_audit_snapshot", lambda _cursor: [])
     monkeypatch.setattr(rebuild, "users_requiring_grants", lambda _rows, _markers: [])
@@ -303,7 +299,9 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
         "--verify-only",
         "--verify-only",
     ]
-    assert durability_events.index("capacity-evidence-commit") < durability_events.index("completion-marker-transaction")
+    assert durability_events.index("capacity-evidence-commit") < durability_events.index(
+        "completion-marker-transaction"
+    )
     assert durability_events.index("capacity-baseline-commit") < durability_events.index(
         "capacity-baseline-independent-verify"
     )
@@ -514,10 +512,14 @@ def test_parseonly_validator_uses_separate_read_only_batch_and_checks_state(monk
     assert checked == ["generated-setting-batch"]
     assert statements.count("SET PARSEONLY ON") == 1
     assert statements.count("SET PARSEONLY OFF") == 1
-    assert statements.index("SET PARSEONLY ON") < statements.index("IF 1=1 BEGIN SELECT 1; END") < statements.index(
-        "SET PARSEONLY OFF"
+    assert (
+        statements.index("SET PARSEONLY ON")
+        < statements.index("IF 1=1 BEGIN SELECT 1; END")
+        < statements.index("SET PARSEONLY OFF")
     )
-    assert not any(sql.lstrip().casefold().startswith(("insert", "update", "delete", "create", "alter")) for sql in statements)
+    assert not any(
+        sql.lstrip().casefold().startswith(("insert", "update", "delete", "create", "alter")) for sql in statements
+    )
 
 
 def test_post_backfill_finalization_resumes_exact_checkpoint_without_replaying_stages(monkeypatch, capsys):
@@ -532,23 +534,34 @@ def test_post_backfill_finalization_resumes_exact_checkpoint_without_replaying_s
             events.append("connection-close")
 
     monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
-    monkeypatch.setattr("sys.argv", [
-        "rebuild_database.py", "--finalize-post-backfill",
-        "--target-database", rebuild.TARGET,
-        "--expected-server", "offline-fake",
-        "--confirm-offline-and-verified-backup",
-        "--legacy-rehearsal-compatibility",
-        "--expected-attempts", "64881",
-        "--expected-answers", "5084474",
-        "--expected-skipped", "1",
-        "--expected-duplicates", "30",
-    ])
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "rebuild_database.py",
+            "--finalize-post-backfill",
+            "--target-database",
+            rebuild.TARGET,
+            "--expected-server",
+            "offline-fake",
+            "--confirm-offline-and-verified-backup",
+            "--legacy-rehearsal-compatibility",
+            "--expected-attempts",
+            "64881",
+            "--expected-answers",
+            "5084474",
+            "--expected-skipped",
+            "1",
+            "--expected-duplicates",
+            "30",
+        ],
+    )
     monkeypatch.setattr(rebuild, "connect", lambda _server: Connection())
     monkeypatch.setattr(rebuild, "markers", lambda _cursor: set(state))
     monkeypatch.setattr(
         rebuild,
         "validate_post_backfill_state",
-        lambda _args, _conn: events.append("preflight-verified") or {
+        lambda _args, _conn: events.append("preflight-verified")
+        or {
             "counts": (64881, 5084474, 1, 30),
             "legacy_snapshot": {"phone_groups": rebuild.EXPECTED_PHONE_GROUPS},
         },
@@ -584,8 +597,17 @@ def test_post_backfill_finalization_resumes_exact_checkpoint_without_replaying_s
     assert len(subprocess_stages) == 1
     assert subprocess_stages[0][1:] == (
         "migrate_quiz_answers.py",
-        ("--verify-only", "--expected-attempts", "64881", "--expected-answers", "5084474",
-         "--expected-skipped", "1", "--expected-duplicates", "30"),
+        (
+            "--verify-only",
+            "--expected-attempts",
+            "64881",
+            "--expected-answers",
+            "5084474",
+            "--expected-skipped",
+            "1",
+            "--expected-duplicates",
+            "30",
+        ),
     )
     assert events.index("preflight-verified") < events.index("save-capacity-evidence")
     assert events.index("save-capacity-evidence") < events.index("save-legacy-evidence")
@@ -620,11 +642,22 @@ def test_post_backfill_diagnostic_is_read_only(monkeypatch, capsys):
     )
     assert report["status"] == "POST_BACKFILL_FINALIZATION_VALIDATED_NO_WRITES"
     assert report["writes_performed"] is False
-    assert stages == [(
-        "migrate_quiz_answers.py",
-        ("--verify-only", "--expected-attempts", "64881", "--expected-answers", "5084474",
-         "--expected-skipped", "1", "--expected-duplicates", "30"),
-    )]
+    assert stages == [
+        (
+            "migrate_quiz_answers.py",
+            (
+                "--verify-only",
+                "--expected-attempts",
+                "64881",
+                "--expected-answers",
+                "5084474",
+                "--expected-skipped",
+                "1",
+                "--expected-duplicates",
+                "30",
+            ),
+        )
+    ]
     assert "POST_BACKFILL_FINALIZATION_VALIDATED_NO_WRITES" in capsys.readouterr().out
 
 
@@ -702,10 +735,17 @@ def test_purchase_schema_cli_mode_does_not_run_quiz_or_mutation_stages(monkeypat
             calls.append("close")
 
     monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
-    monkeypatch.setattr("sys.argv", [
-        "rebuild_database.py", "--diagnose-purchase-schema",
-        "--target-database", rebuild.TARGET, "--expected-server", "offline-fake",
-    ])
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "rebuild_database.py",
+            "--diagnose-purchase-schema",
+            "--target-database",
+            rebuild.TARGET,
+            "--expected-server",
+            "offline-fake",
+        ],
+    )
     monkeypatch.setattr(rebuild, "connect", lambda _server: Connection())
     monkeypatch.setattr(rebuild, "markers", lambda _cur: set())
     monkeypatch.setattr(rebuild, "diagnose_purchase_schema", lambda _conn: calls.append("purchase-diagnostic"))
@@ -714,3 +754,74 @@ def test_purchase_schema_cli_mode_does_not_run_quiz_or_mutation_stages(monkeypat
 
     rebuild.main()
     assert calls == ["purchase-diagnostic", "close"]
+
+
+def test_apply_on_completed_rebuild_is_verification_only_and_idempotent(monkeypatch):
+    events = []
+    counts = (64881, 5084474, 1, 30)
+
+    class Connection:
+        def cursor(self):
+            return object()
+
+        def close(self):
+            events.append("connection-close")
+
+    monkeypatch.setenv("AG_DB_DATABASE", rebuild.TARGET)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "rebuild_database.py",
+            "--apply",
+            "--target-database",
+            rebuild.TARGET,
+            "--expected-server",
+            "offline-fake",
+            "--legacy-rehearsal-compatibility",
+        ],
+    )
+    monkeypatch.setattr(rebuild, "connect", lambda _server: Connection())
+    monkeypatch.setattr(
+        rebuild,
+        "markers",
+        lambda _cur: rebuild.expected_migration_markers(),
+    )
+    monkeypatch.setattr(rebuild, "quiz_plan", lambda _cur: counts)
+    monkeypatch.setattr(rebuild, "verify", lambda _conn, current: events.append(("verify", current)))
+    monkeypatch.setattr(
+        rebuild,
+        "run_script",
+        lambda _server, name, *args: events.append(("subprocess", name, tuple(args))),
+    )
+    monkeypatch.setattr(
+        rebuild,
+        "continue_after_account_reconciliation",
+        lambda *_args, **_kwargs: pytest.fail("completed apply must not replay migrations"),
+    )
+    monkeypatch.setattr(
+        rebuild,
+        "purchase_schema",
+        lambda *_args: pytest.fail("completed apply must not rerun purchase DDL"),
+    )
+
+    rebuild.main()
+
+    assert events == [
+        ("verify", counts),
+        (
+            "subprocess",
+            "migrate_quiz_answers.py",
+            (
+                "--verify-only",
+                "--expected-attempts",
+                "64881",
+                "--expected-answers",
+                "5084474",
+                "--expected-skipped",
+                "1",
+                "--expected-duplicates",
+                "30",
+            ),
+        ),
+        "connection-close",
+    ]
