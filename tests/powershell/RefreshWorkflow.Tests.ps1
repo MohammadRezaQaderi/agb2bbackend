@@ -57,7 +57,7 @@ function New-TestEnvironment([string]$Mode = 'Refresh') {
         source_database='AGB2B'; destination_database='AGB2B_COPY'; sql_connection_address='server-alias'
         expected_server_name='AFRANET-1HD5S7I'; backup_directory=$script:Root; data_directory=$script:Root
         log_directory=$script:Root; account_policy_path=(Join-Path $script:Root 'account-policy.json')
-        runtime_manifest_path=(Join-Path $script:Root 'runtime.json')
+        runtime_manifest_path='C:\Users\Administrator\AppData\Local\AGB2B-private\final-copy-runtime.json'
         migration_redis=[pscustomobject]@{host='127.0.0.1';port=16389;database=0;password='synthetic';otp_namespace='AGB2B_REHEARSAL_OTP'}
     }
     $script:AccountPolicy = [pscustomobject]@{format_version=1}
@@ -79,7 +79,10 @@ function New-TestEnvironment([string]$Mode = 'Refresh') {
     $script:FailCompleteSave = $false
 }
 
-function Assert-PrivateAcl([string]$Path) { if (-not (Test-Path $Path)) { throw 'Mock private file missing.' } }
+function Assert-PrivateAcl([string]$Path) {
+    if ($Path -ceq 'C:\Users\Administrator\AppData\Local\AGB2B-private\final-copy-runtime.json') { Add-Event 'runtime-private-acl'; return }
+    if (-not (Test-Path $Path)) { throw 'Mock private file missing.' }
+}
 function Set-PrivateStateAcl([string]$Path) { Add-Event 'state-acl' }
 function Set-PrivateFileAcl([string]$Path) { Add-Event 'file-acl' }
 function Read-LocalEnvironment([string]$Path) {
