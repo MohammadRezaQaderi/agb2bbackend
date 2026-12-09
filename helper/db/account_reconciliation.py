@@ -827,6 +827,191 @@ def approval_template(plan: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def validate_policy_structure(policy: dict[str, Any]) -> None:
+    """Validate the static, private approval policy before refresh starts."""
+    require(isinstance(policy, dict) and policy.get("format_version") == 1, "Unsupported private policy format.")
+    require(policy.get("approved_account_removals") == sorted(REMOVED_ACCOUNT_IDS), "Private removal policy differs.")
+    require(policy.get("approved_merge_map") == {str(k): v for k, v in sorted(ACCOUNT_MERGES.items())}, "Private merge policy differs.")
+    require(
+        policy.get("approved_account_retirements")
+        == [{"user_id": uid, "action": action} for uid, action in sorted(ACCOUNT_RETIREMENTS.items())],
+        "Private retirement policy differs.",
+    )
+    require(
+        policy.get("approved_unresolved_phone_groups") == [list(pair) for pair in UNRESOLVED_GROUPS],
+        "Private unresolved-phone policy differs.",
+    )
+    phones = policy.get("phone_corrections")
+    require(
+        isinstance(phones, dict) and set(phones) == {str(uid) for uid in PHONE_CORRECTION_IDS}
+        and all(isinstance(value, str) and value.strip() for value in phones.values()),
+        "Private policy must contain both reviewed replacement phones.",
+    )
+    for key in (
+        "phone_account_identity_approvals",
+        "profile_decisions",
+        "capacity_collisions",
+        "setting_decisions",
+    ):
+        require(isinstance(policy.get(key), dict), f"Private policy field {key} must be an object.")
+    for digest_key in ("operational_reference_inventory_sha256", "profile_id_reference_inventory_sha256", "capacity_audit_inventory_sha256"):
+        value = policy.get(digest_key)
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None,
+                f"Private policy field {digest_key} is invalid.")
+    fingerprints = policy.get("approved_inventory_fingerprints")
+    require(isinstance(fingerprints, dict), "Private approved inventory fingerprints are missing.")
+    for key in ("profiles", "capacity_transfers", "settings"):
+        value = fingerprints.get(key)
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None,
+                f"Private approved {key} fingerprint is invalid.")
+    require(policy.get("approve_ownership_transfers") is True, "Ownership transfer approval is missing.")
+    require(policy.get("approve_capacity_history_preservation") is True, "Capacity history preservation approval is missing.")
+    require(policy.get("approve_capacity_transfers") is True, "Capacity transfer approval is missing.")
+    require(policy.get("retirement_capacity_policy") == "archive_remove_only_when_zero_usage_and_reviewed_inventory_matches",
+            "Retirement capacity policy is invalid.")
+    require(policy.get("approve_reviewed_setting_pair") is True, "Reviewed setting-pair approval is missing.")
+    require(policy.get("approve_phone_corrections") is True, "Phone correction approval is missing.")
+
+
+def build_snapshot_bound_manifest(plan: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
+    """Rebind the private reviewed decision policy to one fresh preview.
+
+    The private policy stores decisions by business identity and approved
+    before/after counters, never by generated SQL identity. Any changed account
+    inventory, reference hash, capacity input, setting key/content, or phone
+    identity requires an explicit policy review.
+    """
+    require(policy.get("format_version") == 1, "Unsupported private account policy format.")
+    require(policy.get("approved_account_removals") == sorted(REMOVED_ACCOUNT_IDS), "Private removal policy changed.")
+    require(policy.get("approved_merge_map") == {str(k): v for k, v in sorted(ACCOUNT_MERGES.items())}, "Private merge policy changed.")
+    require(
+        policy.get("approved_account_retirements")
+        == [{"user_id": uid, "action": action} for uid, action in sorted(ACCOUNT_RETIREMENTS.items())],
+        "Private retirement policy changed.",
+    )
+    require(
+        policy.get("approved_unresolved_phone_groups") == [list(pair) for pair in UNRESOLVED_GROUPS],
+        "Private unresolved-phone policy changed.",
+    )
+    require(not plan["blockers"], "Current account preview contains blockers requiring operator review.")
+    require(
+        policy.get("phone_corrections")
+        == {str(row["user_id"]): row["replacement_phone"] for row in plan["phone_corrections"]},
+        "Current verified phone corrections differ from the private policy.",
+    )
+    require(
+        policy.get("phone_account_identity_approvals") == plan["phone_account_identity_approvals"],
+        "A corrected account identity changed; require fresh operator review.",
+    )
+    require(
+        policy.get("approved_inventory_fingerprints") == approval_policy_fingerprints(plan),
+        "Approved profile, capacity-transfer, or setting inventory changed; require explicit review.",
+    )
+    require(
+        policy.get("operational_reference_inventory_sha256") == plan["operational_reference_inventory_sha256"]
+        and policy.get("profile_id_reference_inventory_sha256") == plan["profile_id_reference_inventory_sha256"],
+        "Account references changed from the approved private policy.",
+    )
+    require(
+        policy.get("capacity_audit_inventory_sha256") == plan["capacity_audit_inventory_sha256"],
+        "Historical capacity audit inventory changed from the approved private policy.",
+    )
+    template = approval_template(plan)
+    policy_profiles = policy.get("profile_decisions")
+    require(
+        isinstance(policy_profiles, dict) and set(policy_profiles) == set(plan["profile_actions_required"]),
+        "Profile decisions changed or contain an unreviewed account.",
+    )
+    template["profile_decisions"] = policy_profiles
+    require(
+        policy.get("retirement_profile_decisions") == {key: "archive" for key in plan["retirement_profile_actions_required"]},
+        "Retirement profile archival is not approved by private policy.",
+    )
+    template["retirement_profile_decisions"] = policy["retirement_profile_decisions"]
+    template["approve_ownership_transfers"] = policy.get("approve_ownership_transfers") is True
+    template["approve_capacity_history_preservation"] = policy.get("approve_capacity_history_preservation") is True
+    template["approve_capacity_transfers"] = policy.get("approve_capacity_transfers") is True
+    template["operational_reference_inventory_sha256"] = plan["operational_reference_inventory_sha256"]
+    template["profile_id_reference_inventory_sha256"] = plan["profile_id_reference_inventory_sha256"]
+    template["capacity_audit_inventory_sha256"] = plan["capacity_audit_inventory_sha256"]
+    template["capacity_transfer_inventory_sha256"] = plan["capacity_transfer_inventory_sha256"]
+    template["retirement_capacity_inventory_sha256"] = plan["retirement_capacity_inventory_sha256"]
+    require(
+        policy.get("retirement_capacity_policy") == "archive_remove_only_when_zero_usage_and_reviewed_inventory_matches",
+        "School retirement capacity policy is missing or changed.",
+    )
+    template["retirement_capacity_decisions"] = {key: "archive_remove" for key in plan["retirement_capacity_decisions_required"]}
+    template["reviewed_setting_pair_decision"] = {
+        **plan["reviewed_setting_pair"],
+        "approve_delete_1073_after_dependency_checks": policy.get("approve_reviewed_setting_pair") is True,
+    }
+    approved_collisions = policy.get("capacity_collisions")
+    require(isinstance(approved_collisions, dict), "Private capacity collision policy is missing.")
+    require(
+        set(approved_collisions) == {item["decision_key"] for item in plan["capacity_collisions"]},
+        "Capacity collision inventory changed; require explicit review.",
+    )
+    for item in plan["capacity_collisions"]:
+        decision = approved_collisions[item["decision_key"]]
+        source = {key: item["source"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")}
+        target = {key: item["target"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")}
+        require(decision.get("source") == source and decision.get("target") == target,
+                f"Capacity inputs changed for {item['decision_key']}; require explicit review.")
+        preserve = decision.get("preserve_source_entitlement")
+        require(type(preserve) is bool, f"Capacity policy for {item['decision_key']} is not explicit.")
+        allowed = int(target["allowed"]) + (int(source["allowed"]) if preserve else 0)
+        template["capacity_decisions"][item["decision_key"]] = {
+            "source_capacity_package_id": item["source"]["capacity_package_id"],
+            "target_capacity_package_id": item["target"]["capacity_package_id"],
+            "preserve_source_entitlement": preserve,
+            "resulting_allowed": allowed,
+        }
+    approved_settings = policy.get("setting_decisions")
+    current_settings = {
+        f"{item['loser']}:{next((row.get('package_name') for row in plan['settings'] if int(row['setting_id']) == item['setting_id']), '')}:{next((row.get('quiz_id') for row in plan['settings'] if int(row['setting_id']) == item['setting_id']), '')}": item
+        for item in plan["setting_decisions_required"]
+    }
+    require(isinstance(approved_settings, dict) and set(approved_settings) == set(current_settings),
+            "Setting decision inventory changed; require explicit review.")
+    template["setting_decisions"] = {}
+    for business_key, item in current_settings.items():
+        action = approved_settings[business_key]
+        require(action in ({"archive"} if item["keeper"] is None or item["conflict"] else {"archive", "transfer"}),
+                f"Unsafe setting decision for {business_key}.")
+        template["setting_decisions"][str(item["setting_id"])] = action
+    template["approve_phone_corrections"] = policy.get("approve_phone_corrections") is True
+    validate_approval_manifest(plan, template)
+    return template
+
+
+def approval_policy_fingerprints(plan: dict[str, Any]) -> dict[str, str]:
+    """Stable business-key fingerprints; generated capacity identities are omitted."""
+    profile_rows = []
+    for table, rows in sorted(plan["profiles"].items()):
+        for row in rows:
+            if int(row.get("user_id", -1)) in REMOVED_ACCOUNT_IDS | set(ACCOUNT_MERGES.values()) | set(PHONE_CORRECTION_IDS):
+                profile_rows.append({"table": table, "row": row})
+    transfer_rows = [
+        {
+            key: row.get(key)
+            for key in ("user_id", "package_name", "allowed", "used", "total_allowed")
+        }
+        for row in plan["capacity_transfer_inventory"]
+    ]
+    transfer_rows.sort(key=lambda row: (int(row["user_id"]), str(row["package_name"])))
+    selected_settings = [
+        {key: row.get(key) for key in ("user_id", "package_name", "quiz_id", "description", "voice", "editor_id")}
+        for row in plan["settings"]
+        if int(row.get("user_id") or -1) in REMOVED_ACCOUNT_IDS or int(row.get("setting_id", -1)) in {1072, 1073}
+    ]
+    selected_settings.sort(key=lambda row: (int(row.get("user_id") or -1), str(row.get("package_name")), int(row.get("quiz_id") or -1), str(row.get("description"))))
+    return {
+        "profiles": sha256(profile_rows),
+        "capacity_transfers": sha256(transfer_rows),
+        "settings": sha256(selected_settings),
+    }
+
+
 def apply_state_transactionally(
     state: dict[str, Any], plan: dict[str, Any], manifest: dict[str, Any]
 ) -> dict[str, Any]:
