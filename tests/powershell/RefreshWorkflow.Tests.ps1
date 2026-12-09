@@ -308,7 +308,7 @@ switch ($Operation) {
     }
     'delete' {
         $name=$Arguments[0];$remaining=@($items | Where-Object { $_.name -ne $name })
-        if($remaining.Count -eq $items.Count){[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_MISSING');exit 1}
+        if($remaining.Count -eq $items.Count){[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_MISSING name='+$name+' available='+(@($items|ForEach-Object{$_.name}) -join ','));exit 1}
         [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($remaining) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
     }
     'stop' {
