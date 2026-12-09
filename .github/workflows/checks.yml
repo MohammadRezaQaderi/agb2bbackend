@@ -2,11 +2,15 @@ name: Checks
 
 on:
   push:
+    branches: [develop]
   pull_request:
+    branches: [develop]
 
 jobs:
   python:
     runs-on: ubuntu-latest
+    environment:
+      name: private-report-templates
     permissions:
       contents: read
     steps:
@@ -19,6 +23,7 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
       - name: Download private report-template release asset
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ secrets.REPORT_TEMPLATE_READ_TOKEN }}
           REPORT_TEMPLATE_SOURCE_REPOSITORY: ${{ vars.REPORT_TEMPLATE_SOURCE_REPOSITORY }}

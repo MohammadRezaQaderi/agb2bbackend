@@ -509,42 +509,37 @@ No account may be selected, merged, or deleted based on phone lookup alone.
 ## Report template CI assets
 
 Required report DOCX templates are ignored by Git (`*.docx`) and this repository
-has no CI provisioning step or authorized asset registry. The original
-templates exist in the local private `report_templates` directory; they are the
-source used by local rendering checks and Report 1 embeds 360 by 1050 media.
-The supplied rebuild ZIP does not contain report assets. The original local
-inventory contains 49 DOCX files. Their relative paths and SHA-256 digests are
-recorded in [`scripts/private_report_template_manifest.json`](../../scripts/private_report_template_manifest.json).
-The full suite passed against that local inventory: 654 passed, 5 skipped.
+contains the original 49 approved report files used by local rendering checks.
+Their exact relative paths and SHA-256 digests are in
+[`scripts/private_report_template_manifest.json`](../../scripts/private_report_template_manifest.json).
+The consolidated commit's full offline checks passed against these files:
+**660 passed, 5 skipped**.
 
-CI now has a guarded provisioning step for a versioned asset in a separate
-private GitHub release repository. It downloads the fixed asset name
-`agb2b-report-templates.zip` with a read-only token, suppresses download output,
-checks the configured archive SHA-256 and every manifest file SHA-256, rejects
-extra/missing/unsafe entries, and stages files with owner-only permissions in
-the ephemeral runner workspace. The workflow does not cache or upload the
-private files. The provisioning tests exercise valid content, archive and
-member checksum failures, inventory/path rejection, cleanup, and refusal to
-overwrite an existing destination.
+The exact archive is published in the owner-controlled private repository
+[`agb2b-private-assets`](https://github.com/MohammadRezaQaderi/agb2b-private-assets),
+release [`report-templates-v1.0.0`](https://github.com/MohammadRezaQaderi/agb2b-private-assets/releases/tag/report-templates-v1.0.0).
+GitHub reports the release as immutable. Its `agb2b-report-templates.zip`
+archive SHA-256 is
+`2f78ffda101b1a7686bb59d54216247c343621587cd1bea8bdccdbc27d27455f`.
+The three `agb2bbackend` repository variables are configured with that source,
+tag, and digest.
 
-Owner setup required before GitHub's full-suite check can pass:
+The full-suite Python job uses the `private-report-templates` environment,
+which requires review by `MohammadRezaQaderi`; only same-repository PRs may
+download the asset. GitHub does not pass secrets to fork-triggered workflows.
+The read token is scoped to the download step. Download output is suppressed,
+pytest tracebacks and captured output are disabled in CI to avoid document
+content in logs, and the workflow does not cache or upload the private files.
+The provisioning script verifies the archive digest and every file digest,
+rejects extra/missing/unsafe entries, and stages them with owner-only
+permissions on the ephemeral runner. Provisioning regressions cover integrity
+failures, unexpected inventory, cleanup, and overwrite refusal.
 
-1. In an owner-controlled private repository, create an immutable release tag
-   and add `agb2b-report-templates.zip`. The ZIP root must contain exactly the
-   49 paths in the committed checksum manifest, with no wrapper directory or
-   other files. Build it from the authorized templates; do not use synthetic
-   documents.
-2. Set repository variables `REPORT_TEMPLATE_SOURCE_REPOSITORY` (for example,
-   `ORG/private-report-assets`), `REPORT_TEMPLATE_RELEASE_TAG` (the immutable
-   tag), and `REPORT_TEMPLATE_ARCHIVE_SHA256` (the SHA-256 of that exact ZIP).
-3. Add repository secret `REPORT_TEMPLATE_READ_TOKEN`, a fine-grained token
-   limited to read-only Contents access on that private asset repository.
-   Rotate it under the owner's normal credential policy.
-4. Rerun PR #24 checks. The workflow fails with a configuration message when
-   any setting is absent; it does not skip template tests. Never place the
-   templates in this repository, a public release, or an unrestricted Actions
-   artifact.
-
-Codex did not upload the templates or create an external asset repository.
-The release and token setup require owner action. Keep the report templates
-outside Git and do not weaken the asset-dependent tests.
+The remaining owner action is to create a fine-grained personal access token
+with read-only **Contents** permission on only `agb2b-private-assets`, then add
+it as the **environment secret** `REPORT_TEMPLATE_READ_TOKEN` under
+`agb2bbackend` → Settings → Environments → `private-report-templates`.
+Do not paste the token into chat or put it in a repository-level secret. After
+adding it, approve the environment deployment for the reviewed PR run and
+confirm the full-check Python job passes. No report assets belong in this
+repository, public storage, or unrestricted workflow artifacts.
