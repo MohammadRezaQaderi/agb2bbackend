@@ -226,8 +226,12 @@ def private_policy_for(plan, manifest=None):
     policy["approved_inventory_fingerprints"] = approval_policy_fingerprints(plan)
     policy["capacity_collisions"] = {
         item["decision_key"]: {
-            "source": {key: item["source"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")},
-            "target": {key: item["target"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")},
+            "source": {
+                key: item["source"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")
+            },
+            "target": {
+                key: item["target"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")
+            },
             "preserve_source_entitlement": True,
         }
         for item in plan["capacity_collisions"]
@@ -586,8 +590,24 @@ def test_private_policy_preserves_capacity_entitlements_and_stops_on_changed_bal
     snapshot = make_snapshot()
     snapshot["capacity_rows"].extend(
         [
-            {"capacity_package_id": 70001, "capacity_id": 700, "user_id": 6740, "package_name": "AG", "allowed": 1, "used": 0, "total_allowed": 1},
-            {"capacity_package_id": 70002, "capacity_id": 701, "user_id": 6739, "package_name": "AG", "allowed": 3, "used": 2, "total_allowed": 5},
+            {
+                "capacity_package_id": 70001,
+                "capacity_id": 700,
+                "user_id": 6740,
+                "package_name": "AG",
+                "allowed": 1,
+                "used": 0,
+                "total_allowed": 1,
+            },
+            {
+                "capacity_package_id": 70002,
+                "capacity_id": 701,
+                "user_id": 6739,
+                "package_name": "AG",
+                "allowed": 3,
+                "used": 2,
+                "total_allowed": 5,
+            },
         ]
     )
     plan = build_preview(snapshot, {11984: "09123456001", 12554: "09123456002"})

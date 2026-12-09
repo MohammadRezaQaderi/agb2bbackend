@@ -185,7 +185,9 @@ def test_final_copy_runner_orders_approval_before_grants_and_verifies_completion
         state.add(rebuild_database.ACCOUNT_RECONCILIATION)
         return True
 
-    def continue_work(_args, _conn, *, grants_already_applied=False, partial_grant_resume=False, partial_grant_validated=False):
+    def continue_work(
+        _args, _conn, *, grants_already_applied=False, partial_grant_resume=False, partial_grant_validated=False
+    ):
         calls.append(("continue", grants_already_applied))
         state.update(rebuild_database.expected_migration_markers())
 
@@ -258,7 +260,12 @@ def test_final_copy_resume_after_grants_does_not_repeat_grants_and_completed_rer
     monkeypatch.setattr(
         rebuild_database,
         "continue_after_account_reconciliation",
-        lambda _args, _conn, *, grants_already_applied=False, partial_grant_resume=False, partial_grant_validated=False: calls.append(("continue", grants_already_applied))
+        lambda _args,
+        _conn,
+        *,
+        grants_already_applied=False,
+        partial_grant_resume=False,
+        partial_grant_validated=False: calls.append(("continue", grants_already_applied))
         or state.update(rebuild_database.expected_migration_markers()),
     )
     scripts = []
