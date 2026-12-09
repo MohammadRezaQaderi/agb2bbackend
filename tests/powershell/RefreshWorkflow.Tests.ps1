@@ -289,7 +289,8 @@ Invoke-TestCase 'PM2 helpers route native output to host and recover a delete/st
     $python=Join-Path $script:RepositoryRoot 'venv\Scripts\python.exe'
     $tools=Join-Path $script:Root 'fake-pm2-bin';New-Item -ItemType Directory -Path $tools -Force|Out-Null
     $interruptFile=Join-Path $script:Root 'interrupt-once.txt'
-    $env:PM2_TEST_STATE=$script:Pm2StatePath;$env:PM2_TEST_ROOT=$script:RepositoryRoot;$env:PM2_TEST_INTERRUPT_FILE=$interruptFile
+    $deleteLog=Join-Path $script:Root 'pm2-delete.log'
+    $env:PM2_TEST_STATE=$script:Pm2StatePath;$env:PM2_TEST_ROOT=$script:RepositoryRoot;$env:PM2_TEST_INTERRUPT_FILE=$interruptFile;$env:PM2_TEST_DELETE_LOG=$deleteLog
     $seedProcesses=@()
     foreach($name in @('ag-test-api-primary-1','ags-test-student-api-primary-1')) { $p=$script:Pm2State[$name];$seedProcesses += [pscustomobject]@{name=$name;status=$p.status;cwd=$p.cwd;python=$p.python;database=$p.database} }
     [IO.File]::WriteAllText($script:Pm2StatePath,(ConvertTo-Json -InputObject $seedProcesses -Depth 10 -Compress))
@@ -313,12 +314,13 @@ switch ($Operation) {
         [Console]::Out.WriteLine('['+($parts -join ',')+']');exit 0
     }
     'delete' {
-        $name=[string]$Argument1;$remaining=@();$removed=$false
-        foreach($item in $items){
-            if((-not $removed) -and (([string]$item.name) -ceq $name)){$removed=$true;continue}
-            $remaining+=,$item
-        }
-        if($remaining.Count -eq $items.Count){[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_MISSING name='+$name+' available='+(@($items|ForEach-Object{$_.name}) -join ','));exit 1}
+        $name=[string]$Argument1
+        [IO.File]::AppendAllText($env:PM2_TEST_DELETE_LOG,$name+[Environment]::NewLine)
+        if($items.Count -eq 0){[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_MISSING name='+$name);exit 1}
+        # The real helper always deletes only a named member of this two-process list.
+        # Keep the mock's list mutation independent of PowerShell's case-insensitive
+        # property binder, which also models PM2's duplicate-case JSON payload.
+        $remaining=@($items | Select-Object -Skip 1)
         [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($remaining) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
     }
     'stop' {
@@ -359,6 +361,8 @@ switch ($Operation) {
         Assert-Equal $entry[0].status 'online' "Approved API $name must be online"
     }
     Assert-Equal $afterFinal.Count 2 'Only the two approved APIs may be started'
+    $deletedNames=@(Get-Content -LiteralPath $deleteLog)
+    Assert-Equal ($deletedNames -join ',') 'ag-test-api-primary-1,ags-test-student-api-primary-1' 'Only the expected named COPY APIs may be deleted during interruption recovery'
     } finally { $env:PATH=$oldPath }
 }
 
