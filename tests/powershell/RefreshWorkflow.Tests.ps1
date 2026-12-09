@@ -294,7 +294,13 @@ Invoke-TestCase 'PM2 helpers route native output to host and recover a delete/st
     foreach($name in @('ag-test-api-primary-1','ags-test-student-api-primary-1')) { $p=$script:Pm2State[$name];$seedProcesses += [pscustomobject]@{name=$name;status=$p.status;cwd=$p.cwd;python=$p.python;database=$p.database} }
     [IO.File]::WriteAllText($script:Pm2StatePath,(ConvertTo-Json -InputObject $seedProcesses -Depth 10 -Compress))
     $mockSource=@'
-param([Parameter(Position=0)][string]$Operation,[Parameter(ValueFromRemainingArguments=$true)][string[]]$Arguments)
+param(
+    [Parameter(Position=0)][string]$Operation,
+    [Parameter(Position=1)][string]$Argument1,
+    [Parameter(Position=2)][string]$Argument2,
+    [Parameter(Position=3)][string]$Argument3,
+    [Parameter(Position=4)][string]$Argument4
+)
 $statePath=$env:PM2_TEST_STATE
 $items=@(Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json)
 switch ($Operation) {
@@ -307,17 +313,19 @@ switch ($Operation) {
         [Console]::Out.WriteLine('['+($parts -join ',')+']');exit 0
     }
     'delete' {
-        $name=$Arguments[0];$remaining=@($items | Where-Object { $_.name -ne $name })
+        $name=$Argument1
+        $remaining=New-Object 'System.Collections.Generic.List[object]'
+        foreach($item in $items){if([string]$item.name -ine $name){$remaining.Add($item)}}
         if($remaining.Count -eq $items.Count){[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_MISSING name='+$name+' available='+(@($items|ForEach-Object{$_.name}) -join ','));exit 1}
         [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($remaining) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
     }
     'stop' {
-        $name=$Arguments[0];$item=@($items|Where-Object{$_.name -eq $name})
+        $name=$Argument1;$item=@($items|Where-Object{[string]$_.name -ieq $name})
         if($item.Count -ne 1){exit 1};$item[0].status='stopped'
         [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($items) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_STOP_OUTPUT');exit 0
     }
     'start' {
-        $name=$Arguments[[Array]::IndexOf($Arguments,'--only')+1]
+        $name=$Argument3
         if(Test-Path $env:PM2_TEST_INTERRUPT_FILE){Remove-Item $env:PM2_TEST_INTERRUPT_FILE -Force;[Console]::Out.WriteLine('SIMULATED_PM2_START_INTERRUPTED');exit 19}
         $items=@($items|Where-Object{$_.name -ne $name})
         $items += [pscustomobject]@{name=$name;status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
