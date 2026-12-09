@@ -290,7 +290,9 @@ Invoke-TestCase 'PM2 helpers route native output to host and recover a delete/st
     $tools=Join-Path $script:Root 'fake-pm2-bin';New-Item -ItemType Directory -Path $tools -Force|Out-Null
     $interruptFile=Join-Path $script:Root 'interrupt-once.txt'
     $env:PM2_TEST_STATE=$script:Pm2StatePath;$env:PM2_TEST_ROOT=$script:RepositoryRoot;$env:PM2_TEST_INTERRUPT_FILE=$interruptFile
-    [IO.File]::WriteAllText($script:Pm2StatePath,(@($script:Pm2State.GetEnumerator()|ForEach-Object { [pscustomobject]@{name=$_.Key;status=$_.Value.status;cwd=$_.Value.cwd;python=$_.Value.python;database=$_.Value.database} })|ConvertTo-Json -Depth 10 -Compress))
+    $seedProcesses=@()
+    foreach($name in @('ag-test-api-primary-1','ags-test-student-api-primary-1')) { $p=$script:Pm2State[$name];$seedProcesses += [pscustomobject]@{name=$name;status=$p.status;cwd=$p.cwd;python=$p.python;database=$p.database} }
+    [IO.File]::WriteAllText($script:Pm2StatePath,(ConvertTo-Json -InputObject $seedProcesses -Depth 10 -Compress))
     $mockSource=@'
 param([Parameter(Position=0)][string]$Operation,[Parameter(ValueFromRemainingArguments=$true)][string[]]$Arguments)
 $statePath=$env:PM2_TEST_STATE
@@ -307,19 +309,19 @@ switch ($Operation) {
     'delete' {
         $name=$Arguments[0];$remaining=@($items | Where-Object { $_.name -ne $name })
         if($remaining.Count -eq $items.Count){[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_MISSING');exit 1}
-        [IO.File]::WriteAllText($statePath,(@($remaining)|ConvertTo-Json -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
+        [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($remaining) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
     }
     'stop' {
         $name=$Arguments[0];$item=@($items|Where-Object{$_.name -eq $name})
         if($item.Count -ne 1){exit 1};$item[0].status='stopped'
-        [IO.File]::WriteAllText($statePath,(@($items)|ConvertTo-Json -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_STOP_OUTPUT');exit 0
+        [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($items) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_STOP_OUTPUT');exit 0
     }
     'start' {
         $name=$Arguments[[Array]::IndexOf($Arguments,'--only')+1]
         if(Test-Path $env:PM2_TEST_INTERRUPT_FILE){Remove-Item $env:PM2_TEST_INTERRUPT_FILE -Force;[Console]::Out.WriteLine('SIMULATED_PM2_START_INTERRUPTED');exit 19}
         $items=@($items|Where-Object{$_.name -ne $name})
         $items += [pscustomobject]@{name=$name;status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
-        [IO.File]::WriteAllText($statePath,(@($items)|ConvertTo-Json -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_START_OUTPUT');exit 0
+        [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($items) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_START_OUTPUT');exit 0
     }
     default { exit 1 }
 }
