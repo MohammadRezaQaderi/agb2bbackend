@@ -403,6 +403,13 @@ function Assert-Pm2Status([string]$ExpectedStatus, [string]$Python, [string]$Roo
     }
 }
 
+function Invoke-Pm2Native([string[]]$Arguments) {
+    $output = @(& pm2 @Arguments 2>$null)
+    $exitCode = [int]$LASTEXITCODE
+    foreach ($line in $output) { Write-Host $line }
+    return $exitCode
+}
+
 function Invoke-TargetedPm2([string]$Action, [string]$Python, [string]$Root) {
     if ($Action -notin @('stop', 'start-fresh')) { throw 'Unsupported targeted PM2 action.' }
     $env:PYTHON_PATH = $Python
@@ -413,18 +420,18 @@ function Invoke-TargetedPm2([string]$Action, [string]$Python, [string]$Root) {
     foreach ($name in $AllowedApiNames) {
         if ($Action -eq 'start-fresh') {
             if ($states.PSObject.Properties.Name -contains $name) {
-                & pm2 delete $name 2>$null | Out-Host
-                if ($LASTEXITCODE -ne 0) { throw 'PM2 could not remove an existing approved COPY API before ecosystem startup.' }
+                $pm2ExitCode = Invoke-Pm2Native @('delete', $name)
+                if ($pm2ExitCode -ne 0) { throw 'PM2 could not remove an existing approved COPY API before ecosystem startup.' }
             }
             Push-Location $Root
             try {
-                & pm2 start (Join-Path $Root 'deployment\ecosystem.config.js') --only $name --update-env 2>$null | Out-Host
-                if ($LASTEXITCODE -ne 0) { throw 'Ecosystem-based targeted COPY API startup failed.' }
+                $pm2ExitCode = Invoke-Pm2Native @('start', (Join-Path $Root 'deployment\ecosystem.config.js'), '--only', $name, '--update-env')
+                if ($pm2ExitCode -ne 0) { throw 'Ecosystem-based targeted COPY API startup failed.' }
             } finally { Pop-Location }
         } else {
             if (($states.PSObject.Properties.Name -contains $name) -and [string]$states.$name -ne 'stopped') {
-                & pm2 stop $name 2>$null | Out-Host
-                if ($LASTEXITCODE -ne 0) { throw "PM2 failed the targeted $Action action for an approved COPY API." }
+                $pm2ExitCode = Invoke-Pm2Native @('stop', $name)
+                if ($pm2ExitCode -ne 0) { throw "PM2 failed the targeted $Action action for an approved COPY API." }
             }
         }
     }
@@ -446,8 +453,8 @@ function Stop-TargetedApisBestEffort([string]$Python, [string]$Root) {
         $stopped = $false
         for ($attempt = 0; $attempt -lt 3; $attempt++) {
             try {
-                & pm2 stop $name 2>$null | Out-Host
-                if ($LASTEXITCODE -eq 0) { $stopped = $true; break }
+                $pm2ExitCode = Invoke-Pm2Native @('stop', $name)
+                if ($pm2ExitCode -eq 0) { $stopped = $true; break }
             } catch { }
             Start-Sleep -Seconds 1
         }
