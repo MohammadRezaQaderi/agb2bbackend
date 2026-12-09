@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from helper.db import rebuild_database
+from helper.db.refresh_safety import validate_move_plan, validate_refresh_policy
+from helper.db.rebuild_guards import database_generation, verify_rebuild_connection
+
+
+class GenerationCursor:
+    def __init__(self, *, restore_id=1, backup_guid='backup-a', database_guid='db-a', file_path='D:/copy.mdf'):
+        self.restore_id = restore_id
+        self.backup_guid = backup_guid
+        self.database_guid = database_guid
+        self.file_path = file_path
+        self.row = None
+
+    def execute(self, query):
+        if 'SERVERPROPERTY' in query:
+            self.row = ('SQL-COPY', 'AGB2B_COPY', datetime(2026, 12, 9), self.database_guid)
+        elif 'sys.master_files' in query:
+            self.rows = [(1, 'ROWS', self.file_path)]
+        elif 'restorehistory' in query:
+            self.row = (self.restore_id, datetime(2026, 12, 9), 'D', self.backup_guid, 'AGB2B_COPY')
+        return self
+
+    def fetchone(self):
+        return self.row
+
+    def fetchall(self):
+        return self.rows
+
+
+class GenerationConnection:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+    def cursor(self):
+        return GenerationCursor(**self.kwargs)
+
+
+def test_database_generation_changes_when_a_second_restore_replaces_copy():
+    first = database_generation(GenerationConnection())
+    second = database_generation(GenerationConnection(restore_id=2, backup_guid='backup-b'))
+    assert first != second
+
+
+def test_guard_rejects_generation_drift_after_external_restore(monkeypatch):
+    connection = GenerationConnection()
+    monkeypatch.setenv('AG_REBUILD_EXPECTED_DATABASE', 'AGB2B_COPY')
+    monkeypatch.setenv('AG_REBUILD_EXPECTED_SERVER', 'sql-copy')
+    monkeypatch.setenv('AG_DB_DATABASE', 'AGB2B_COPY')
+    monkeypatch.setenv('AG_FINAL_COPY_MODE', '1')
+    monkeypatch.setenv('AG_REBUILD_EXPECTED_GENERATION', database_generation(connection))
+    verify_rebuild_connection(connection)
+    monkeypatch.setenv('AG_REBUILD_EXPECTED_GENERATION', '0' * 64)
+    with pytest.raises(RuntimeError, match='generation or restore history changed'):
+        verify_rebuild_connection(connection)
+
+
+def test_verification_retry_is_bounded_and_only_for_transient_sql_states(monkeypatch):
+    attempts = []
+
+    class TransientError(Exception):
+        pass
+
+    def connect(_server):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise TransientError("08001", "temporary connection failure")
+        return object()
+
+    monkeypatch.setattr(rebuild_database, "connect", connect)
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+    assert rebuild_database.connect_for_verification("sql-copy", attempts=3) is not None
+    assert len(attempts) == 3
+
+    attempts.clear()
+
+    def permanent(_server):
+        attempts.append(1)
+        raise RuntimeError("database generation changed")
+
+    monkeypatch.setattr(rebuild_database, "connect", permanent)
+    with pytest.raises(RuntimeError, match="generation changed"):
+        rebuild_database.connect_for_verification("sql-copy", attempts=3)
+    assert len(attempts) == 1
+
+
+def test_restore_mapping_rejects_source_and_unrelated_paths(tmp_path):
+    source = tmp_path / 'production.mdf'
+    target = tmp_path / 'copy.mdf'
+    target.touch()
+    assert validate_move_plan([source], [target], [None])
+    with pytest.raises(ValueError, match='overlap source'):
+        validate_move_plan([source], [source], ['AGB2B_COPY'])
+    with pytest.raises(ValueError, match='unrelated database'):
+        validate_move_plan([source], [target], ['OtherDb'])
+    with pytest.raises(ValueError, match='Only AGB2B_COPY'):
+        validate_move_plan([source], [target], [None], destination_database='AGB2B')
+
+
+def test_refresh_policy_fails_closed_for_wrong_database_pair():
+    policy = {'source_database': 'AGB2B', 'destination_database': 'AGB2B'}
+    with pytest.raises(ValueError, match='only AGB2B as source'):
+        validate_refresh_policy(policy, {}, configured_server='sql-copy', mellat_enabled=False)
+
+
+def test_committed_purchase_schema_is_verified_without_reexecuting_ddl(monkeypatch):
+    connection = SimpleNamespace(cursor=lambda: object())
+    calls = []
+    monkeypatch.setattr(rebuild_database, 'markers', lambda _cursor: {rebuild_database.PRODUCT, rebuild_database.PAYMENT})
+    monkeypatch.setattr(rebuild_database, 'verify_product_schema', lambda _cursor: calls.append('product-verify'))
+    monkeypatch.setattr(rebuild_database, 'purchase_schema_diagnostics', lambda *_args: [])
+    monkeypatch.setattr(rebuild_database, 'scalar', lambda *_args: 0)
+    monkeypatch.setattr(rebuild_database, 'purchase_schema', lambda _conn: calls.append('purchase-ddl'))
+    monkeypatch.setattr(rebuild_database, 'ensure_product_schema', lambda _conn: calls.append('product-ddl'))
+    rebuild_database.ensure_remaining_application_schema(connection)
+    assert calls == ['product-verify']
+
+
+def test_committed_purchase_marker_with_drift_stops_without_ddl(monkeypatch):
+    connection = SimpleNamespace(cursor=lambda: object())
+    calls = []
+    monkeypatch.setattr(rebuild_database, 'markers', lambda _cursor: {rebuild_database.PRODUCT, rebuild_database.PAYMENT})
+    monkeypatch.setattr(rebuild_database, 'verify_product_schema', lambda _cursor: None)
+    monkeypatch.setattr(rebuild_database, 'purchase_schema_diagnostics', lambda *_args: ['one catalog mismatch'])
+    monkeypatch.setattr(rebuild_database, 'scalar', lambda *_args: 0)
+    monkeypatch.setattr(rebuild_database, 'purchase_schema', lambda _conn: calls.append('ddl'))
+    with pytest.raises(RuntimeError, match='schema drift'):
+        rebuild_database.ensure_remaining_application_schema(connection)
+    assert calls == []
+
+
+def test_only_one_committed_grant_checkpoint_resumes_through_missing_stage(monkeypatch, tmp_path):
+    monkeypatch.setattr(rebuild_database, 'TARGET', 'AGB2B_COPY')
+    monkeypatch.setenv('AG_REBUILD_EXPECTED_GENERATION', 'a' * 64)
+    args = SimpleNamespace(
+        runtime_manifest=str(tmp_path / 'runtime.json'),
+        preview_file=str(tmp_path / 'preview.json'),
+        approval_template=str(tmp_path / 'approval.json'),
+        approval_policy=str(tmp_path / 'policy.json'),
+        expected_server='sql-copy',
+        legacy_rehearsal_compatibility=True,
+        confirm_offline_and_verified_backup=True,
+    )
+    for path in (args.runtime_manifest, args.approval_policy):
+        Path(path).write_text('{}', encoding='utf-8')
+    state = rebuild_database.pre_grant_checkpoint_markers() | {rebuild_database.GRANTS[0]}
+    conn = SimpleNamespace(cursor=lambda: object(), close=lambda: None)
+    calls = []
+    monkeypatch.setattr(rebuild_database, 'markers', lambda _cursor: set(state))
+    monkeypatch.setattr(rebuild_database, 'connect', lambda _server: conn)
+    monkeypatch.setattr(rebuild_database, '_account_approval_ready', lambda *_args: pytest.fail('must not reconcile again'))
+    monkeypatch.setattr(rebuild_database, 'diagnose_partial_grant_checkpoint', lambda _conn: calls.append('validate-committed-grant'))
+    monkeypatch.setattr(rebuild_database, 'quiz_plan', lambda _cur: (calls.append('quiz-plan') or (3, 5, 0, 0)))
+    monkeypatch.setattr(rebuild_database, 'verify', lambda *_args, **_kwargs: calls.append('final-verify'))
+    def resume(_args, _conn, *, grants_already_applied=False, partial_grant_resume=False, partial_grant_validated=False):
+        assert partial_grant_validated is partial_grant_resume
+        calls.append(('resume', grants_already_applied, partial_grant_resume))
+        state.update(rebuild_database.expected_migration_markers())
+
+    monkeypatch.setattr(rebuild_database, 'continue_after_account_reconciliation', resume)
+    scripts = []
+    monkeypatch.setattr(rebuild_database, 'run_script', lambda _server, name, *args: scripts.append(name))
+    rebuild_database.run_final_copy(args, conn)
+    assert calls == [
+        'validate-committed-grant', 'quiz-plan', ('resume', False, True), 'quiz-plan', 'final-verify'
+    ]
+    assert scripts.count('migrate_quiz_answers.py') == 1
+    assert 'live_migration.py' not in scripts
+
+
+def _partial_grant_capacity_snapshots():
+    created = datetime(2026, 12, 1)
+    edited = datetime(2026, 12, 2)
+    roles = [(101, 'ins'), (202, 'sch')]
+    parents = [(11, 101, created, created), (22, 202, created, created)]
+    packages = []
+    current_packages = []
+    audit = []
+    for user_id, capacity_id in ((101, 11), (202, 22)):
+        for offset, package in enumerate(rebuild_database.PSY):
+            package_id = user_id * 100 + offset
+            before = (package_id, capacity_id, user_id, package, 0, 0, 0, created, created)
+            packages.append(before)
+            if user_id == 101:
+                current_packages.append((package_id, capacity_id, user_id, package, 1, 0, 1, created, edited))
+                audit.append((package_id + 100000, user_id, capacity_id, package_id, package, 1, 0, 1, edited, edited))
+            else:
+                current_packages.append(before)
+    return (
+        {'capacity': parents, 'packages': packages, 'audit': [], 'archives': []},
+        {'capacity': parents, 'packages': current_packages, 'audit': audit, 'archives': []},
+        roles,
+    )
+
+
+def test_partial_grant_delta_accepts_only_committed_ins_ocon_family():
+    baseline, current, roles = _partial_grant_capacity_snapshots()
+    result = rebuild_database.validate_post_grant_capacity_delta(
+        baseline, current, roles, granted_user_ids={101}
+    )
+    assert result['grant_packages'] == len(rebuild_database.PSY)
+    assert result['new_grant_audit_rows'] == len(rebuild_database.PSY)
+
+
+def test_partial_grant_delta_rejects_ungranted_role_balance_drift():
+    baseline, current, roles = _partial_grant_capacity_snapshots()
+    row = list(current['packages'][len(rebuild_database.PSY)])
+    row[4] = 1
+    row[6] = 1
+    current['packages'][len(rebuild_database.PSY)] = tuple(row)
+    with pytest.raises(RuntimeError, match='Unexpected package insertion or deletion|Unrelated capacity package changed'):
+        rebuild_database.validate_post_grant_capacity_delta(
+            baseline, current, roles, granted_user_ids={101}
+        )

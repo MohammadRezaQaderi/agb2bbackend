@@ -278,7 +278,7 @@ def target_counts(cur):
     )
 
 
-def verify_existing(cur, rows, batch_size):
+def verify_existing(cur, rows, batch_size, conn=None):
     batch = []
     verified_attempts = verified_answers = 0
     next_progress = 1000
@@ -287,12 +287,18 @@ def verify_existing(cur, rows, batch_size):
         nonlocal verified_attempts, verified_answers, next_progress
         if not batch:
             return
+        if conn is not None:
+            from helper.db.rebuild_guards import verify_rebuild_connection
+
+            verify_rebuild_connection(conn)
         cur.execute(VERIFY_BATCH_SQL, *payload(batch))
         while cur.nextset():
             pass
         verified_attempts += len(batch)
         verified_answers += sum(len(group[2]) for group in batch)
         batch.clear()
+        if conn is not None:
+            verify_rebuild_connection(conn)
         while verified_attempts >= next_progress:
             print(
                 f"VERIFY_PROGRESS attempts={next_progress} answers={verified_answers}",
@@ -380,7 +386,7 @@ def run(args):
         if args.verify_only:
             if before != (attempts, questions):
                 raise RuntimeError("Completed quiz target counts differ from the legacy source.")
-            integrity = verify_existing(cur, rows, args.batch_size)
+            integrity = verify_existing(cur, rows, args.batch_size, conn)
             if integrity != (attempts, questions):
                 raise RuntimeError("Quiz target integrity scan was incomplete.")
             print(f"VERIFY_ONLY_PASS attempts={integrity[0]} answers={integrity[1]}; no writes", flush=True)
@@ -397,6 +403,9 @@ def run(args):
             while cur.nextset():
                 pass
             conn.commit()
+            from helper.db.rebuild_guards import verify_rebuild_connection
+
+            verify_rebuild_connection(conn)
             done_a += len(batch)
             done_q += sum(len(g[2]) for g in batch)
             batch.clear()

@@ -109,3 +109,13 @@ The HTTP metrics middleware skips metrics endpoints. Action requests use
 The optional monitoring Compose stack needs `GRAFANA_ADMIN_PASSWORD` in its
 environment. Check `monitoring/prometheus.yml` scrape targets before starting
 it; they are configured for a remote host, not the local PM2 ports.
+
+## Production snapshot refresh to `AGB2B_COPY`
+
+Use the single guarded PowerShell workflow described in [DATABASE_REFRESH.md](DATABASE_REFRESH.md). From a repository checkout run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deployment\refresh-and-migrate.ps1 -Mode Refresh
+```
+
+After an interrupted run, pass `-Mode Resume`; it verifies the saved database generation and resumes durable migration checkpoints without restoring again. Do not issue external restores against `AGB2B_COPY` while either mode is running. Production `AGB2B` is backup-only for this workflow.

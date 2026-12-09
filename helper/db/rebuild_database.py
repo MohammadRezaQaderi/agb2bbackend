@@ -120,12 +120,33 @@ def connect(server):
             "Actual server/database does not match the explicitly authorized COPY target.",
         )
         require(database != PROTECTED_TARGET, "Production AGB2B is never a migration write target.")
+        os.environ["AG_REBUILD_EXPECTED_DATABASE"] = TARGET
+        os.environ["AG_REBUILD_EXPECTED_SERVER"] = server
+        from helper.db.rebuild_guards import verify_rebuild_connection
+
+        verify_rebuild_connection(conn)
         if TARGET == "AGB2B_COPY" and os.environ.get("AG_FINAL_COPY_MODE") == "1":
             require(snapshot_state == 1, "SNAPSHOT isolation is not fully enabled for AGB2B_COPY.")
         return conn
     except BaseException:
         conn.close()
         raise
+
+
+def connect_for_verification(server, *, attempts=3):
+    """Retry only transient transport failures; each successful retry checks generation."""
+    import time
+
+    for attempt in range(attempts):
+        try:
+            return connect(server)
+        except Exception as exc:
+            states = " ".join(str(value) for value in getattr(exc, "args", ()))
+            transient = re.search(r"\b(?:08[0-9A-Z]{3}|HYT00|HYT01)\b", states, re.I) is not None
+            if not transient or attempt + 1 == attempts:
+                raise
+            time.sleep(2**attempt)
+    raise RuntimeError("Verification connection retry loop ended unexpectedly.")
 
 
 def scalar(cur, sql, *args):
@@ -230,7 +251,7 @@ def run_quiz_backfill(server, cur, counts):
 
 
 def run_script(server, name, *args):
-    with_connection = connect(server)
+    with_connection = connect_for_verification(server)
     with_connection.close()
     child_env = os.environ.copy()
     child_env.update(
@@ -248,6 +269,10 @@ def run_script(server, name, *args):
     else:
         command = [sys.executable, "-u", str(DB_DIR / name), *args]
     subprocess.run(command, cwd=ROOT, env=child_env, check=True)
+    # A privileged external restore can bypass application locks. Recheck the
+    # recorded generation immediately after each isolated stage.
+    verified = connect_for_verification(server)
+    verified.close()
     print(f"STAGE_PASS child={name}", flush=True)
 
 
@@ -257,11 +282,12 @@ def _validate_final_copy_artifact_paths(args):
     require(args.runtime_manifest is not None, "Final-copy workflow requires the private runtime manifest path.")
     require(args.preview_file is not None, "Final-copy workflow requires a private preview output path.")
     require(args.approval_template is not None, "Final-copy workflow requires a private approval-template path.")
-    paths = [Path(value).resolve() for value in (args.runtime_manifest, args.preview_file, args.approval_template)]
+    require(args.approval_policy is not None, "Final-copy workflow requires a private approved decision policy.")
+    paths = [Path(value).resolve() for value in (args.runtime_manifest, args.preview_file, args.approval_template, args.approval_policy)]
     require(all(path.is_absolute() for path in paths), "All final-copy manifest and preview paths must be absolute.")
     require(all(ROOT not in path.parents for path in paths), "Private final-copy artifacts must be outside the repository.")
-    require(len(set(paths)) == len(paths), "Runtime manifest, preview, and approval template must be separate files.")
-    require(paths[0].is_file(), "The private runtime manifest containing verified phone corrections is missing.")
+    require(len(set(paths)) == len(paths), "Private policy, runtime manifest, preview, and approval must be separate files.")
+    require(paths[3].is_file(), "The private approved migration policy file is missing.")
     return paths
 
 
@@ -270,10 +296,16 @@ def _set_quiz_count_arguments(args, counts):
 
 
 def _account_approval_ready(args, conn):
-    """Regenerate the current preview and apply only a matching explicit manifest."""
+    """Bind the private reviewed decision policy to the current source preview."""
     from helper.db import account_reconciliation as account
 
-    paths = _validate_final_copy_artifact_paths(args)
+    runtime_path, preview_path, manifest_path, policy_path = _validate_final_copy_artifact_paths(args)
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    account.validate_policy_structure(policy)
+    runtime_path.parent.mkdir(parents=True, exist_ok=True)
+    runtime_path.write_bytes(account.canonical_json({"phone_corrections": policy["phone_corrections"]}) + b"\n")
+    if os.name != "nt":
+        runtime_path.chmod(0o600)
     run_script(
         args.expected_server,
         "account_reconciliation.py",
@@ -283,27 +315,31 @@ def _account_approval_ready(args, conn):
         "--expected-server",
         args.expected_server,
         "--runtime-manifest",
-        str(paths[0]),
+        str(runtime_path),
         "--preview-file",
-        str(paths[1]),
+        str(preview_path),
         "--approval-template",
-        str(paths[2]),
+        str(manifest_path),
     )
-    runtime_manifest = json.loads(paths[0].read_text(encoding="utf-8"))
-    plan = account.build_preview(account.read_snapshot(conn.cursor()), runtime_manifest.get("phone_corrections", {}))
+    plan = account.build_preview(account.read_snapshot(conn.cursor()), policy.get("phone_corrections", {}))
     require(not plan["blockers"], f"Current account preview has non-approvable blockers: {plan['blockers']}")
     try:
-        account.validate_approval_manifest(plan, runtime_manifest)
+        runtime_manifest = account.build_snapshot_bound_manifest(plan, policy)
+        runtime_path.write_bytes(account.canonical_json(runtime_manifest) + b"\n")
+        manifest_path.write_bytes(account.canonical_json(runtime_manifest) + b"\n")
+        if os.name != "nt":
+            runtime_path.chmod(0o600)
+            manifest_path.chmod(0o600)
     except account.ReconciliationError as exc:
         print(
             json.dumps(
                 {
-                    "status": "FINAL_COPY_PAUSED_FOR_CURRENT_ACCOUNT_APPROVAL",
+                    "status": "FINAL_COPY_STOPPED_FOR_PRIVATE_POLICY_REVIEW",
                     "preview_sha256": plan["preview_sha256"],
                     "blockers": len(plan["blockers"]),
-                    "preview_file": str(paths[1]),
-                    "approval_template": str(paths[2]),
-                    "action": "Review the current preview and copy the approved template fields into the private runtime manifest, then rerun this same command.",
+                    "preview_file": str(preview_path),
+                    "approval_template": str(manifest_path),
+                    "action": "Current data is outside the approved private policy. Obtain explicit owner review before rerunning.",
                     "reason": str(exc),
                     "writes_after_preparation": False,
                 },
@@ -311,7 +347,7 @@ def _account_approval_ready(args, conn):
             ),
             flush=True,
         )
-        return False
+        raise
     print("STAGE_START account_reconciliation_apply", flush=True)
     run_script(
         args.expected_server,
@@ -323,7 +359,7 @@ def _account_approval_ready(args, conn):
         "--expected-server",
         args.expected_server,
         "--runtime-manifest",
-        str(paths[0]),
+        str(runtime_path),
     )
     run_script(
         args.expected_server,
@@ -334,7 +370,7 @@ def _account_approval_ready(args, conn):
         "--expected-server",
         args.expected_server,
         "--runtime-manifest",
-        str(paths[0]),
+        str(runtime_path),
     )
     print("STAGE_PASS account_reconciliation_apply_and_independent_verify", flush=True)
     return True
@@ -398,6 +434,10 @@ def run_final_copy(args, conn):
     require(TARGET == "AGB2B_COPY", "--final-copy is exclusively authorized for AGB2B_COPY.")
     require(args.legacy_rehearsal_compatibility, "Current reviewed duplicate-phone exceptions require explicit compatibility acknowledgement.")
     require(args.confirm_offline_and_verified_backup, "Confirm the latest production COPY_ONLY backup and isolated COPY target.")
+    require(
+        bool(os.environ.get("AG_REBUILD_EXPECTED_GENERATION")),
+        "The refresh coordinator must bind this run to the restored database generation.",
+    )
     _validate_final_copy_artifact_paths(args)
     current = markers(conn.cursor())
     validate_final_copy_marker_order(current)
@@ -439,22 +479,30 @@ def run_final_copy(args, conn):
             str(paths[0]),
         )
 
-    if classify_rebuild_checkpoint(current) == "partial_grant_recovery_required":
-        diagnose_partial_grant_checkpoint(conn)
     require(ACCOUNT_RECONCILIATION in current, "Account reconciliation must commit before capacity grants.")
-    grants_already_applied = bool(current.intersection(GRANTS))
-    require(
-        not grants_already_applied or set(GRANTS) <= current,
-        "Only one PSY grant marker is present; partial-grant diagnosis stopped without replay.",
-    )
+    checkpoint = classify_rebuild_checkpoint(current)
+    partial_grant_resume = checkpoint == "partial_grant_recovery_required"
+    grants_already_applied = set(GRANTS) <= current
+    partial_grant_validated = False
+    if partial_grant_resume:
+        # Validate the committed family and full row-level delta before quiz
+        # planning performs its comparatively expensive source scan.
+        diagnose_partial_grant_checkpoint(conn)
+        partial_grant_validated = True
     counts = quiz_plan(conn.cursor())
     _set_quiz_count_arguments(args, counts)
     if grants_already_applied:
         print("CHECKPOINT_RESUME grants=already_committed; no grant migration will be rerun.", flush=True)
     else:
         print("STAGE_START dynamic_capacity_baseline_and_psy_grants", flush=True)
-    continue_after_account_reconciliation(args, conn, grants_already_applied=grants_already_applied)
-    conn = connect(args.expected_server)
+    continue_after_account_reconciliation(
+        args,
+        conn,
+        grants_already_applied=grants_already_applied,
+        partial_grant_resume=partial_grant_resume,
+        partial_grant_validated=partial_grant_validated,
+    )
+    conn = connect_for_verification(args.expected_server)
     try:
         final_markers = markers(conn.cursor())
         require(final_markers == expected_migration_markers(), "Final COPY marker inventory is not exact.")
@@ -786,6 +834,27 @@ def ensure_product_schema(conn):
         conn,
         f"BEGIN TRANSACTION; {ddl}; INSERT INTO dbo.schema_migrations(name) VALUES (N'{PRODUCT}'); COMMIT TRANSACTION;",
     )
+
+
+def ensure_remaining_application_schema(conn):
+    """Resume product/payment installation from durable migration markers."""
+    cur = conn.cursor()
+    current = markers(cur)
+    if PRODUCT in current:
+        verify_product_schema(cur)
+    else:
+        ensure_product_schema(conn)
+    current = markers(conn.cursor())
+    purchase_sql = (DB_DIR / "migrations" / "2026_12_02_purchase_orders.sql").read_text(encoding="utf-8-sig")
+    if PAYMENT in current:
+        mismatches = purchase_schema_diagnostics(conn.cursor(), purchase_sql)
+        require(not mismatches, "Committed purchase schema marker has schema drift: " + "; ".join(mismatches))
+        require(
+            all(scalar(conn.cursor(), f"SELECT COUNT_BIG(*) FROM dbo.[{table}]") == 0 for table in TABLES),
+            "New migration payment tables contain unexpected rows; stop before quiz backfill.",
+        )
+    else:
+        purchase_schema(conn)
 
 
 def balance_snapshot(cur):
@@ -2737,7 +2806,7 @@ def finalize_post_backfill(args, conn):
     finally:
         writer.close()
 
-    final_conn = connect(args.expected_server)
+    final_conn = connect_for_verification(args.expected_server)
     try:
         verify(final_conn, counts)
     except BaseException as verify_error:
@@ -2903,8 +2972,12 @@ def _baseline_datetime(value):
     return datetime.fromisoformat(value) if isinstance(value, str) else value
 
 
-def validate_post_grant_capacity_delta(baseline, current, role_rows):
-    """Prove the two grant migrations are the only changes from the durable baseline."""
+def validate_post_grant_capacity_delta(baseline, current, role_rows, *, granted_user_ids=None):
+    """Prove only the approved purchaser grants changed from the durable baseline.
+
+    ``granted_user_ids`` narrows the proof to an interrupted, single-family
+    checkpoint. With no argument, both committed migrations must be present.
+    """
     baseline_parents = [tuple(row) for row in baseline["capacity"]]
     current_parents = [tuple(row) for row in current["capacity"]]
     baseline_packages = [tuple(row) for row in baseline["packages"]]
@@ -2922,7 +2995,9 @@ def validate_post_grant_capacity_delta(baseline, current, role_rows):
         require(role in ROLES, f"Unexpected purchaser role {role!r} in post-grant comparison.")
         require(int(user_id) not in purchasers, "Duplicate purchaser identity in post-grant comparison.")
         purchasers[int(user_id)] = role
-    grant_keys = {(user_id, package) for user_id in purchasers for package in PSY}
+    approved_grantees = set(purchasers) if granted_user_ids is None else {int(value) for value in granted_user_ids}
+    require(approved_grantees <= set(purchasers), "Grant delta includes a non-purchaser identity.")
+    grant_keys = {(user_id, package) for user_id in approved_grantees for package in PSY}
 
     def keyed(rows, key_fn, label):
         result = {}
@@ -2938,7 +3013,7 @@ def validate_post_grant_capacity_delta(baseline, current, role_rows):
     require(len(before_parent_users) == len(baseline_parents), "Pre-grant capacity parents are duplicated by user.")
     current_parent_users = {int(row[1]) for row in current_parents}
     require(len(current_parent_users) == len(current_parents), "Post-grant capacity parents are duplicated by user.")
-    expected_new_parent_users = set(purchasers) - before_parent_users
+    expected_new_parent_users = approved_grantees - before_parent_users
     new_parent_rows = [row for key, row in after_parents.items() if key not in before_parents]
     require(
         {int(row[1]) for row in new_parent_rows} == expected_new_parent_users
@@ -3138,7 +3213,7 @@ def verify_post_grant_capacity_state(cur, baseline):
 
 
 def diagnose_partial_grant_checkpoint(conn):
-    """Validate the known partial-grant state read-only, then stop for operator review."""
+    """Validate the committed role-family grant and prove the other is untouched."""
     cur = conn.cursor()
     current = markers(cur)
     require(
@@ -3193,19 +3268,25 @@ def diagnose_partial_grant_checkpoint(conn):
          int(scalar(cur, "SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer"))) == (0, 0),
         "Partial-grant checkpoint has quiz destination writes.",
     )
+    baseline = verify_capacity_baseline(conn, require_live_pregrant=False)
+    current_capacity, _narrow, _full = capacity_baseline_snapshot(cur)
+    delta_inventory = validate_post_grant_capacity_delta(
+        baseline["snapshot"],
+        current_capacity,
+        role_rows,
+        granted_user_ids=selected_ids,
+    )
     report = {
-        "status": "RECOVERY_BLOCKED_PARTIAL_GRANT_REQUIRES_OPERATOR_REVIEW",
+        "status": "PARTIAL_GRANT_CHECKPOINT_VALIDATED_FOR_IDEMPOTENT_RESUME",
         "markers": sorted(current),
         "validated_grant_markers": sorted(grants_present),
         "validated_grant_inventory": grant_inventory,
+        "validated_capacity_delta": delta_inventory,
         "writes_performed": False,
-        "missing_grant_will_not_be_replayed_automatically": True,
+        "committed_grant_will_be_skipped_by_migration_markers": True,
     }
     print(json.dumps(report, sort_keys=True), flush=True)
-    raise RuntimeError(
-        "Partial-grant checkpoint validated read-only and stopped. No grant migration was rerun; "
-        "resolve the missing stage from durable pre-grant evidence before continuing."
-    )
+    return report
 
 
 def prepare_account_reconciliation(conn, server):
@@ -3285,12 +3366,39 @@ def prepare_account_reconciliation(conn, server):
         conn.close()
 
 
-def continue_after_account_reconciliation(args, conn, *, grants_already_applied=False):
+def continue_after_account_reconciliation(
+    args, conn, *, grants_already_applied=False, partial_grant_resume=False,
+    partial_grant_validated=False,
+):
     from helper.db.account_reconciliation import verify_sql_reconciliation
 
     cur = conn.cursor()
     current = markers(cur)
-    if grants_already_applied:
+    if partial_grant_resume:
+        require(
+            classify_rebuild_checkpoint(current) == "partial_grant_recovery_required",
+            "Partial-grant resume requires exactly one durable grant marker.",
+        )
+        require(ACCOUNT_RECONCILIATION in current, "Partial-grant resume lacks durable account reconciliation.")
+        verify_sql_reconciliation(cur, verify_capacity=False, verify_settings=True)
+        baseline = verify_capacity_baseline(conn, require_live_pregrant=False)
+        if not partial_grant_validated:
+            diagnose_partial_grant_checkpoint(conn)
+        snapshot = legacy_duplicate_snapshot(cur)
+        validate_post_account_inventory(
+            snapshot["phone_groups"], snapshot["setting_groups"],
+            compatibility_enabled=args.legacy_rehearsal_compatibility,
+        )
+        legacy_snapshot = snapshot
+        print("STAGE_START missing_psy_grant_only; committed grant is marker-skipped.", flush=True)
+        conn.close()
+        run_script(args.expected_server, "live_migration.py")
+        conn = connect(args.expected_server)
+        cur = conn.cursor()
+        require(set(GRANTS) <= markers(cur), "Both PSY grant markers must be committed after resume.")
+        verify_post_grant_capacity_state(cur, baseline["snapshot"])
+        grants_already_applied = True
+    elif grants_already_applied:
         require(
             set(GRANTS) <= current <= expected_migration_markers(require_complete=False),
             "Resume markers are not a supported committed post-grant stage.",
@@ -3364,8 +3472,8 @@ def continue_after_account_reconciliation(args, conn, *, grants_already_applied=
             and all(value == (0, 0) for key, value in observed.items() if key not in expected),
             "Capacity aggregate changed beyond the approved grants; stop.",
         )
-    ensure_product_schema(conn)
-    purchase_schema(conn)
+    ensure_remaining_application_schema(conn)
+    cur = conn.cursor()
     verify_fresh_schema_parity(cur)
     counts = quiz_plan(cur)
     supplied = (args.expected_attempts, args.expected_answers, args.expected_skipped, args.expected_duplicates)
@@ -3395,7 +3503,7 @@ def continue_after_account_reconciliation(args, conn, *, grants_already_applied=
 
     # Evidence is committed before the completion marker. Verify it from a new
     # guarded connection so an uncommitted transaction cannot produce a pass.
-    conn = connect(args.expected_server)
+    conn = connect_for_verification(args.expected_server)
     try:
         verify(
             conn,
@@ -3424,7 +3532,7 @@ def continue_after_account_reconciliation(args, conn, *, grants_already_applied=
         conn.close()
 
     # A fresh session resolves success, rollback, and uncertain commit outcomes.
-    final_conn = connect(args.expected_server)
+    final_conn = connect_for_verification(args.expected_server)
     try:
         verify(final_conn, counts)
     except BaseException as verify_error:
@@ -3559,6 +3667,7 @@ def main():
     parser.add_argument("--expected-server", required=True)
     parser.add_argument("--confirm-offline-and-verified-backup", action="store_true")
     parser.add_argument("--runtime-manifest", help="Private account approval and verified phone corrections JSON.")
+    parser.add_argument("--approval-policy", help="Private reusable decision policy; never commit this file.")
     parser.add_argument("--preview-file", help="Private current account preview output.")
     parser.add_argument("--approval-template", help="Private current account approval template output.")
     parser.add_argument(
@@ -3576,7 +3685,18 @@ def main():
         require(TARGET == "AGB2B_COPY", "--final-copy is exclusively authorized for AGB2B_COPY.")
         os.environ["AG_FINAL_COPY_MODE"] = "1"
     conn = connect(args.expected_server)
+    workflow_lock_conn = None
     try:
+        if args.final_copy:
+            workflow_lock_conn = connect(args.expected_server)
+            lock_status = scalar(
+                workflow_lock_conn.cursor(),
+                """DECLARE @result int;
+                   EXEC @result=sys.sp_getapplock @Resource=N'AGB2B_COPY_REFRESH_MIGRATION',
+                     @LockMode='Exclusive',@LockOwner='Session',@LockTimeout=0,@DbPrincipal='public';
+                   SELECT @result""",
+            )
+            require(int(lock_status) >= 0, "Another cooperating AGB2B_COPY migration runner holds the SQL lock.")
         cur = conn.cursor()
         current = markers(cur)
         if args.final_copy:
@@ -3683,6 +3803,15 @@ def main():
         print("ACCOUNT_RECONCILIATION_PREPARED; review the private reconciliation preview before grants.", flush=True)
         return
     finally:
+        if workflow_lock_conn is not None:
+            try:
+                workflow_lock_conn.cursor().execute(
+                    "EXEC sys.sp_releaseapplock @Resource=N'AGB2B_COPY_REFRESH_MIGRATION',"
+                    "@LockOwner='Session',@DbPrincipal='public'"
+                )
+            except Exception:
+                pass
+            workflow_lock_conn.close()
         try:
             conn.close()
         except Exception:

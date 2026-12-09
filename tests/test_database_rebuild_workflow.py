@@ -127,6 +127,10 @@ def test_final_copy_connection_requires_actual_copy_identity_and_snapshot_isolat
     monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
     monkeypatch.setenv("AG_DB_DATABASE", "AGB2B_COPY")
     monkeypatch.setenv("AG_FINAL_COPY_MODE", "1")
+    monkeypatch.setenv("AG_REBUILD_EXPECTED_DATABASE", "AGB2B_COPY")
+    monkeypatch.setenv("AG_REBUILD_EXPECTED_SERVER", "sql-copy")
+    monkeypatch.setenv("AG_REBUILD_EXPECTED_GENERATION", "a" * 64)
+    monkeypatch.setattr("helper.db.rebuild_guards.verify_rebuild_connection", lambda _conn: None)
     assert rebuild_database.connect("sql-copy")
     FakePyodbc.row = ("SQL-COPY", "AGB2B_COPY", 0)
     with pytest.raises(RuntimeError, match="SNAPSHOT isolation"):
@@ -139,8 +143,10 @@ def test_final_copy_connection_requires_actual_copy_identity_and_snapshot_isolat
 def _final_copy_args(tmp_path):
     manifest = tmp_path / "runtime.json"
     manifest.write_text("{}", encoding="utf-8")
+    (tmp_path / "policy.json").write_text("{}", encoding="utf-8")
     return SimpleNamespace(
         runtime_manifest=str(manifest),
+        approval_policy=str(tmp_path / "policy.json"),
         preview_file=str(tmp_path / "preview.json"),
         approval_template=str(tmp_path / "approval.json"),
         expected_server="sql-copy",
@@ -179,7 +185,7 @@ def test_final_copy_runner_orders_approval_before_grants_and_verifies_completion
         state.add(rebuild_database.ACCOUNT_RECONCILIATION)
         return True
 
-    def continue_work(_args, _conn, *, grants_already_applied=False):
+    def continue_work(_args, _conn, *, grants_already_applied=False, partial_grant_resume=False, partial_grant_validated=False):
         calls.append(("continue", grants_already_applied))
         state.update(rebuild_database.expected_migration_markers())
 
@@ -194,6 +200,7 @@ def test_final_copy_runner_orders_approval_before_grants_and_verifies_completion
         "run_script",
         lambda _server, name, *args: run_scripts.append((name, args)),
     )
+    monkeypatch.setenv("AG_REBUILD_EXPECTED_GENERATION", "a" * 64)
     rebuild_database.run_final_copy(_final_copy_args(tmp_path), conn)
     assert calls == ["prepare", "account_approval", ("continue", False), "verify"]
     assert run_scripts == [
@@ -216,6 +223,7 @@ def test_final_copy_runner_orders_approval_before_grants_and_verifies_completion
 
 
 def test_final_copy_pauses_before_grants_when_preview_is_not_approved(monkeypatch, tmp_path):
+    monkeypatch.setenv("AG_REBUILD_EXPECTED_GENERATION", "a" * 64)
     monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
     state = set()
     monkeypatch.setattr(rebuild_database, "markers", lambda _cur: set(state))
@@ -238,6 +246,7 @@ def test_final_copy_pauses_before_grants_when_preview_is_not_approved(monkeypatc
 def test_final_copy_resume_after_grants_does_not_repeat_grants_and_completed_rerun_is_verify_only(
     monkeypatch, tmp_path
 ):
+    monkeypatch.setenv("AG_REBUILD_EXPECTED_GENERATION", "a" * 64)
     monkeypatch.setattr(rebuild_database, "TARGET", "AGB2B_COPY")
     state = set(rebuild_database.post_grant_checkpoint_markers())
     calls = []
@@ -249,7 +258,7 @@ def test_final_copy_resume_after_grants_does_not_repeat_grants_and_completed_rer
     monkeypatch.setattr(
         rebuild_database,
         "continue_after_account_reconciliation",
-        lambda _args, _conn, *, grants_already_applied=False: calls.append(("continue", grants_already_applied))
+        lambda _args, _conn, *, grants_already_applied=False, partial_grant_resume=False, partial_grant_validated=False: calls.append(("continue", grants_already_applied))
         or state.update(rebuild_database.expected_migration_markers()),
     )
     scripts = []
@@ -1697,12 +1706,12 @@ def test_rebuild_stages_repair_and_purchase_before_batched_quiz_backfill():
             continue
         if node.func.id == "run_script" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
             stages.append(node.args[1].value)
-        elif node.func.id in {"repair_reviewed_setting", "purchase_schema"}:
+        elif node.func.id in {"repair_reviewed_setting", "ensure_remaining_application_schema"}:
             stages.append(node.func.id)
     positions = [
         stages.index("live_migration.py"),
         stages.index("repair_reviewed_setting"),
-        stages.index("purchase_schema"),
+        stages.index("ensure_remaining_application_schema"),
         stages.index("migrate_quiz_answers.py"),
     ]
     assert positions == sorted(positions)

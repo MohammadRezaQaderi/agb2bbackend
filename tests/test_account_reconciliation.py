@@ -27,12 +27,15 @@ from helper.db.account_reconciliation import (
     _start_reconciliation_transaction,
     apply_state_transactionally,
     approval_template,
+    approval_policy_fingerprints,
+    build_snapshot_bound_manifest,
     build_preview,
     sha256,
     validate_account_reconciliation_checkpoint,
     validate_approval_manifest,
     validate_capacity_decision,
     validate_phone_corrections,
+    validate_policy_structure,
     validate_reconciliation_target,
 )
 
@@ -210,6 +213,32 @@ def approved_manifest(plan):
     }
     manifest["setting_decisions"] = {key: "archive" for key in manifest["setting_decisions"]}
     return manifest
+
+
+def private_policy_for(plan, manifest=None):
+    policy = copy.deepcopy(manifest or approved_manifest(plan))
+    policy["phone_account_identity_approvals"] = plan["phone_account_identity_approvals"]
+    policy["operational_reference_inventory_sha256"] = plan["operational_reference_inventory_sha256"]
+    policy["profile_id_reference_inventory_sha256"] = plan["profile_id_reference_inventory_sha256"]
+    policy["capacity_audit_inventory_sha256"] = plan["capacity_audit_inventory_sha256"]
+    policy["approve_reviewed_setting_pair"] = True
+    policy["retirement_capacity_policy"] = "archive_remove_only_when_zero_usage_and_reviewed_inventory_matches"
+    policy["approved_inventory_fingerprints"] = approval_policy_fingerprints(plan)
+    policy["capacity_collisions"] = {
+        item["decision_key"]: {
+            "source": {key: item["source"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")},
+            "target": {key: item["target"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")},
+            "preserve_source_entitlement": True,
+        }
+        for item in plan["capacity_collisions"]
+    }
+    policy["setting_decisions"] = {
+        f"{item['loser']}:{next(row['package_name'] for row in plan['settings'] if row['setting_id'] == item['setting_id'])}:"
+        f"{next(row['quiz_id'] for row in plan['settings'] if row['setting_id'] == item['setting_id'])}": "archive"
+        for item in plan["setting_decisions_required"]
+    }
+    validate_policy_structure(policy)
+    return policy
 
 
 def test_preview_and_approval_enforce_exact_inventory_and_expected_ownership():
@@ -514,6 +543,65 @@ def test_final_copy_preview_binds_shifted_capacity_identity_values_and_dynamic_u
     } == shifted_package_ids
     assert plan["retirement_capacity_inventory_sha256"] == sha256(plan["retirement_capacity_inventory"])
     assert plan["preview_sha256"] != make_plan()["preview_sha256"]
+
+
+def test_private_policy_generates_fresh_preview_bound_approval_without_generated_capacity_ids(monkeypatch):
+    import helper.db.account_reconciliation as account
+
+    monkeypatch.setattr(account, "TARGET", "AGB2B_COPY")
+    snapshot = make_snapshot()
+    plan = build_preview(snapshot, {11984: "09123456001", 12554: "09123456002"})
+    policy = private_policy_for(plan)
+    shifted = copy.deepcopy(snapshot)
+    shifted["users"].append({"user_id": 22000, "phone": "19999999999", "role": "admin", "name": "unrelated"})
+    shifted["capacity_parents"][0]["capacity_id"] = 9001
+    for package_id, row in enumerate(shifted["capacity_rows"], start=61001):
+        row["capacity_id"] = 9001
+        row["capacity_package_id"] = package_id
+    current_plan = build_preview(shifted, policy["phone_corrections"])
+    bound = build_snapshot_bound_manifest(current_plan, policy)
+    validate_approval_manifest(current_plan, bound)
+    assert bound["preview_sha256"] == current_plan["preview_sha256"]
+    assert bound["retirement_capacity_inventory_sha256"] == current_plan["retirement_capacity_inventory_sha256"]
+
+
+def test_private_policy_stops_when_affected_profile_or_capacity_evidence_changes(monkeypatch):
+    import helper.db.account_reconciliation as account
+
+    monkeypatch.setattr(account, "TARGET", "AGB2B_COPY")
+    snapshot = make_snapshot()
+    plan = build_preview(snapshot, {11984: "09123456001", 12554: "09123456002"})
+    policy = private_policy_for(plan)
+    changed = copy.deepcopy(snapshot)
+    next(row for row in changed["profiles"]["ins"] if row["user_id"] == 6740)["name"] = "changed-profile"
+    changed_plan = build_preview(changed, policy["phone_corrections"])
+    with pytest.raises(ReconciliationError, match="inventory changed"):
+        build_snapshot_bound_manifest(changed_plan, policy)
+
+
+def test_private_policy_preserves_capacity_entitlements_and_stops_on_changed_balances(monkeypatch):
+    import helper.db.account_reconciliation as account
+
+    monkeypatch.setattr(account, "TARGET", "AGB2B_COPY")
+    snapshot = make_snapshot()
+    snapshot["capacity_rows"].extend(
+        [
+            {"capacity_package_id": 70001, "capacity_id": 700, "user_id": 6740, "package_name": "AG", "allowed": 1, "used": 0, "total_allowed": 1},
+            {"capacity_package_id": 70002, "capacity_id": 701, "user_id": 6739, "package_name": "AG", "allowed": 3, "used": 2, "total_allowed": 5},
+        ]
+    )
+    plan = build_preview(snapshot, {11984: "09123456001", 12554: "09123456002"})
+    policy = private_policy_for(plan)
+    bound = build_snapshot_bound_manifest(plan, policy)
+    decision = bound["capacity_decisions"]["6740->6739:AG"]
+    assert decision["preserve_source_entitlement"] is True
+    assert decision["resulting_allowed"] == 4
+    changed = copy.deepcopy(snapshot)
+    source = next(row for row in changed["capacity_rows"] if row["user_id"] == 6740)
+    source.update(allowed=2, total_allowed=2)
+    changed_plan = build_preview(changed, policy["phone_corrections"])
+    with pytest.raises(ReconciliationError, match="inventory changed"):
+        build_snapshot_bound_manifest(changed_plan, policy)
 
 
 @pytest.mark.parametrize(

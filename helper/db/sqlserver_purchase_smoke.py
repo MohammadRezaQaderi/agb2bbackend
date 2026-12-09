@@ -78,6 +78,9 @@ def run(expected_server):
     initial = None
     snapshots = {}
     with engine.connect() as conn:
+        from helper.db.rebuild_guards import verify_rebuild_connection
+
+        verify_rebuild_connection(conn.connection.driver_connection)
         tx = conn.begin()
         session = None
         try:
@@ -128,6 +131,9 @@ def run(expected_server):
                 tx.rollback()
             print("ROLLBACK_FINISHED", flush=True)
     with engine.connect() as conn:
+        from helper.db.rebuild_guards import verify_rebuild_connection
+
+        verify_rebuild_connection(conn.connection.driver_connection)
         server, database = conn.execute(text(
             "SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')), DB_NAME()"
         )).one()
