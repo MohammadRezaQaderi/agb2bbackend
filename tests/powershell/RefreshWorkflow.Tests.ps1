@@ -311,11 +311,7 @@ if /I "%~1"=="stop" (
   exit /b 0
 )
 if /I "%~1"=="start" (
-  if exist "%PM2_TEST_INTERRUPT_FILE%" (
-    del "%PM2_TEST_INTERRUPT_FILE%" >nul
-    echo SIMULATED_PM2_START_INTERRUPTED
-    exit /b 19
-  )
+  if exist "%PM2_TEST_INTERRUPT_FILE%" goto interrupted_start
   if /I "%~4"=="ag-test-api-primary-1" set "STATE=A B"
   if /I "%~4"=="ags-test-student-api-primary-1" set "STATE=A B"
   >"%PM2_TEST_STATE%" echo !STATE!
@@ -323,6 +319,10 @@ if /I "%~1"=="start" (
   exit /b 0
 )
 exit /b 1
+:interrupted_start
+del "%PM2_TEST_INTERRUPT_FILE%" >nul
+echo SIMULATED_PM2_START_INTERRUPTED
+exit /b 19
 '@
     [IO.File]::WriteAllText((Join-Path $tools 'pm2.cmd'),$cmdSource)
     $oldPath=$env:PATH;$env:PATH=$tools+';'+$oldPath
