@@ -212,7 +212,7 @@ function pm2([string]$Operation, [Parameter(ValueFromRemainingArguments=$true)][
         }
         'start' {
             $name=$Arguments[[Array]::IndexOf($Arguments,'--only') + 1]
-            if ($script:InterruptAfterDelete) { $script:InterruptAfterDelete=$false;$global:LASTEXITCODE=1;Write-Output 'SIMULATED_PM2_START_INTERRUPTED';break }
+            if ($script:InterruptAfterDelete) { $script:InterruptAfterDelete=$false;Write-Output 'SIMULATED_PM2_START_INTERRUPTED';throw 'simulated interruption after deletion' }
             $script:Pm2State[$name]=[pscustomobject]@{status='online';cwd=$script:RepositoryRoot;python=(Join-Path $script:RepositoryRoot 'venv\Scripts\python.exe');database='AGB2B_COPY'}
             Write-Output 'SIMULATED_PM2_START_OUTPUT'
         }
