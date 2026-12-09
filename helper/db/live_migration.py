@@ -697,6 +697,8 @@ def run_migrations(dry_run: bool = False, stop_before_grants: bool = False) -> N
             print(f"RUN: {migration.name}")
             migration.apply(conn, cursor, dry_run)
             mark_migration_applied(conn, cursor, migration.name, dry_run)
+            if not dry_run:
+                verify_rebuild_connection(conn)
 
         print(
             "Live schema migrations finished; grant phase pending."

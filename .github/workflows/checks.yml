@@ -7,6 +7,16 @@ on:
     branches: [develop]
 
 jobs:
+  refresh-workflow-powershell:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise refresh orchestration with mocked external operations (Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\powershell\RefreshWorkflow.Tests.ps1
+
   python:
     runs-on: ubuntu-latest
     env:
