@@ -512,8 +512,39 @@ Required report DOCX templates are ignored by Git (`*.docx`) and this repository
 has no CI provisioning step or authorized asset registry. The original
 templates exist in the local private `report_templates` directory; they are the
 source used by local rendering checks and Report 1 embeds 360 by 1050 media.
-The supplied rebuild ZIP does not contain report assets. CI therefore cannot
-reproduce the template-dependent tests from a clean checkout today. A repository
-owner must identify and authorize a private artifact source and configure a
-versioned, checksum-verified CI provisioning step. Do not fabricate templates,
-skip these tests, or commit private assets as part of this migration change.
+The supplied rebuild ZIP does not contain report assets. The original local
+inventory contains 49 DOCX files. Their relative paths and SHA-256 digests are
+recorded in [`scripts/private_report_template_manifest.json`](../../scripts/private_report_template_manifest.json).
+The full suite passed against that local inventory: 654 passed, 5 skipped.
+
+CI now has a guarded provisioning step for a versioned asset in a separate
+private GitHub release repository. It downloads the fixed asset name
+`agb2b-report-templates.zip` with a read-only token, suppresses download output,
+checks the configured archive SHA-256 and every manifest file SHA-256, rejects
+extra/missing/unsafe entries, and stages files with owner-only permissions in
+the ephemeral runner workspace. The workflow does not cache or upload the
+private files. The provisioning tests exercise valid content, archive and
+member checksum failures, inventory/path rejection, cleanup, and refusal to
+overwrite an existing destination.
+
+Owner setup required before GitHub's full-suite check can pass:
+
+1. In an owner-controlled private repository, create an immutable release tag
+   and add `agb2b-report-templates.zip`. The ZIP root must contain exactly the
+   49 paths in the committed checksum manifest, with no wrapper directory or
+   other files. Build it from the authorized templates; do not use synthetic
+   documents.
+2. Set repository variables `REPORT_TEMPLATE_SOURCE_REPOSITORY` (for example,
+   `ORG/private-report-assets`), `REPORT_TEMPLATE_RELEASE_TAG` (the immutable
+   tag), and `REPORT_TEMPLATE_ARCHIVE_SHA256` (the SHA-256 of that exact ZIP).
+3. Add repository secret `REPORT_TEMPLATE_READ_TOKEN`, a fine-grained token
+   limited to read-only Contents access on that private asset repository.
+   Rotate it under the owner's normal credential policy.
+4. Rerun PR #24 checks. The workflow fails with a configuration message when
+   any setting is absent; it does not skip template tests. Never place the
+   templates in this repository, a public release, or an unrestricted Actions
+   artifact.
+
+Codex did not upload the templates or create an external asset repository.
+The release and token setup require owner action. Keep the report templates
+outside Git and do not weaken the asset-dependent tests.
