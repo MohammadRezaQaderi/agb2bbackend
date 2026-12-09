@@ -82,9 +82,7 @@ def test_payment_request_converts_toman_to_rial_and_returns_trusted_redirect(mon
     assert service.pay_args["callBackUrl"] == config.MELLAT_CALLBACK_URL
     assert initialization.provider == "mellat"
     assert initialization.provider_payment_id == "ref-123"
-    assert initialization.redirect_url == (
-        "https://bpm.shaparak.ir/pgwchannel/result.mellat?RefId=ref-123"
-    )
+    assert initialization.redirect_url == ("https://bpm.shaparak.ir/pgwchannel/result.mellat?RefId=ref-123")
 
 
 def test_payment_request_rejects_nonzero_bank_response(monkeypatch):
@@ -210,7 +208,6 @@ def test_mellat_ref_id_and_sale_reference_id_are_persisted_separately(session):
     assert verification.provider_reference == "mellat-sale-reference-456"
     assert attempt.provider_payment_id == "mellat-ref-id-123"
     assert order.state == OrderState.PAID.value
-
 
 
 def test_terminal_payment_attempt_does_not_create_another_bank_request(monkeypatch):

@@ -7,8 +7,8 @@ from fastapi.testclient import TestClient
 
 import helper.health as health_helper
 import routers.action_helpers as action_helpers
-import routers.reports as reports
 import routers.actions as actions
+import routers.reports as reports
 from routers.health import router as health_router
 
 
@@ -61,9 +61,7 @@ def test_rejected_auth_does_not_call_action(action_client, monkeypatch):
 
 def test_student_notification_read_endpoint_dispatches(monkeypatch):
     handler = Mock(return_value={"status": 200, "tracking_code": "tracked"})
-    authorizer = AsyncMock(
-        return_value=(True, "", {"user_id": 42, "role": "stu"})
-    )
+    authorizer = AsyncMock(return_value=(True, "", {"user_id": 42, "role": "stu"}))
     monkeypatch.setitem(
         actions.STUDENT_INSERT_ACTIONS,
         "ags_mark_notification_read",
@@ -138,9 +136,7 @@ def test_report_permission_denied_before_file_lookup(monkeypatch, prefix):
     assert response.status_code == 403
     assert response.json()["status"] == 403
     status_lookup.assert_called_once()
-    assert status_lookup.call_args.kwargs["require_report_permission"] is (
-        prefix == "ags_api"
-    )
+    assert status_lookup.call_args.kwargs["require_report_permission"] is (prefix == "ags_api")
     file_lookup.assert_not_called()
 
 
@@ -154,7 +150,11 @@ def test_incomplete_report_is_rejected_before_file_lookup(monkeypatch, report_na
     client = TestClient(FastAPI())
     client.app.include_router(reports.router)
 
-    response = client.get(f"/ags_api/{report_name}/09123456789/AG" if "ag_first" in report_name else f"/ags_api/{report_name}/09123456789/SCL")
+    response = client.get(
+        f"/ags_api/{report_name}/09123456789/AG"
+        if "ag_first" in report_name
+        else f"/ags_api/{report_name}/09123456789/SCL"
+    )
 
     assert response.status_code == 321
     assert "آزمون‌های" in response.json()["error"]

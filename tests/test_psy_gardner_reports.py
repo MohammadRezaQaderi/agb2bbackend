@@ -37,17 +37,23 @@ def test_placeholders_grow_by_one_alef():
 
 
 def _context(labels):
-    return PsyReportContext("PSY_GARDNER", PsyStudent("دانش‌آموز آزمون", "دهم", "موسسهٔ آزمون", "مشاور آزمون"),
-                            PsyAttempt(labels, datetime(2026, 11, 20)))
+    return PsyReportContext(
+        "PSY_GARDNER",
+        PsyStudent("دانش‌آموز آزمون", "دهم", "موسسهٔ آزمون", "مشاور آزمون"),
+        PsyAttempt(labels, datetime(2026, 11, 20)),
+    )
 
 
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("labels", [SAMPLE, _labels(*([30] * 8)), _labels(50, 10, 50, 10, 50, 10, 50, 10)])
 def test_templates_fill_without_placeholders_and_with_eight_distinct_tubes(tmp_path, labels):
     report, summary = gardner.build_plans(_context(labels))

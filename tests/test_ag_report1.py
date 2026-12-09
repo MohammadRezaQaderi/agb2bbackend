@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from lxml import etree
@@ -22,8 +21,14 @@ def representative_labels() -> dict[str, float]:
     labels = {"IQ_Number": 112, "SES": 150}
     for key, value in zip(
         (
-            "Visual_spatial", "Linguistic_verbal", "Logical_mathematical", "Body_kinesthetic",
-            "Musical", "Interpersonal", "Intrapersonal", "Naturalistic",
+            "Visual_spatial",
+            "Linguistic_verbal",
+            "Logical_mathematical",
+            "Body_kinesthetic",
+            "Musical",
+            "Interpersonal",
+            "Intrapersonal",
+            "Naturalistic",
         ),
         (32, 38, 29, 35, 24, 41, 30, 20),
     ):
@@ -48,11 +53,21 @@ def test_chart_data_uses_explicit_template_order_and_normalization():
     chart_data = build_chart_data(representative_labels())
 
     assert [item["key"] for item in chart_data.gardner] == [
-        "Visual_spatial", "Linguistic_verbal", "Logical_mathematical", "Body_kinesthetic",
-        "Musical", "Interpersonal", "Intrapersonal", "Naturalistic",
+        "Visual_spatial",
+        "Linguistic_verbal",
+        "Logical_mathematical",
+        "Body_kinesthetic",
+        "Musical",
+        "Interpersonal",
+        "Intrapersonal",
+        "Naturalistic",
     ]
     assert [item["key"] for item in chart_data.neo] == [
-        "Extraversion", "Agreeableness", "Neuroticism", "Openness", "Conscientiousness",
+        "Extraversion",
+        "Agreeableness",
+        "Neuroticism",
+        "Openness",
+        "Conscientiousness",
     ]
     assert chart_data.gardner[0]["score"] == 64
     assert chart_data.neo[0]["score"] == pytest.approx(60.42)
@@ -100,14 +115,32 @@ def test_all_report_media_are_nonempty_correctly_sized_and_distinct(tmp_path):
         with Image.open(path) as image:
             if name in expected_sizes:
                 assert image.size == expected_sizes[name]
-            elif name in {"image23.png", "image26.png", "image29.png", "image32.png", "image35.png", "image38.png", "image41.png", "image44.png"}:
+            elif name in {
+                "image23.png",
+                "image26.png",
+                "image29.png",
+                "image32.png",
+                "image35.png",
+                "image38.png",
+                "image41.png",
+                "image44.png",
+            }:
                 assert image.size == (360, 1050)
             else:
                 assert image.size == (3000, 225)
 
     tube_hashes = {
         hashlib.sha256(rendered[name].read_bytes()).hexdigest()
-        for name in ("image23.png", "image26.png", "image29.png", "image32.png", "image35.png", "image38.png", "image41.png", "image44.png")
+        for name in (
+            "image23.png",
+            "image26.png",
+            "image29.png",
+            "image32.png",
+            "image35.png",
+            "image38.png",
+            "image41.png",
+            "image44.png",
+        )
     }
     neo_hashes = {
         hashlib.sha256(rendered[name].read_bytes()).hexdigest()
@@ -118,19 +151,24 @@ def test_all_report_media_are_nonempty_correctly_sized_and_distinct(tmp_path):
 
 
 def test_split_run_replacement_preserves_runs():
-    xml = etree.ElementTree(etree.fromstring(
-        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-        b'<w:body><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>#</w:t></w:r>'
-        b'<w:r><w:t>name</w:t></w:r><w:r><w:t> suffix</w:t></w:r></w:p></w:body></w:document>'
-    ))
+    xml = etree.ElementTree(
+        etree.fromstring(
+            b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            b"<w:body><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>#</w:t></w:r>"
+            b"<w:r><w:t>name</w:t></w:r><w:r><w:t> suffix</w:t></w:r></w:p></w:body></w:document>"
+        )
+    )
 
     word_helper.replace_texts_across_runs(xml, {"#name": "دانش آموز"})
     texts = xml.xpath("//w:t/text()", namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"})
 
     assert "".join(texts) == "دانش آموز suffix"
-    assert xml.xpath("count(//w:r)", namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}) == 3
+    assert (
+        xml.xpath("count(//w:r)", namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}) == 3
+    )
 
 
+@pytest.mark.private_docx
 def test_repository_template_contains_exact_report1_media_and_shared_logo():
     template = Path(word_helper.REPORT1_TEMPLATE)
     with zipfile.ZipFile(template) as archive:
@@ -141,8 +179,7 @@ def test_repository_template_contains_exact_report1_media_and_shared_logo():
             name for name in names if name.startswith("word/_rels/header") and name.endswith(".rels")
         ]
         logo_relationship_count = sum(
-            b'Target="media/image14.jpeg"' in archive.read(name)
-            for name in header_relationships
+            b'Target="media/image14.jpeg"' in archive.read(name) for name in header_relationships
         )
         assert logo_relationship_count > 1
 
@@ -162,6 +199,7 @@ def test_png_logo_is_converted_to_jpeg_without_changing_docx_target(tmp_path):
         assert image.mode == "RGB"
 
 
+@pytest.mark.private_docx
 def test_first_report_generation_keeps_docx_and_requires_nonempty_pdf(tmp_path, monkeypatch):
     chart_dir = tmp_path / "charts"
     rendered = render_report_media(build_chart_data(representative_labels()), chart_dir)
@@ -212,5 +250,7 @@ def test_first_report_generation_keeps_docx_and_requires_nonempty_pdf(tmp_path, 
     with zipfile.ZipFile(docx) as archive:
         assert archive.testzip() is None
         document = archive.read("word/document.xml").decode("utf-8")
-        assert "#" not in document
+        # The source template uses a valid VML shape type such as
+        # ``#_x0000_t202``; only report replacement tokens must be absent.
+        assert not any(token in document for token in replacements)
         assert "سلا" not in document

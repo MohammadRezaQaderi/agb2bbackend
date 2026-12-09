@@ -57,10 +57,13 @@ def _context(raw, history=()):
 def _paragraph_texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("raw", [_raw(16, 0, 30, 45, 30), _raw(60, 28, 95, 140, 70), _raw(80, 37, 150, 225, 150)])
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, raw):
     history = [PsyAttempt(_raw(50, 20, 80, 120, 60), datetime(2026, 9, 1))]
@@ -72,6 +75,7 @@ def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, ra
             assert not any(re.fullmatch(rf"{family}\d+", text) for text in texts), family
 
 
+@pytest.mark.private_docx
 def test_student_report_keeps_only_the_students_level(tmp_path):
     plan = anx.build_plans(_context(_raw(60, 28, 95, 140, 70)))[0]
     texts = _paragraph_texts(plan.fill(TEMPLATE_DIR, tmp_path))

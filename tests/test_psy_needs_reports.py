@@ -7,10 +7,24 @@ import pytest
 from helper.psy_reports import TEMPLATE_DIR, PsyAttempt, PsyReportContext, PsyStudent, needs
 
 SAMPLE = {
-    "love.needs": 23, "survive.needs": 12, "freedom.needs": 18, "power.needs": 20, "game.needs": 15,
-    "schoolbelongs.needs": 60, "emocollab.needs": 20, "cogcollab.needs": 18, "behcollab.needs": 16,
-    "adhd.needs": 3, "emosign.needs": 4, "odd.needs": 2, "peers.needs": 2, "socialbeh.needs": 7,
-    "skill.needs": 10, "other.needs": 3, "bravery.needs": 15, "optimism.needs": 12,
+    "love.needs": 23,
+    "survive.needs": 12,
+    "freedom.needs": 18,
+    "power.needs": 20,
+    "game.needs": 15,
+    "schoolbelongs.needs": 60,
+    "emocollab.needs": 20,
+    "cogcollab.needs": 18,
+    "behcollab.needs": 16,
+    "adhd.needs": 3,
+    "emosign.needs": 4,
+    "odd.needs": 2,
+    "peers.needs": 2,
+    "socialbeh.needs": 7,
+    "skill.needs": 10,
+    "other.needs": 3,
+    "bravery.needs": 15,
+    "optimism.needs": 12,
 }
 
 
@@ -29,19 +43,21 @@ def test_sample_scores():
 
 
 def test_belonging_and_engagement_are_good_when_high():
-    best = needs.score(_labels(**{"schoolbelongs.needs": 108, "emocollab.needs": 32,
-                                  "cogcollab.needs": 32, "behcollab.needs": 28}))
+    best = needs.score(
+        _labels(**{"schoolbelongs.needs": 108, "emocollab.needs": 32, "cogcollab.needs": 32, "behcollab.needs": 28})
+    )
     assert (best.level["BEL"], best.level["SES"]) == (1, 1)
-    worst = needs.score(_labels(**{"schoolbelongs.needs": 27, "emocollab.needs": 0,
-                                   "cogcollab.needs": 0, "behcollab.needs": 0}))
+    worst = needs.score(
+        _labels(**{"schoolbelongs.needs": 27, "emocollab.needs": 0, "cogcollab.needs": 0, "behcollab.needs": 0})
+    )
     assert (worst.level["BEL"], worst.level["SES"]) == (3, 4)
 
 
 def test_low_satisfaction_index_means_referral_two():
-    labels = _labels(**{s: 25 for s in ("love.needs", "survive.needs", "freedom.needs", "power.needs",
-                                         "game.needs")},
-                     **{"schoolbelongs.needs": 27, "emocollab.needs": 0, "cogcollab.needs": 0,
-                        "behcollab.needs": 0})
+    labels = _labels(
+        **{s: 25 for s in ("love.needs", "survive.needs", "freedom.needs", "power.needs", "game.needs")},
+        **{"schoolbelongs.needs": 27, "emocollab.needs": 0, "cogcollab.needs": 0, "behcollab.needs": 0},
+    )
     scores = needs.score(labels)
     assert scores.level["IDX"] == 3
     assert scores.refer == 2
@@ -63,15 +79,21 @@ def _context(labels, history=()):
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
-@pytest.mark.parametrize("labels", [
-    _labels(),
-    _labels(**{"adhd.needs": 10, "emosign.needs": 10, "schoolbelongs.needs": 27}),
-    _labels(**{s: 5 for s in ("love.needs", "survive.needs", "freedom.needs", "power.needs", "game.needs")}),
-])
+@pytest.mark.parametrize(
+    "labels",
+    [
+        _labels(),
+        _labels(**{"adhd.needs": 10, "emosign.needs": 10, "schoolbelongs.needs": 27}),
+        _labels(**{s: 5 for s in ("love.needs", "survive.needs", "freedom.needs", "power.needs", "game.needs")}),
+    ],
+)
+@pytest.mark.private_docx
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, labels):
     history = [PsyAttempt(_labels(), datetime(2026, 9, 1))]
     plans = needs.build_plans(_context(labels, history))
@@ -83,6 +105,7 @@ def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, la
             assert not any(re.fullmatch(rf"{family}\d+", text) for text in texts), family
 
 
+@pytest.mark.private_docx
 def test_teacher_sheet_fills_dotted_name_fields(tmp_path):
     teacher = needs.build_plans(_context(_labels()))[4]
     assert teacher.keep == {"Teacherprofile1"}

@@ -29,7 +29,7 @@ def _is_spacer(element) -> bool:
 
 ICON = (
     '<mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline/></w:drawing></mc:Choice>'
-    '<mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent>'
+    "<mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent>"
 )
 TABLE = f"<w:tbl><w:tr><w:tc><w:p><w:r>{ICON}</w:r></w:p></w:tc></w:tr></w:tbl>"
 BREAK = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
@@ -45,7 +45,7 @@ def test_spacer_goes_between_page_break_paragraph_and_table():
 
 
 def test_spacer_goes_between_adjacent_tables_and_after_page_break_before_paragraph():
-    tree = _document(TABLE + TABLE + '<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r/></w:p>' + TABLE)
+    tree = _document(TABLE + TABLE + "<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r/></w:p>" + TABLE)
     stabilize_tables_after_page_breaks(tree)
     kinds = ["spacer" if _is_spacer(e) else etree.QName(e).localname for e in _body(tree)]
     assert kinds == ["tbl", "spacer", "tbl", "p", "spacer", "tbl"]
@@ -53,9 +53,12 @@ def test_spacer_goes_between_adjacent_tables_and_after_page_break_before_paragra
 
 def test_tables_after_text_or_break_with_text_are_untouched_and_icons_unwrapped():
     tree = _document(
-        '<w:p><w:r><w:t>text</w:t><w:br w:type="page"/></w:r></w:p>' + TABLE
-        + '<w:p><w:r><w:t>intro</w:t></w:r></w:p>' + TABLE + BREAK
-        + '<w:p><w:r><w:t>not a table</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>text</w:t><w:br w:type="page"/></w:r></w:p>'
+        + TABLE
+        + "<w:p><w:r><w:t>intro</w:t></w:r></w:p>"
+        + TABLE
+        + BREAK
+        + "<w:p><w:r><w:t>not a table</w:t></w:r></w:p>"
     )
     stabilize_tables_after_page_breaks(tree)
     root = tree.getroot()

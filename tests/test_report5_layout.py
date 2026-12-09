@@ -17,7 +17,6 @@ from helper.office.word_helper import (
     repair_level_callouts,
 )
 
-
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 NS = f'xmlns:w="{W}"'
 MARKER = "در صورت مشاهده نشانه‌های خطر فوری"
@@ -34,9 +33,9 @@ def _has_property(paragraph, name):
 def test_keeps_factor_goal_paragraph_with_its_safety_callout():
     tree = _document(
         "<w:tbl><w:tr><w:tc>"
-        '<w:p><w:r><w:t>هدف این سطح</w:t></w:r></w:p>'
-        '<w:p><w:r><w:t>level goal</w:t></w:r></w:p>'
-        f'<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{MARKER}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        "<w:p><w:r><w:t>هدف این سطح</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>level goal</w:t></w:r></w:p>"
+        f"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{MARKER}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
         "</w:tc></w:tr></w:tbl>"
     )
 
@@ -50,12 +49,12 @@ def test_keeps_factor_goal_paragraph_with_its_safety_callout():
 
 def test_leaves_front_matter_safety_protocol_and_factor_breaks_unchanged():
     tree = _document(
-        f'<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{MARKER}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        f"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{MARKER}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
         '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
         "<w:tbl><w:tr><w:tc>"
-        '<w:p><w:r><w:t>هدف این سطح</w:t></w:r></w:p>'
-        '<w:p><w:r><w:t>level goal</w:t></w:r></w:p>'
-        f'<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{MARKER}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        "<w:p><w:r><w:t>هدف این سطح</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>level goal</w:t></w:r></w:p>"
+        f"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{MARKER}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
         "</w:tc></w:tr></w:tbl>"
         '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
     )
@@ -71,29 +70,25 @@ def test_leaves_front_matter_safety_protocol_and_factor_breaks_unchanged():
 def test_keeps_report5_factor_banner_and_status_rows_together_idempotently():
     tree = _document(
         "<w:tbl><w:tr><w:tc><w:tcPr><w:shd w:fill='F08A24'/></w:tcPr>"
-        '<w:p><w:r><w:t>factor banner</w:t></w:r></w:p></w:tc></w:tr>'
+        "<w:p><w:r><w:t>factor banner</w:t></w:r></w:p></w:tc></w:tr>"
         "<w:tr><w:tc><w:tcPr><w:shd w:fill='1F2A44'/></w:tcPr>"
-        '<w:p><w:r><w:t>وضعیت: شدید</w:t></w:r></w:p>'
-        '<w:p><w:r><w:t>اولویت مداخله: زیاد</w:t></w:r></w:p>'
+        "<w:p><w:r><w:t>وضعیت: شدید</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>اولویت مداخله: زیاد</w:t></w:r></w:p>"
         "</w:tc></w:tr></w:tbl>"
         "<w:tbl><w:tr><w:tc><w:tcPr><w:shd w:fill='F08A24'/></w:tcPr>"
-        '<w:p><w:r><w:t>not a factor status table</w:t></w:r></w:p>'
+        "<w:p><w:r><w:t>not a factor status table</w:t></w:r></w:p>"
         "</w:tc></w:tr></w:tbl>"
     )
 
     _keep_report5_factor_headers_together(tree)
     _keep_report5_factor_headers_together(tree)
 
-    factor = tree.getroot().xpath(
-        ".//w:tbl[.//w:t[contains(., 'وضعیت:')]]", namespaces={"w": W}
-    )[0]
+    factor = tree.getroot().xpath(".//w:tbl[.//w:t[contains(., 'وضعیت:')]]", namespaces={"w": W})[0]
     paragraphs = factor.xpath("./w:tr[position() <= 2]//w:p", namespaces={"w": W})
     assert len(paragraphs) == 3
     assert all(_has_property(paragraph, "keepNext") for paragraph in paragraphs)
     assert len(factor.xpath(".//w:keepNext", namespaces={"w": W})) == 3
-    unrelated = tree.getroot().xpath(
-        ".//w:tbl[.//w:t='not a factor status table']//w:p", namespaces={"w": W}
-    )[0]
+    unrelated = tree.getroot().xpath(".//w:tbl[.//w:t='not a factor status table']//w:p", namespaces={"w": W})[0]
     assert not _has_property(unrelated, "keepNext")
     assert "factor banner" in "".join(tree.getroot().xpath(".//w:t/text()", namespaces={"w": W}))
 
@@ -215,15 +210,18 @@ TEMPLATE = Path(__file__).resolve().parents[1] / "report_templates" / "scl" / "R
 
 
 def _soffice():
-    for candidate in (os.environ.get("AG_LIBREOFFICE_PATH"), shutil.which("soffice"),
-                      "/opt/libreoffice26.8/program/soffice"):
+    for candidate in (
+        os.environ.get("AG_LIBREOFFICE_PATH"),
+        shutil.which("soffice"),
+        "/opt/libreoffice26.8/program/soffice",
+    ):
         if candidate and Path(candidate).is_file():
             return candidate
     return None
 
 
-@pytest.mark.skipif(_soffice() is None or not TEMPLATE.is_file(),
-                    reason="needs LibreOffice and the Report5 template")
+@pytest.mark.private_docx
+@pytest.mark.skipif(_soffice() is None or not TEMPLATE.is_file(), reason="needs LibreOffice and the Report5 template")
 def test_libreoffice_builds_every_factor_header_table_after_repair(tmp_path):
     """Fabricated reproducer of the real failure: without the repair LibreOffice
     lays these header cells out as plain paragraphs (banner lost, status stacked)."""
@@ -254,9 +252,19 @@ def test_libreoffice_builds_every_factor_header_table_after_repair(tmp_path):
 
     profile = tmp_path / "profile"
     subprocess.run(
-        [_soffice(), f"-env:UserInstallation={profile.as_uri()}", "--headless",
-         "--convert-to", "odt", "--outdir", str(tmp_path), str(docx)],
-        check=True, capture_output=True, timeout=240,
+        [
+            _soffice(),
+            f"-env:UserInstallation={profile.as_uri()}",
+            "--headless",
+            "--convert-to",
+            "odt",
+            "--outdir",
+            str(tmp_path),
+            str(docx),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=240,
     )
     with zipfile.ZipFile(tmp_path / "Report5Fabricated.odt") as odt:
         content = etree.fromstring(odt.read("content.xml"))

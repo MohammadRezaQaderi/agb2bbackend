@@ -38,10 +38,13 @@ def _context(labels):
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("values", list(itertools.product((5, 40), repeat=5))[::5])
 def test_templates_fill_and_keep_one_result_per_factor(tmp_path, values):
     report, summary = neo.build_plans(_context(_labels(*values)))
@@ -57,6 +60,7 @@ def test_templates_fill_and_keep_one_result_per_factor(tmp_path, values):
 
 def test_charts_replace_every_sample_image():
     report, summary = neo.build_plans(_context(_labels(10, 40, 30, 40, 38)))
-    assert {"image4.png", "image5.png", "image7.png", "image9.png", "image11.png", "image13.png",
-            "image15.png"} == set(report.media)
+    assert {"image4.png", "image5.png", "image7.png", "image9.png", "image11.png", "image13.png", "image15.png"} == set(
+        report.media
+    )
     assert len(summary.media) == 2

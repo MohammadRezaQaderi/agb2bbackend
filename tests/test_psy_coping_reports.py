@@ -29,7 +29,8 @@ def test_ideal_student_is_flexible():
     assert scores.flexibility == pytest.approx(100)
     assert scores.profile == 5
     assert {k: scores.level[k] for k in ("FLEX", "COPE", "RESI", "SES", "REFER")} == dict.fromkeys(
-        ("FLEX", "COPE", "RESI", "SES", "REFER"), 1)
+        ("FLEX", "COPE", "RESI", "SES", "REFER"), 1
+    )
     assert scores.level["Copeactive"] == 1 and scores.level["Copeavoid"] == 1
 
 
@@ -48,8 +49,7 @@ def test_any_substance_answer_warns_and_lifts_referral():
 
 
 def test_avoidant_style_is_detected():
-    labels = _labels(0.5, **{"distraction.cope": 6, "denial.cope": 6, "disengage.cope": 6,
-                             "substance.cope": 0})
+    labels = _labels(0.5, **{"distraction.cope": 6, "denial.cope": 6, "disengage.cope": 6, "substance.cope": 0})
     assert coping.score(labels).profile == 3
 
 
@@ -65,10 +65,13 @@ def _context(labels, history=()):
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("good", [1.0, 0.6, 0.3, 0.0])
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, good):
     history = [PsyAttempt(_labels(0.5), datetime(2026, 9, 1))]
@@ -79,6 +82,7 @@ def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, go
             assert not any(re.fullmatch(rf"{family}\d+", text) for text in texts), family
 
 
+@pytest.mark.private_docx
 def test_student_report_wording(tmp_path):
     texts = _texts(coping.build_plans(_context(_labels(1.0)))[0].fill(TEMPLATE_DIR, tmp_path))
     assert "وضعیت تو در این بخش:  مقابلهٔ سازگارانه" in texts

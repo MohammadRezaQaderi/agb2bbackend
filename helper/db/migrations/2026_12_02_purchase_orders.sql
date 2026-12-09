@@ -41,6 +41,7 @@ IF @capacity_index_id IS NOT NULL AND (
         SELECT 1 FROM sys.indexes
         WHERE [object_id] = OBJECT_ID(N'[dbo].[capacity_package]')
           AND [index_id] = @capacity_index_id AND [is_unique] = 1
+          AND [is_disabled] = 0
           AND (
               [filter_definition] IS NULL OR LOWER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                   [filter_definition], '[', ''), ']', ''), '(', ''), ')', ''), ' ', ''))
@@ -63,7 +64,9 @@ IF @capacity_index_id IS NOT NULL AND (
           AND ic.[index_id] = @capacity_index_id AND ic.[key_ordinal] = 2 AND c.[name] = N'package_name'
     )
 )
+BEGIN
     ;THROW 51004, 'Existing capacity-package index has an unexpected definition.', 1;
+END;
 
 IF @capacity_index_id IS NULL
     CREATE UNIQUE INDEX [uq_capacity_package_user_package]
@@ -204,7 +207,7 @@ EXEC(N'CREATE TRIGGER [dbo].[trg_purchase_order_item_immutable]
 ON [dbo].[purchase_order_item] AFTER UPDATE, DELETE AS
 BEGIN
     SET NOCOUNT ON;
-    THROW 51001, ''Purchase order items are immutable.'', 1;
+    ;THROW 51001, ''Purchase order items are immutable.'', 1;
 END;');
 
 EXEC(N'CREATE TRIGGER [dbo].[trg_purchase_order_snapshot_immutable]
@@ -215,14 +218,16 @@ BEGIN
        OR UPDATE([purchaser_profile_id]) OR UPDATE([idempotency_key])
        OR UPDATE([request_fingerprint]) OR UPDATE([currency])
        OR UPDATE([total_amount_toman]) OR UPDATE([price_schedule_version])
-        THROW 51002, ''Purchase order price and ownership snapshots are immutable.'', 1;
+    BEGIN
+        ;THROW 51002, ''Purchase order price and ownership snapshots are immutable.'', 1;
+    END;
 END;');
 
 EXEC(N'CREATE TRIGGER [dbo].[trg_purchase_order_no_delete]
 ON [dbo].[purchase_order] AFTER DELETE AS
 BEGIN
     SET NOCOUNT ON;
-    THROW 51003, ''Purchase orders cannot be deleted.'', 1;
+    ;THROW 51003, ''Purchase orders cannot be deleted.'', 1;
 END;');
 
 COMMIT TRANSACTION;

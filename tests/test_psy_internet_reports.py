@@ -7,10 +7,20 @@ import pytest
 from helper.psy_reports import TEMPLATE_DIR, PsyAttempt, PsyReportContext, PsyStudent, internet
 
 CALCULATOR_EXAMPLE = {  # «محاسبه‌گر اینترنت» sample student
-    "internetgameaddict.inter": 27, "onlinesocial.inter": 9, "moodstablizer.inter": 11,
-    "mind.inter": 8, "internetOCD.inter": 9, "negetive.inter": 7, "sleepPSQ.inter": 22,
-    "emocollab.internet": 18, "cogcollab.internet": 16, "behcollab.internet": 17,
-    "adhd.inter": 4, "emotionsign.inter": 5, "odd.inter": 2, "peersproblem.inter": 3,
+    "internetgameaddict.inter": 27,
+    "onlinesocial.inter": 9,
+    "moodstablizer.inter": 11,
+    "mind.inter": 8,
+    "internetOCD.inter": 9,
+    "negetive.inter": 7,
+    "sleepPSQ.inter": 22,
+    "emocollab.internet": 18,
+    "cogcollab.internet": 16,
+    "behcollab.internet": 17,
+    "adhd.inter": 4,
+    "emotionsign.inter": 5,
+    "odd.inter": 2,
+    "peersproblem.inter": 3,
     "socialbeh.inter": 5,
 }
 
@@ -61,15 +71,21 @@ def _context(labels, history=()):
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
-@pytest.mark.parametrize("labels", [
-    _labels(),
-    {scale: 0 if "collab" in scale else value for scale, value in _labels().items()},
-    _labels(**{"adhd.inter": 10, "emotionsign.inter": 10, "internetgameaddict.inter": 45}),
-])
+@pytest.mark.parametrize(
+    "labels",
+    [
+        _labels(),
+        {scale: 0 if "collab" in scale else value for scale, value in _labels().items()},
+        _labels(**{"adhd.inter": 10, "emotionsign.inter": 10, "internetgameaddict.inter": 45}),
+    ],
+)
+@pytest.mark.private_docx
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, labels):
     history = [PsyAttempt(_labels(), datetime(2026, 9, 1))]
     for plan in internet.build_plans(_context(labels, history)):
@@ -79,6 +95,7 @@ def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, la
             assert not any(re.fullmatch(rf"{family}\d+", text) for text in texts), family
 
 
+@pytest.mark.private_docx
 def test_family_guide_names_and_referral(tmp_path):
     labels = _labels(**{"adhd.inter": 10, "emotionsign.inter": 6})
     family = internet.build_plans(_context(labels))[3]

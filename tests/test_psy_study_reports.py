@@ -37,8 +37,8 @@ def test_motivation_styles(intrinsic, controlled, style):
 
 def test_priority_is_weakest_skill_and_second_only_below_seventy():
     scores = study.score(_labels(habits=0.9, **{"examPSSHI": 8, "memoryPSSHI": 10}))
-    assert scores.priority == 7   # exam 20%
-    assert scores.second == 5     # memory 62.5% < 70
+    assert scores.priority == 7  # exam 20%
+    assert scores.second == 5  # memory 62.5% < 70
     strong = study.score(_labels(habits=0.9, **{"examPSSHI": 8}))
     assert strong.second is None  # every other skill ≥ 70%
 
@@ -62,10 +62,13 @@ def _context(labels, history=()):
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("labels", [_labels(), _labels(0.5, 0.5, 0.5), _labels(0.0, 0.0, 1.0)])
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, labels):
     history = [PsyAttempt(_labels(0.4, 0.4, 0.4), datetime(2026, 9, 1))]

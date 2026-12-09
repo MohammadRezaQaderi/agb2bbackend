@@ -9,6 +9,7 @@ Usage:
     python helper/db/live_migration.py
     python helper/db/live_migration.py --dry-run
 """
+
 from __future__ import annotations
 
 import argparse
@@ -254,9 +255,7 @@ def migration_psy_capacity_packages(conn: pyodbc.Connection, cursor: pyodbc.Curs
     """
 
     if dry_run:
-        print(
-            f"DRY RUN: add missing zero-capacity rows for {len(PSY_PACKAGE_NAMES)} PSY packages"
-        )
+        print(f"DRY RUN: add missing zero-capacity rows for {len(PSY_PACKAGE_NAMES)} PSY packages")
         return
 
     cursor.execute(sql, *PSY_PACKAGE_NAMES)
@@ -269,10 +268,14 @@ def migration_grant_psy_capacity_to_ins_ocon(
     conn: pyodbc.Connection,
     cursor: pyodbc.Cursor,
     dry_run: bool,
+    *,
+    role_parameters: tuple[str, ...] = ("ins", "ocon"),
 ) -> None:
     """
-    Grant one unit of each newly introduced PSY package to every existing
-    institute (ins) and owner-consultant (ocon) account.
+    Grant one unit of each PSY package to existing accounts in the supplied roles.
+    Default scope is ins/ocon; the separately marked school migration passes
+    only sch. Together the two migrations cover every eligible existing
+    purchaser in all three roles without replaying either role family.
 
     Existing balances are incremented, never replaced. Missing capacity
     parents are created only when absent, and missing package rows are
@@ -316,9 +319,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
         "change",
     )
     missing_log_columns = [
-        name
-        for name in required_log_columns
-        if not column_exists(cursor, logs_schema, "capacity_logs", name)
+        name for name in required_log_columns if not column_exists(cursor, logs_schema, "capacity_logs", name)
     ]
     if missing_log_columns:
         raise RuntimeError(
@@ -328,10 +329,13 @@ def migration_grant_psy_capacity_to_ins_ocon(
 
     package_values = ", ".join("(?)" for _ in PSY_PACKAGE_NAMES)
     package_placeholders = ", ".join("?" for _ in PSY_PACKAGE_NAMES)
-    role_parameters = ("ins", "ocon")
+    if role_parameters not in (("ins", "ocon"), ("sch",)):
+        raise ValueError("Unsupported initial PSY grant role scope.")
+    role_placeholders = ", ".join("?" for _ in role_parameters)
+    role_label = "/".join(role_parameters)
 
     cursor.execute(
-        f"SELECT COUNT_BIG(*) FROM {users_ref} WHERE [role] IN (?, ?)",
+        f"SELECT COUNT_BIG(*) FROM {users_ref} WHERE [role] IN ({role_placeholders})",
         *role_parameters,
     )
     eligible_users = int(cursor.fetchone()[0] or 0)
@@ -340,7 +344,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
         f"""
         SELECT COUNT_BIG(*)
         FROM {users_ref} AS u
-        WHERE u.[role] IN (?, ?)
+        WHERE u.[role] IN ({role_placeholders})
           AND NOT EXISTS (
               SELECT 1
               FROM {capacity_ref} AS c
@@ -359,7 +363,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
         FROM {package_ref} AS cp WITH (UPDLOCK, HOLDLOCK)
         INNER JOIN {users_ref} AS u
             ON u.[user_id] = cp.[user_id]
-        WHERE u.[role] IN (?, ?)
+        WHERE u.[role] IN ({role_placeholders})
           AND cp.[package_name] IN ({package_placeholders})
         GROUP BY cp.[user_id], cp.[package_name]
         HAVING COUNT_BIG(*) > 1
@@ -369,14 +373,14 @@ def migration_grant_psy_capacity_to_ins_ocon(
     if duplicate_row is not None:
         raise RuntimeError(
             "Cannot grant initial PSY capacity: duplicate user/package rows "
-            "exist for an ins/ocon account. Reconcile those rows separately."
+            f"exist for a {role_label} account. Reconcile those rows separately."
         )
 
     missing_rows_sql = f"""
         SELECT COUNT_BIG(*)
         FROM {users_ref} AS u
         CROSS JOIN (VALUES {package_values}) AS p([package_name])
-        WHERE u.[role] IN (?, ?)
+        WHERE u.[role] IN ({role_placeholders})
           AND NOT EXISTS (
               SELECT 1
               FROM {package_ref} AS cp
@@ -391,7 +395,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
     if dry_run:
         print(
             "DRY RUN: grant one unit of each of "
-            f"{len(PSY_PACKAGE_NAMES)} PSY packages to {eligible_users} ins/ocon users; "
+            f"{len(PSY_PACKAGE_NAMES)} PSY packages to {eligible_users} {role_label} users; "
             f"create {users_without_capacity_parent} missing capacity parents, "
             f"increment {existing_package_rows} existing rows, "
             f"insert {missing_package_rows} missing rows, "
@@ -399,42 +403,21 @@ def migration_grant_psy_capacity_to_ins_ocon(
         )
         return
 
-    cursor.execute(
-        f"""
-        INSERT INTO {capacity_ref} ([user_id], [created_time], [edited_time])
-        SELECT u.[user_id], GETDATE(), GETDATE()
-        FROM {users_ref} AS u
-        WHERE u.[role] IN (?, ?)
-          AND NOT EXISTS (
-              SELECT 1
-              FROM {capacity_ref} AS c WITH (UPDLOCK, HOLDLOCK)
-              WHERE c.[user_id] = u.[user_id]
-          );
-
+    # Create local temporary tables in unparameterized statements at session
+    # scope. A parameterized ODBC batch can create them in a nested scope that
+    # ends before subsequent cursor.execute() calls.
+    cursor.execute("""
         CREATE TABLE #EligiblePsyUsers (
             [user_id] INT NOT NULL PRIMARY KEY,
             [capacity_id] INT NOT NULL
-        );
-
-        INSERT INTO #EligiblePsyUsers ([user_id], [capacity_id])
-        SELECT u.[user_id], MIN(c.[capacity_id])
-        FROM {users_ref} AS u
-        INNER JOIN {capacity_ref} AS c WITH (UPDLOCK, HOLDLOCK)
-            ON c.[user_id] = u.[user_id]
-        WHERE u.[role] IN (?, ?)
-        GROUP BY u.[user_id];
-
+        )
+    """)
+    cursor.execute("""
         CREATE TABLE #ExistingPsyRows (
             [capacity_package_id] INT NOT NULL PRIMARY KEY
-        );
-
-        INSERT INTO #ExistingPsyRows ([capacity_package_id])
-        SELECT cp.[capacity_package_id]
-        FROM {package_ref} AS cp WITH (UPDLOCK, HOLDLOCK)
-        INNER JOIN #EligiblePsyUsers AS eu
-            ON eu.[user_id] = cp.[user_id]
-        WHERE cp.[package_name] IN ({package_placeholders});
-
+        )
+    """)
+    cursor.execute("""
         CREATE TABLE #GrantedPsyRows (
             [capacity_package_id] INT NOT NULL,
             [user_id] INT NOT NULL,
@@ -442,19 +425,51 @@ def migration_grant_psy_capacity_to_ins_ocon(
             [package_name] NVARCHAR(50) NOT NULL,
             [allowed] INT NOT NULL,
             [used] INT NULL
-        );
+        )
+    """)
+
+    cursor.execute(
+        f"""
+        INSERT INTO {capacity_ref} ([user_id], [created_time], [edited_time])
+        SELECT u.[user_id], GETDATE(), GETDATE()
+        FROM {users_ref} AS u
+        WHERE u.[role] IN ({role_placeholders})
+          AND NOT EXISTS (
+              SELECT 1
+              FROM {capacity_ref} AS c WITH (UPDLOCK, HOLDLOCK)
+              WHERE c.[user_id] = u.[user_id]
+          )
         """,
         *role_parameters,
+    )
+    cursor.execute(
+        f"""
+        INSERT INTO #EligiblePsyUsers ([user_id], [capacity_id])
+        SELECT u.[user_id], MIN(c.[capacity_id])
+        FROM {users_ref} AS u
+        INNER JOIN {capacity_ref} AS c WITH (UPDLOCK, HOLDLOCK)
+            ON c.[user_id] = u.[user_id]
+        WHERE u.[role] IN ({role_placeholders})
+        GROUP BY u.[user_id]
+        """,
         *role_parameters,
+    )
+    cursor.execute(
+        f"""
+        INSERT INTO #ExistingPsyRows ([capacity_package_id])
+        SELECT cp.[capacity_package_id]
+        FROM {package_ref} AS cp WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN #EligiblePsyUsers AS eu
+            ON eu.[user_id] = cp.[user_id]
+        WHERE cp.[package_name] IN ({package_placeholders})
+        """,
         *PSY_PACKAGE_NAMES,
     )
 
     cursor.execute("SELECT COUNT_BIG(*) FROM #EligiblePsyUsers")
     prepared_users = int(cursor.fetchone()[0] or 0)
     if prepared_users != eligible_users:
-        raise RuntimeError(
-            "Initial PSY capacity migration could not prepare every ins/ocon account."
-        )
+        raise RuntimeError(f"Initial PSY capacity migration could not prepare every {role_label} account.")
 
     if has_total_allowed:
         update_existing_sql = f"""
@@ -485,10 +500,7 @@ def migration_grant_psy_capacity_to_ins_ocon(
             "[capacity_id], [package_name], [user_id], [total_allowed], "
             "[allowed], [used], [created_time], [edited_time]"
         )
-        insert_values = (
-            "eu.[capacity_id], p.[package_name], eu.[user_id], "
-            "1, 1, 0, GETDATE(), GETDATE()"
-        )
+        insert_values = "eu.[capacity_id], p.[package_name], eu.[user_id], 1, 1, 0, GETDATE(), GETDATE()"
     else:
         update_existing_sql = f"""
             UPDATE cp
@@ -507,14 +519,8 @@ def migration_grant_psy_capacity_to_ins_ocon(
             INNER JOIN #ExistingPsyRows AS existing
                 ON existing.[capacity_package_id] = cp.[capacity_package_id]
         """
-        insert_columns = (
-            "[capacity_id], [package_name], [user_id], "
-            "[allowed], [used], [created_time], [edited_time]"
-        )
-        insert_values = (
-            "eu.[capacity_id], p.[package_name], eu.[user_id], "
-            "1, 0, GETDATE(), GETDATE()"
-        )
+        insert_columns = "[capacity_id], [package_name], [user_id], [allowed], [used], [created_time], [edited_time]"
+        insert_values = "eu.[capacity_id], p.[package_name], eu.[user_id], 1, 0, GETDATE(), GETDATE()"
 
     cursor.execute(update_existing_sql)
 
@@ -545,10 +551,8 @@ def migration_grant_psy_capacity_to_ins_ocon(
     expected_rows = eligible_users * len(PSY_PACKAGE_NAMES)
     if granted_rows != expected_rows:
         raise RuntimeError(
-            "Initial PSY capacity grant count mismatch: "
-            f"expected {expected_rows}, changed {granted_rows}."
+            f"Initial PSY capacity grant count mismatch: expected {expected_rows}, changed {granted_rows}."
         )
-
 
     final_package_check_sql = f"""
         SELECT TOP (1) eu.[user_id], p.[package_name], COUNT_BIG(cp.[capacity_package_id])
@@ -563,18 +567,12 @@ def migration_grant_psy_capacity_to_ins_ocon(
     cursor.execute(final_package_check_sql, *PSY_PACKAGE_NAMES)
     if cursor.fetchone() is not None:
         raise RuntimeError(
-            "Initial PSY capacity grant validation failed: every ins/ocon "
+            f"Initial PSY capacity grant validation failed: every {role_label} "
             "account must have exactly one row for each PSY package."
         )
 
-    log_columns = (
-        "[user_id], [capacity_id], [capacity_package_id], [package_name], "
-        "[allowed], [used], [change]"
-    )
-    log_values = (
-        "g.[user_id], g.[capacity_id], g.[capacity_package_id], "
-        "g.[package_name], g.[allowed], g.[used], 1"
-    )
+    log_columns = "[user_id], [capacity_id], [capacity_package_id], [package_name], [allowed], [used], [change]"
+    log_values = "g.[user_id], g.[capacity_id], g.[capacity_package_id], g.[package_name], g.[allowed], g.[used], 1"
     if column_exists(cursor, logs_schema, "capacity_logs", "created_time"):
         log_columns += ", [created_time]"
         log_values += ", GETDATE()"
@@ -589,13 +587,29 @@ def migration_grant_psy_capacity_to_ins_ocon(
         FROM #GrantedPsyRows AS g
         """
     )
+    cursor.execute("DROP TABLE #GrantedPsyRows")
+    cursor.execute("DROP TABLE #ExistingPsyRows")
+    cursor.execute("DROP TABLE #EligiblePsyUsers")
     cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
     print(
         "APPLIED: granted one unit of each of "
-        f"{len(PSY_PACKAGE_NAMES)} PSY packages to {eligible_users} ins/ocon users; "
+        f"{len(PSY_PACKAGE_NAMES)} PSY packages to {eligible_users} {role_label} users; "
         f"updated or inserted {granted_rows} package rows and wrote matching audit logs"
     )
 
+
+def migration_grant_psy_capacity_to_sch(
+    conn: pyodbc.Connection,
+    cursor: pyodbc.Cursor,
+    dry_run: bool,
+) -> None:
+    """One-time school grant; never regrant ins/ocon capacity."""
+    migration_grant_psy_capacity_to_ins_ocon(
+        conn,
+        cursor,
+        dry_run,
+        role_parameters=("sch",),
+    )
 
 
 MIGRATIONS: tuple[Migration, ...] = (
@@ -605,7 +619,35 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("2026_11_16_add_student_archiving", migration_student_archiving),
     Migration("2026_11_17_add_quiz_labels", migration_quiz_labels),
     Migration("2026_12_04_grant_psy_capacity_to_ins_ocon", migration_grant_psy_capacity_to_ins_ocon),
+    Migration("2026_12_05_grant_psy_capacity_to_sch", migration_grant_psy_capacity_to_sch),
 )
+INITIAL_GRANT_MIGRATIONS = frozenset(
+    {
+        "2026_12_04_grant_psy_capacity_to_ins_ocon",
+        "2026_12_05_grant_psy_capacity_to_sch",
+    }
+)
+
+
+def migrations_for_run(*, stop_before_grants: bool) -> tuple[Migration, ...]:
+    names = {migration.name for migration in MIGRATIONS}
+    if not INITIAL_GRANT_MIGRATIONS <= names:
+        raise RuntimeError("Both reviewed PSY grant migrations must remain registered.")
+    if not stop_before_grants:
+        return MIGRATIONS
+    return tuple(migration for migration in MIGRATIONS if migration.name not in INITIAL_GRANT_MIGRATIONS)
+
+
+def validate_rehearsal_grant_order(
+    target_database: str | None, *, stop_before_grants: bool, dry_run: bool, applied: set[str]
+) -> None:
+    if target_database == "AGB2B":
+        raise RuntimeError("Production AGB2B is never a migration write target.")
+    if target_database not in {"AGB2B_REHEARSAL_COPY", "AGB2B_COPY"}:
+        raise RuntimeError("Live migrations require an explicitly authorized copy target.")
+    if not stop_before_grants and not dry_run:
+        if "2026_12_06_reconcile_reviewed_accounts" not in applied:
+            raise RuntimeError("Reviewed account reconciliation must complete before initial PSY capacity grants.")
 
 
 def is_migration_applied(cursor: pyodbc.Cursor, migration_name: str) -> bool:
@@ -621,7 +663,7 @@ def mark_migration_applied(conn: pyodbc.Connection, cursor: pyodbc.Cursor, migra
     conn.commit()
 
 
-def run_migrations(dry_run: bool = False) -> None:
+def run_migrations(dry_run: bool = False, stop_before_grants: bool = False) -> None:
     try:
         import pyodbc
     except ModuleNotFoundError as exc:
@@ -630,8 +672,24 @@ def run_migrations(dry_run: bool = False) -> None:
     conn = pyodbc.connect(DB_CONN_STRING)
     cursor = conn.cursor()
     try:
+        from helper.db.rebuild_guards import verify_rebuild_connection
+
+        verify_rebuild_connection(conn)
         ensure_migration_log_table(conn, cursor, dry_run)
-        for migration in MIGRATIONS:
+        has_migration_log = cursor.execute("SELECT OBJECT_ID(N'dbo.schema_migrations',N'U')").fetchone()[0] is not None
+        applied = (
+            {str(row[0]) for row in cursor.execute("SELECT [name] FROM [dbo].[schema_migrations]").fetchall()}
+            if has_migration_log
+            else set()
+        )
+        validate_rehearsal_grant_order(
+            os.environ.get("AG_DB_DATABASE"),
+            stop_before_grants=stop_before_grants,
+            dry_run=dry_run,
+            applied=applied,
+        )
+        migrations = migrations_for_run(stop_before_grants=stop_before_grants)
+        for migration in migrations:
             if not dry_run and is_migration_applied(cursor, migration.name):
                 print(f"SKIP: migration '{migration.name}' already applied")
                 continue
@@ -640,7 +698,11 @@ def run_migrations(dry_run: bool = False) -> None:
             migration.apply(conn, cursor, dry_run)
             mark_migration_applied(conn, cursor, migration.name, dry_run)
 
-        print("Live migrations finished successfully.")
+        print(
+            "Live schema migrations finished; grant phase pending."
+            if stop_before_grants
+            else "Live migrations finished successfully."
+        )
     except Exception:
         conn.rollback()
         raise
@@ -652,9 +714,12 @@ def run_migrations(dry_run: bool = False) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Apply safe live database migrations.")
     parser.add_argument("--dry-run", action="store_true", help="Print planned changes without applying them.")
+    parser.add_argument(
+        "--stop-before-grants", action="store_true", help="Apply schema migrations and stop before initial PSY grants."
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    run_migrations(dry_run=args.dry_run)
+    run_migrations(dry_run=args.dry_run, stop_before_grants=args.stop_before_grants)

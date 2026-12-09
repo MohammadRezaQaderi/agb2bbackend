@@ -127,9 +127,7 @@ def test_sqlserver_concurrent_duplicate_callback_allocates_same_order_once(sqlse
     assert _race_two(sqlserver_sessions, evidence) == [evidence.order_id, evidence.order_id]
 
     with sqlserver_sessions() as session:
-        order = session.execute(
-            select(PurchaseOrder).where(PurchaseOrder.order_id == evidence.order_id)
-        ).scalar_one()
+        order = session.execute(select(PurchaseOrder).where(PurchaseOrder.order_id == evidence.order_id)).scalar_one()
         capacity = session.execute(
             select(CapacityPackage).where(
                 CapacityPackage.user_id == 101,
@@ -138,14 +136,22 @@ def test_sqlserver_concurrent_duplicate_callback_allocates_same_order_once(sqlse
         ).scalar_one()
         assert order.state == "paid"
         assert capacity.allowed == capacity.total_allowed == 10
-        assert session.execute(
-            select(func.count()).select_from(CapacityAllocation).where(CapacityAllocation.order_id == evidence.order_id)
-        ).scalar_one() == 1
-        assert session.execute(
-            select(func.count()).select_from(PaymentVerification).where(
-                PaymentVerification.order_id == evidence.order_id
-            )
-        ).scalar_one() == 1
+        assert (
+            session.execute(
+                select(func.count())
+                .select_from(CapacityAllocation)
+                .where(CapacityAllocation.order_id == evidence.order_id)
+            ).scalar_one()
+            == 1
+        )
+        assert (
+            session.execute(
+                select(func.count())
+                .select_from(PaymentVerification)
+                .where(PaymentVerification.order_id == evidence.order_id)
+            ).scalar_one()
+            == 1
+        )
 
 
 def test_sqlserver_two_orders_serialize_creation_of_same_missing_capacity_key(sqlserver_sessions):
@@ -170,17 +176,24 @@ def test_sqlserver_two_orders_serialize_creation_of_same_missing_capacity_key(sq
     assert set(results) == {first.order_id, second.order_id}
 
     with sqlserver_sessions() as session:
-        capacity_rows = session.execute(
-            select(CapacityPackage).where(
-                CapacityPackage.user_id == 101,
-                CapacityPackage.package_name == "PSY_NEO",
+        capacity_rows = (
+            session.execute(
+                select(CapacityPackage).where(
+                    CapacityPackage.user_id == 101,
+                    CapacityPackage.package_name == "PSY_NEO",
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         assert len(capacity_rows) == 1
         assert capacity_rows[0].allowed == capacity_rows[0].total_allowed == 30
-        assert session.execute(
-            select(func.count()).select_from(CapacityAllocation).where(CapacityAllocation.product_id == "PSY_NEO")
-        ).scalar_one() == 2
+        assert (
+            session.execute(
+                select(func.count()).select_from(CapacityAllocation).where(CapacityAllocation.product_id == "PSY_NEO")
+            ).scalar_one()
+            == 2
+        )
 
 
 def test_sqlserver_package_wide_ag_scl_and_psy_keys_remain_separate(sqlserver_sessions):
@@ -199,9 +212,7 @@ def test_sqlserver_package_wide_ag_scl_and_psy_keys_remain_separate(sqlserver_se
     with sqlserver_sessions() as session:
         capacities = {
             row.package_name: row.allowed
-            for row in session.execute(
-                select(CapacityPackage).where(CapacityPackage.user_id == 101)
-            ).scalars()
+            for row in session.execute(select(CapacityPackage).where(CapacityPackage.user_id == 101)).scalars()
         }
         assert {key: capacities[key] for key in ("AG", "SCL", "PSY_ANX", "PSY_NEO")} == {
             "AG": 10,
@@ -236,21 +247,25 @@ def test_sqlserver_partial_failure_rolls_back_verification_order_and_capacity(sq
     monkeypatch.setattr(purchase_orders, "_locked_capacity", original)
 
     with sqlserver_sessions() as session:
-        order = session.execute(
-            select(PurchaseOrder).where(PurchaseOrder.order_id == evidence.order_id)
-        ).scalar_one()
+        order = session.execute(select(PurchaseOrder).where(PurchaseOrder.order_id == evidence.order_id)).scalar_one()
         assert order.state == "pending"
-        assert session.execute(
-            select(func.count()).select_from(PaymentVerification).where(
-                PaymentVerification.order_id == evidence.order_id
-            )
-        ).scalar_one() == 0
-        assert session.execute(
-            select(func.count()).select_from(CapacityAllocation).where(CapacityAllocation.order_id == evidence.order_id)
-        ).scalar_one() == 0
-        assert session.execute(
-            select(CapacityPackage).where(CapacityPackage.user_id == 101)
-        ).scalars().all() == []
+        assert (
+            session.execute(
+                select(func.count())
+                .select_from(PaymentVerification)
+                .where(PaymentVerification.order_id == evidence.order_id)
+            ).scalar_one()
+            == 0
+        )
+        assert (
+            session.execute(
+                select(func.count())
+                .select_from(CapacityAllocation)
+                .where(CapacityAllocation.order_id == evidence.order_id)
+            ).scalar_one()
+            == 0
+        )
+        assert session.execute(select(CapacityPackage).where(CapacityPackage.user_id == 101)).scalars().all() == []
 
 
 def test_sqlserver_retry_wrapper_recovers_from_injected_deadlock(sqlserver_sessions, monkeypatch):
@@ -267,12 +282,15 @@ def test_sqlserver_retry_wrapper_recovers_from_injected_deadlock(sqlserver_sessi
 
     monkeypatch.setattr(purchase_orders, "finalize_verified_payment", deadlock_once)
     delays = []
-    assert purchase_orders.finalize_verified_payment_with_retry(
-        sqlserver_sessions,
-        fake_evidence,
-        retry_delay_seconds=0.01,
-        sleep=delays.append,
-    ) == fake_evidence.order_id
+    assert (
+        purchase_orders.finalize_verified_payment_with_retry(
+            sqlserver_sessions,
+            fake_evidence,
+            retry_delay_seconds=0.01,
+            sleep=delays.append,
+        )
+        == fake_evidence.order_id
+    )
     assert calls == 2
     assert delays == [0.01]
     monkeypatch.setattr(purchase_orders, "finalize_verified_payment", original)

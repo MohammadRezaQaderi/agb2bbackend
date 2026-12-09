@@ -59,15 +59,21 @@ def _context(labels, answers=None, history=()):
 def _texts(path):
     with zipfile.ZipFile(path) as archive:
         xml = archive.read("word/document.xml").decode()
-    return ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
-            for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)]
+    return [
+        "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)).strip()
+        for p in re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S)
+    ]
 
 
-@pytest.mark.parametrize("labels", [
-    _labels(),
-    _labels(phq=12, hope=62, self_esteem=-3, study=0.5),
-    _labels(phq=27, hope=100, self_esteem=-10, study=1.0, **{"selfharming.dep": 25}),
-])
+@pytest.mark.parametrize(
+    "labels",
+    [
+        _labels(),
+        _labels(phq=12, hope=62, self_esteem=-3, study=0.5),
+        _labels(phq=27, hope=100, self_esteem=-10, study=1.0, **{"selfharming.dep": 25}),
+    ],
+)
+@pytest.mark.private_docx
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, labels):
     history = [PsyAttempt(_labels(phq=8, study=0.3), datetime(2026, 9, 1))]
     for plan in dep.build_plans(_context(labels, {"89": 2}, history)):
@@ -77,6 +83,7 @@ def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, la
             assert not any(re.fullmatch(rf"{family}\d+", text) for text in texts), family
 
 
+@pytest.mark.private_docx
 def test_self_esteem_level_two_block_uses_the_fixed_closing_marker(tmp_path):
     labels = _labels(self_esteem=3)  # 35% low self-esteem → level 2
     assert dep.score(labels).level["SELF"] == 2
@@ -90,7 +97,6 @@ def test_summary_focus_blocks_and_protocol_supplements():
     summary, protocols = dep.build_plans(_context(labels, {"89": 2}))[1:]
     assert {"Hopscale3", "Selfscale3"} <= summary.keep
     assert "Riskscale3" not in summary.keep  # Riskadvice 2 is not a summary focus
-    assert protocols.keep == {"Depprotocol1", "Riskscale3", "Hopscale3", "Selfscale3",
-                              "Studyscale3", "Activityscale3"}
+    assert protocols.keep == {"Depprotocol1", "Riskscale3", "Hopscale3", "Selfscale3", "Studyscale3", "Activityscale3"}
     assert summary.variables["[SELF_RAW]"] == "−۳"
     assert set(summary.media) == {"n_c_bar.png", "n_c_radar.png"}

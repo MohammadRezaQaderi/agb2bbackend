@@ -10,3 +10,4 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
+markers = ["private_docx: requires the approved private DOCX report templates"]

@@ -4,6 +4,8 @@ from unittest.mock import Mock
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+import services.management_gateway as management_gateway
+import services.student_management_service as student_management_service
 from helper.db.sqlalchemy.base import Base
 from helper.db.sqlalchemy.filters import StudentFilters
 from helper.db.sqlalchemy.models import Student, User
@@ -17,8 +19,6 @@ from helper.db.sqlalchemy.queries.students import (
     paginate_students,
     set_student_archive_state,
 )
-import services.management_gateway as management_gateway
-import services.student_management_service as student_management_service
 
 
 def _seed_students(session):

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.dialects import mssql
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
@@ -13,7 +14,6 @@ from helper.db.sqlalchemy.models import (
     CapacityPackage,
     Institute,
     OwnerConsultant,
-    PaymentAttempt,
     PaymentVerification,
     PurchaseOrder,
     PurchaseOrderItem,
@@ -160,12 +160,16 @@ def test_payment_allocation_repairs_understated_total_allowed_without_changing_u
 
     attempt = start_attempt(session, order)
     paid = purchase_orders.finalize_verified_payment(session, evidence(order, attempt))
-    package = session.execute(
-        select(CapacityPackage).where(
-            CapacityPackage.user_id == 101,
-            CapacityPackage.package_name == "AG",
+    package = (
+        session.execute(
+            select(CapacityPackage).where(
+                CapacityPackage.user_id == 101,
+                CapacityPackage.package_name == "AG",
+            )
         )
-    ).scalars().one()
+        .scalars()
+        .one()
+    )
 
     assert paid.state == OrderState.PAID.value
     assert package.allowed == 27
@@ -291,14 +295,17 @@ def test_payment_initialization_is_owner_scoped_idempotent_and_not_paid(session)
     assert initialized.attempt.redirect_url_sha256
     assert not hasattr(initialized.attempt, "redirect_url")
     assert "secret-value" not in repr(initialized.attempt)
-    assert purchase_orders.record_payment_initialization(
-        session,
-        order.order_id,
-        attempt.attempt_id,
-        purchaser(),
-        initialization,
-        provider_redirect_hosts=MOCK_PROVIDER_REDIRECT_HOSTS,
-    ).attempt.attempt_id == attempt.attempt_id
+    assert (
+        purchase_orders.record_payment_initialization(
+            session,
+            order.order_id,
+            attempt.attempt_id,
+            purchaser(),
+            initialization,
+            provider_redirect_hosts=MOCK_PROVIDER_REDIRECT_HOSTS,
+        ).attempt.attempt_id
+        == attempt.attempt_id
+    )
     assert order.state == OrderState.PENDING.value
     assert session.execute(select(func.count()).select_from(CapacityAllocation)).scalar_one() == 0
 
@@ -346,9 +353,7 @@ def test_provider_payment_reference_cannot_be_reused_for_another_attempt(session
 
 def test_sqlserver_retry_classifier_is_scoped_to_allocation_races():
     deadlock = DBAPIError("UPDATE", {}, Exception("[SQL Server] (1205) deadlock victim"))
-    capacity_duplicate = DBAPIError(
-        "INSERT", {}, Exception("[SQL Server] (2627) uq_capacity_package_user_package")
-    )
+    capacity_duplicate = DBAPIError("INSERT", {}, Exception("[SQL Server] (2627) uq_capacity_package_user_package"))
     unrelated_duplicate = DBAPIError("INSERT", {}, Exception("[SQL Server] (2627) users_phone_unique"))
     assert purchase_orders._is_retryable_sqlserver_allocation_error(deadlock, "mssql")
     assert purchase_orders._is_retryable_sqlserver_allocation_error(capacity_duplicate, "mssql")
@@ -454,12 +459,8 @@ def test_payment_initialization_cannot_initialize_canceled_or_paid_attempt(sessi
     purchase_orders.record_verified_payment_failure(
         session, failed_evidence(canceled_order, canceled_attempt, outcome="canceled")
     )
-    purchase_orders.transition_unpaid_order(
-        session, canceled_order.order_id, purchaser(), OrderState.CANCELED
-    )
-    initialization = purchase_orders.PaymentInitialization(
-        "mock", "new-reference", "https://pay.example.test/checkout"
-    )
+    purchase_orders.transition_unpaid_order(session, canceled_order.order_id, purchaser(), OrderState.CANCELED)
+    initialization = purchase_orders.PaymentInitialization("mock", "new-reference", "https://pay.example.test/checkout")
     with pytest.raises(purchase_orders.OrderConflictError):
         purchase_orders.record_payment_initialization(
             session,
@@ -620,6 +621,13 @@ def test_unverified_failure_is_not_persisted(session):
         purchase_orders.record_verified_payment_failure(session, failed_evidence(order, attempt, verified=False))
     assert attempt.state == "initialized"
     assert session.execute(select(func.count()).select_from(PaymentVerification)).scalar_one() == 0
+
+
+def test_verified_payment_predicate_compiles_for_sqlserver_bit():
+    statement = select(PaymentVerification.id).where(purchase_orders.verified_payment_predicate())
+    sql = str(statement.compile(dialect=mssql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "payment_verification.verified = 1" in sql
+    assert " IS 1" not in sql.upper()
 
 
 def test_duplicate_verified_callback_is_idempotent_and_cannot_double_allocate(session):
