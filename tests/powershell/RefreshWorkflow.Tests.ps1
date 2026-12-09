@@ -328,11 +328,12 @@ switch ($Operation) {
         $name=[string]$Argument1
         [IO.File]::AppendAllText($env:PM2_TEST_DELETE_LOG,$name+[Environment]::NewLine)
         if($items.Count -eq 0){[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_MISSING name='+$name);exit 1}
-        # The real helper always deletes only a named member of this two-process list.
-        # Keep the mock's list mutation independent of PowerShell's case-insensitive
-        # property binder, which also models PM2's duplicate-case JSON payload.
-        $remaining=@($items | Select-Object -Skip 1)
-        Write-SimulatedPm2State -Values $remaining;[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
+        if($name -eq 'ag-test-api-primary-1'){$remainingName='ags-test-student-api-primary-1'}
+        elseif($name -eq 'ags-test-student-api-primary-1'){$remainingName='ag-test-api-primary-1'}
+        else{[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_UNAPPROVED name='+$name);exit 1}
+        $remaining=[ordered]@{name=$remainingName;status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
+        $json=ConvertTo-Json -InputObject $remaining -Depth 10 -Compress
+        [IO.File]::WriteAllText($statePath,'['+$json+']');[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
     }
     'stop' {
         $name=$Argument1;$item=@($items|Where-Object{[string]$_.name -ieq $name})
