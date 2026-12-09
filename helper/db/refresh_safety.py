@@ -47,7 +47,14 @@ def validate_refresh_policy(policy, account_policy, *, configured_server, mellat
     return True
 
 
-def validate_pm2_process_payload(payload, *, repository_root, expected_python_path=None, required_database=DESTINATION):
+def validate_pm2_process_payload(
+    payload,
+    *,
+    repository_root,
+    expected_python_path=None,
+    required_database=DESTINATION,
+    allow_missing=False,
+):
     """Return sanitized target process states after strict PM2 JSON validation."""
     if not isinstance(payload, list):
         raise ValueError("PM2 process inventory must be a JSON array.")
@@ -84,9 +91,49 @@ def validate_pm2_process_payload(payload, *, repository_root, expected_python_pa
         if status not in {"online", "stopped", "launching", "errored"}:
             raise ValueError("Approved PM2 API has an unknown process status.")
         result[name] = {"status": status, "cwd": str(cwd), "database": str(database_values[0])}
-    if set(result) != wanted:
+    if (not allow_missing and set(result) != wanted) or not set(result).issubset(wanted):
         raise ValueError("PM2 inventory does not contain both approved COPY APIs exactly once.")
     return result
+
+
+def validate_ecosystem_configuration(repository_root):
+    """Validate the exact two API entries and the metrics-safe ecosystem launcher."""
+    root = Path(repository_root).resolve()
+    config_path = root / "deployment" / "instances.json"
+    ecosystem_path = root / "deployment" / "ecosystem.config.js"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    services = config.get("services")
+    expected = {
+        "ag_api": ("ag-test-api-primary-1", 5559),
+        "ags_api": ("ags-test-student-api-primary-1", 5560),
+    }
+    if not isinstance(services, dict) or set(services) != set(expected):
+        raise ValueError("Ecosystem configuration must contain only the two approved COPY API services.")
+    for service, (name, port) in expected.items():
+        instances = services[service].get("instances") if isinstance(services[service], dict) else None
+        if (
+            not isinstance(instances, list)
+            or len(instances) != 1
+            or instances[0].get("name") != name
+            or int(instances[0].get("port", -1)) != port
+        ):
+            raise ValueError("Ecosystem configuration contains an unexpected COPY API name or port.")
+    scheduler = config.get("scheduler")
+    if scheduler and scheduler.get("enabled", True) is not False:
+        raise ValueError("The report scheduler must remain disabled in the approved API configuration.")
+    source = ecosystem_path.read_text(encoding="utf-8")
+    required_fragments = (
+        "path.resolve(deploymentDir, '..')",
+        "path.join(deploymentDir, 'instances.json')",
+        "path.join(projectRoot, 'venv', 'Scripts', 'python.exe')",
+        "function prepareMetricsDir(instanceName)",
+        "PROMETHEUS_MULTIPROC_DIR: metricsDir",
+        "script: pythonPath",
+        "cwd: projectRoot",
+    )
+    if any(fragment not in source for fragment in required_fragments):
+        raise ValueError("Ecosystem launcher no longer satisfies the approved venv and fresh metrics configuration.")
+    return True
 
 
 def derive_private_account_policy(preview, manifest):
@@ -166,13 +213,17 @@ def main():
     modes.add_argument("--validate-policy")
     modes.add_argument("--validate-move-plan")
     modes.add_argument("--validate-pm2-json")
+    modes.add_argument("--validate-ecosystem", action="store_true")
     modes.add_argument("--initialize-account-policy", action="store_true")
     parser.add_argument("--account-policy")
     parser.add_argument("--repository-root")
     parser.add_argument("--prior-preview")
     parser.add_argument("--prior-manifest")
     parser.add_argument("--output-policy")
+    parser.add_argument("--allow-missing-targets", action="store_true")
     args = parser.parse_args()
+    if args.allow_missing_targets and not args.validate_pm2_json:
+        parser.error("--allow-missing-targets requires --validate-pm2-json")
     if args.validate_move_plan:
         plan = json.loads(Path(args.validate_move_plan).read_text(encoding="utf-8"))
         validate_move_plan(
@@ -191,8 +242,15 @@ def main():
             payload,
             repository_root=args.repository_root,
             expected_python_path=str(PureWindowsPath(args.repository_root) / "venv" / "Scripts" / "python.exe"),
+            allow_missing=args.allow_missing_targets,
         )
         print(json.dumps({name: row["status"] for name, row in sorted(states.items())}, sort_keys=True), flush=True)
+        return
+    if args.validate_ecosystem:
+        if not args.repository_root:
+            parser.error("--repository-root is required with --validate-ecosystem")
+        validate_ecosystem_configuration(args.repository_root)
+        print("APPROVED_COPY_ECOSYSTEM_VALID", flush=True)
         return
     if args.initialize_account_policy:
         if not (args.prior_preview and args.prior_manifest and args.output_policy):

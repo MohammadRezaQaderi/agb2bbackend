@@ -11,6 +11,7 @@ import pytest
 from helper.db import rebuild_database
 from helper.db.rebuild_guards import database_generation, verify_rebuild_connection
 from helper.db.refresh_safety import (
+    validate_ecosystem_configuration,
     validate_move_plan,
     validate_pm2_process_payload,
     validate_refresh_policy,
@@ -187,6 +188,45 @@ def test_pm2_payload_requires_exact_copy_directory_database_and_both_apps():
             repository_root=r"D:\WebSites\TestProjects\agb2bbackend",
             expected_python_path=r"D:\WebSites\TestProjects\agb2bbackend\venv\Scripts\python.exe",
         )
+    assert validate_pm2_process_payload(
+        [payload[0]],
+        repository_root=r"D:\WebSites\TestProjects\agb2bbackend",
+        expected_python_path=r"D:\WebSites\TestProjects\agb2bbackend\venv\Scripts\python.exe",
+        allow_missing=True,
+    ) == {names[0]: {"status": "online", "cwd": r"D:\WebSites\TestProjects\agb2bbackend", "database": "AGB2B_COPY"}}
+    with pytest.raises(ValueError, match="exactly"):
+        validate_pm2_process_payload(
+            [payload[0]],
+            repository_root=r"D:\WebSites\TestProjects\agb2bbackend",
+            expected_python_path=r"D:\WebSites\TestProjects\agb2bbackend\venv\Scripts\python.exe",
+        )
+    wrong_identity = {**payload[0], "pm2_env": {**payload[0]["pm2_env"], "env": {"AG_DB_DATABASE": "AGB2B"}}}
+    with pytest.raises(ValueError, match="not positively verified"):
+        validate_pm2_process_payload(
+            [wrong_identity],
+            repository_root=r"D:\WebSites\TestProjects\agb2bbackend",
+            expected_python_path=r"D:\WebSites\TestProjects\agb2bbackend\venv\Scripts\python.exe",
+            allow_missing=True,
+        )
+
+
+def test_approved_ecosystem_config_names_only_the_two_copy_apis_and_fresh_metrics(tmp_path):
+    import json
+
+    root = tmp_path
+    deployment = root / "deployment"
+    deployment.mkdir()
+    actual_deployment = Path(__file__).parents[1] / "deployment"
+    (deployment / "ecosystem.config.js").write_text(
+        (actual_deployment / "ecosystem.config.js").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    config = json.loads((actual_deployment / "instances.json").read_text(encoding="utf-8"))
+    (deployment / "instances.json").write_text(json.dumps(config), encoding="utf-8")
+    assert validate_ecosystem_configuration(root)
+    config["services"]["ag_api"]["instances"][0]["name"] = "unrelated-api"
+    (deployment / "instances.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="unexpected COPY API"):
+        validate_ecosystem_configuration(root)
 
 
 def test_committed_purchase_schema_is_verified_without_reexecuting_ddl(monkeypatch):

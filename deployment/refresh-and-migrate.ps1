@@ -191,7 +191,7 @@ function Save-State($State) {
     $json = $State | ConvertTo-Json -Depth 20
     [IO.File]::WriteAllText($temporary, $json, [Text.UTF8Encoding]::new($false))
     Assert-PrivateAcl $temporary
-    Move-Item -LiteralPath $temporary -Destination $StateFile -Force
+    [void](Move-Item -LiteralPath $temporary -Destination $StateFile -Force)
 }
 
 function Get-RefreshStateProperties() {
@@ -371,10 +371,11 @@ function Invoke-RestoreVerifiedBackup($Connection, $Policy, $State, [string]$Pyt
 }
 
 function Assert-TargetedPm2Processes([string]$Python, [string]$Root) {
-    [void](Get-Pm2TargetStates $Python $Root)
+    [void](Invoke-PythonModule $Python $Root 'helper.db.refresh_safety' @('--validate-ecosystem', '--repository-root', $Root))
+    [void](Get-Pm2TargetStates $Python $Root -AllowMissing)
 }
 
-function Get-Pm2TargetStates([string]$Python, [string]$Root) {
+function Get-Pm2TargetStates([string]$Python, [string]$Root, [switch]$AllowMissing) {
     $processJson = @(& pm2 jlist 2>$null) -join [Environment]::NewLine
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($processJson)) { throw 'Could not inspect PM2 process identities.' }
     $jsonPath = Join-Path $StateRoot 'pm2-processes.json'
@@ -383,39 +384,54 @@ function Get-Pm2TargetStates([string]$Python, [string]$Root) {
     try {
         Push-Location $Root
         try {
-            $validated = Invoke-PythonModule $Python $Root 'helper.db.refresh_safety' @('--validate-pm2-json', $jsonPath, '--repository-root', $Root)
+            $arguments = @('--validate-pm2-json', $jsonPath, '--repository-root', $Root)
+            if ($AllowMissing) { $arguments += '--allow-missing-targets' }
+            $validated = Invoke-PythonModule $Python $Root 'helper.db.refresh_safety' $arguments
         } finally { Pop-Location }
         return ([string]($validated -join '') | ConvertFrom-Json)
     } finally { Remove-Item -LiteralPath $jsonPath -Force -ErrorAction SilentlyContinue }
 }
 
-function Assert-Pm2Status([string]$ExpectedStatus, [string]$Python, [string]$Root) {
-    $states = Get-Pm2TargetStates $Python $Root
+function Assert-Pm2Status([string]$ExpectedStatus, [string]$Python, [string]$Root, [switch]$AllowMissing) {
+    $states = Get-Pm2TargetStates $Python $Root -AllowMissing:$AllowMissing
     foreach ($name in $AllowedApiNames) {
+        if (-not ($states.PSObject.Properties.Name -contains $name)) {
+            if ($AllowMissing) { continue }
+            throw "Approved COPY API process $name is missing from PM2."
+        }
         if ([string]$states.$name -ne $ExpectedStatus) { throw "Approved COPY API did not reach expected PM2 status $ExpectedStatus." }
     }
 }
 
 function Invoke-TargetedPm2([string]$Action, [string]$Python, [string]$Root) {
+    if ($Action -notin @('stop', 'start-fresh')) { throw 'Unsupported targeted PM2 action.' }
     $env:PYTHON_PATH = $Python
+    if ($Action -eq 'start-fresh') {
+        [void](Invoke-PythonModule $Python $Root 'helper.db.refresh_safety' @('--validate-ecosystem', '--repository-root', $Root))
+    }
+    $states = Get-Pm2TargetStates $Python $Root -AllowMissing
     foreach ($name in $AllowedApiNames) {
         if ($Action -eq 'start-fresh') {
-            & pm2 delete $name 2>$null
-            if ($LASTEXITCODE -ne 0) { throw 'PM2 could not remove a stopped COPY API before ecosystem startup.' }
+            if ($states.PSObject.Properties.Name -contains $name) {
+                & pm2 delete $name 2>$null | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw 'PM2 could not remove an existing approved COPY API before ecosystem startup.' }
+            }
             Push-Location $Root
             try {
-                & pm2 start (Join-Path $Root 'deployment\ecosystem.config.js') --only $name --update-env 2>$null
+                & pm2 start (Join-Path $Root 'deployment\ecosystem.config.js') --only $name --update-env 2>$null | Out-Host
                 if ($LASTEXITCODE -ne 0) { throw 'Ecosystem-based targeted COPY API startup failed.' }
             } finally { Pop-Location }
         } else {
-            & pm2 stop $name 2>$null
-            if ($LASTEXITCODE -ne 0) { throw "PM2 failed the targeted $Action action for an approved COPY API." }
+            if (($states.PSObject.Properties.Name -contains $name) -and [string]$states.$name -ne 'stopped') {
+                & pm2 stop $name 2>$null | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "PM2 failed the targeted $Action action for an approved COPY API." }
+            }
         }
     }
     if ($Action -eq 'stop') {
         $stopped = $false
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
-            try { Assert-Pm2Status 'stopped' $Python $Root; $stopped = $true; break } catch { Start-Sleep -Seconds 1 }
+            try { Assert-Pm2Status 'stopped' $Python $Root -AllowMissing; $stopped = $true; break } catch { Start-Sleep -Seconds 1 }
         }
         if (-not $stopped) { throw 'Both approved COPY APIs were not confirmed stopped before database operations.' }
     }
@@ -424,11 +440,13 @@ function Invoke-TargetedPm2([string]$Action, [string]$Python, [string]$Root) {
 
 function Stop-TargetedApisBestEffort([string]$Python, [string]$Root) {
     $stopErrors = New-Object 'System.Collections.Generic.List[string]'
+    try { $states = Get-Pm2TargetStates $Python $Root -AllowMissing } catch { throw 'Failure cleanup could not safely identify COPY API processes.' }
     foreach ($name in $AllowedApiNames) {
+        if (-not ($states.PSObject.Properties.Name -contains $name)) { continue }
         $stopped = $false
         for ($attempt = 0; $attempt -lt 3; $attempt++) {
             try {
-                & pm2 stop $name 2>$null | Out-Null
+                & pm2 stop $name 2>$null | Out-Host
                 if ($LASTEXITCODE -eq 0) { $stopped = $true; break }
             } catch { }
             Start-Sleep -Seconds 1
@@ -438,7 +456,7 @@ function Stop-TargetedApisBestEffort([string]$Python, [string]$Root) {
     if ($stopErrors.Count -gt 0) { throw ('Could not stop approved COPY API process(es): ' + ($stopErrors -join ', ')) }
     $verified = $false
     for ($attempt = 0; $attempt -lt 10; $attempt++) {
-        try { Assert-Pm2Status 'stopped' $Python $Root; $verified = $true; break } catch { Start-Sleep -Seconds 1 }
+        try { Assert-Pm2Status 'stopped' $Python $Root -AllowMissing; $verified = $true; break } catch { Start-Sleep -Seconds 1 }
     }
     if (-not $verified) { throw 'Failure cleanup could not confirm both approved COPY APIs stopped.' }
 }
@@ -487,11 +505,20 @@ function Test-MigrationRedis([string]$Python) {
     Write-Host 'STAGE_PASS isolated_migration_redis_preflight'
 }
 
-function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [string[]]$Arguments) {
+function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [string[]]$Arguments, [switch]$StreamOutput) {
     Push-Location $Root
-    try { $result = & $Python -u -m $Module @Arguments } finally { Pop-Location }
-    if ($LASTEXITCODE -ne 0) { throw "Python stage $Module failed." }
-    return $result
+    try {
+        if ($StreamOutput) {
+            & $Python -u -m $Module @Arguments | Out-Host
+            $exitCode = $LASTEXITCODE
+            $result = @()
+        } else {
+            $result = & $Python -u -m $Module @Arguments
+            $exitCode = $LASTEXITCODE
+        }
+    } finally { Pop-Location }
+    if ($exitCode -ne 0) { throw "Python stage $Module failed." }
+    if (-not $StreamOutput) { return $result }
 }
 
 function Initialize-RefreshPolicy() {
@@ -592,7 +619,7 @@ function Invoke-RefreshWorkflow() {
         if ($state.stage -notin @('migration_verified', 'complete')) { Set-RefreshStage $state 'migration_in_progress' }
         Save-State $state
         $preview=Join-Path $StateRoot 'current-account-preview.json';$approval=Join-Path $StateRoot 'current-account-approval.json'
-        [void](Invoke-PythonModule $Python $RepositoryRoot 'helper.db.rebuild_database' @('--final-copy', '--target-database', 'AGB2B_COPY', '--expected-server', [string]$policy.expected_server_name, '--confirm-offline-and-verified-backup', '--legacy-rehearsal-compatibility', '--runtime-manifest', [string]$policy.runtime_manifest_path, '--approval-policy', $activePolicy, '--preview-file', $preview, '--approval-template', $approval))
+        Invoke-PythonModule $Python $RepositoryRoot 'helper.db.rebuild_database' @('--final-copy', '--target-database', 'AGB2B_COPY', '--expected-server', [string]$policy.expected_server_name, '--confirm-offline-and-verified-backup', '--legacy-rehearsal-compatibility', '--runtime-manifest', [string]$policy.runtime_manifest_path, '--approval-policy', $activePolicy, '--preview-file', $preview, '--approval-template', $approval) -StreamOutput
         if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed after final verification.' }
         $report=Get-TargetSummary ([string]$policy.expected_server_name)
         if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed while collecting report.' }
@@ -613,10 +640,10 @@ function Invoke-RefreshWorkflow() {
         if ($sql) { try { $sql.Dispose() } catch { } }
         if ($lock) { try { $lock.Dispose() } catch { } }
     }
-    if ($errorText) {[Console]::Error.WriteLine('Refresh/migration stopped safely: '+$errorText);return 1};return 0
+    if ($errorText) {[Console]::Error.WriteLine('Refresh/migration stopped safely: '+$errorText);return [int]1};return [int]0
 }
 
 if (-not $TestMode) {
-    try { if ($InitializePolicy) { if ($Mode) { throw '-InitializePolicy cannot be combined with a migration mode.' };Initialize-RefreshPolicy;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, or -InitializePolicy.'};$rc=Invoke-RefreshWorkflow;if($rc -ne 0){exit $rc} }
+    try { if ($InitializePolicy) { if ($Mode) { throw '-InitializePolicy cannot be combined with a migration mode.' };Initialize-RefreshPolicy;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, or -InitializePolicy.'};$rc=Invoke-RefreshWorkflow;if($rc -isnot [int]){throw 'Workflow returned an invalid non-integer result.'};if($rc -ne 0){exit $rc} }
     catch {[Console]::Error.WriteLine('Refresh setup stopped safely: '+$_.Exception.Message);exit 1}
 }

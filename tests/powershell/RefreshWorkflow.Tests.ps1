@@ -11,6 +11,9 @@ $script:RestoreCount = 1
 $script:StartFailure = $false
 $script:FailCompleteSave = $false
 $script:SaveStateOriginal = $null
+$script:InvokeTargetedPm2Original = $null
+$script:Pm2State = @{}
+$script:InterruptAfterDelete = $false
 
 function Initialize-TestFiles() {
     $repo = Join-Path $script:Root 'repo'
@@ -34,6 +37,7 @@ $script:StateRoot = $initialState
 $script:StateFile = Join-Path $initialState 'refresh-state.json'
 $script:LockFile = Join-Path $initialState 'refresh.lock'
 $script:TestMode = $true
+$script:InvokeTargetedPm2Original = (Get-Command Invoke-TargetedPm2).ScriptBlock
 
 function Assert-Equal($Actual, $Expected, [string]$Message) {
     if ($Actual -ne $Expected) { throw "$Message (actual=$Actual expected=$Expected)" }
@@ -77,6 +81,11 @@ function New-TestEnvironment([string]$Mode = 'Refresh') {
     $script:RestoreCount = 1
     $script:StartFailure = $false
     $script:FailCompleteSave = $false
+    $script:InterruptAfterDelete = $false
+    $script:Pm2State = @{}
+    foreach ($name in @('ag-test-api-primary-1', 'ags-test-student-api-primary-1')) {
+        $script:Pm2State[$name] = [pscustomobject]@{status='online';cwd=$repo;python=(Join-Path $venv 'python.exe');database='AGB2B_COPY'}
+    }
 }
 
 function Assert-PrivateAcl([string]$Path) {
@@ -158,11 +167,58 @@ function Get-DatabaseGeneration([string]$Python, [string]$Root) {
     return ('a' * 64)
 }
 function Get-TargetSummary([string]$ExpectedServerName) { Add-Event 'summary'; return @{users=123} }
-function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [string[]]$Arguments) {
-    if ($Module -eq 'helper.db.rebuild_database') { Add-Event 'migration'; if ($script:Failure -eq 'migration') { throw 'synthetic migration failure' } }
+function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [string[]]$Arguments, [switch]$StreamOutput) {
+    if ($Module -eq 'helper.db.refresh_safety' -and $Arguments -contains '--validate-ecosystem') { Add-Event 'ecosystem-validated'; return @('APPROVED_COPY_ECOSYSTEM_VALID') }
+    if ($Module -eq 'helper.db.refresh_safety' -and $Arguments -contains '--validate-pm2-json') {
+        $path=$Arguments[[Array]::IndexOf($Arguments,'--validate-pm2-json') + 1]
+        $raw=[IO.File]::ReadAllText($path)
+        if ($raw -notmatch '"USERNAME"\s*:' -or $raw -notmatch '"username"\s*:') { throw 'Simulated PM2 JSON did not retain case-distinct environment keys.' }
+        $states=[ordered]@{}
+        foreach ($name in @('ag-test-api-primary-1','ags-test-student-api-primary-1')) { if ($script:Pm2State.ContainsKey($name)) { $states[$name]=$script:Pm2State[$name].status } }
+        return @(($states | ConvertTo-Json -Compress))
+    }
+    if ($Module -eq 'helper.db.rebuild_database') {
+        Add-Event 'migration'
+        if ($script:Failure -eq 'migration') { throw 'synthetic migration failure' }
+        if ($StreamOutput) { Write-Host 'SIMULATED_MIGRATION_PROGRESS' }
+    }
     return @()
 }
 function Invoke-RestMethod($Uri, $TimeoutSec) { Add-Event 'health'; return @{status='healthy'} }
+
+function pm2([string]$Operation, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Arguments) {
+    $global:LASTEXITCODE=0
+    switch ($Operation) {
+        'jlist' {
+            $items=@()
+            foreach ($name in @('ag-test-api-primary-1','ags-test-student-api-primary-1')) {
+                if ($script:Pm2State.ContainsKey($name)) {
+                    $p=$script:Pm2State[$name]
+                    $items += '{"name":"'+$name+'","pm2_env":{"pm_cwd":"'+$p.cwd+'","pm_exec_path":"'+$p.python+'","status":"'+$p.status+'","env":{"AG_DB_DATABASE":"'+$p.database+'","USERNAME":"safe-a","username":"safe-b"}}}'
+                }
+            }
+            Write-Output ('['+($items -join ',')+']')
+        }
+        'delete' {
+            $name=$Arguments[0]
+            if (-not $script:Pm2State.Remove($name)) { $global:LASTEXITCODE=1 }
+            Write-Output 'SIMULATED_PM2_DELETE_OUTPUT'
+        }
+        'stop' {
+            $name=$Arguments[0]
+            if (-not $script:Pm2State.ContainsKey($name)) { $global:LASTEXITCODE=1 }
+            else { $script:Pm2State[$name].status='stopped' }
+            Write-Output 'SIMULATED_PM2_STOP_OUTPUT'
+        }
+        'start' {
+            $name=$Arguments[[Array]::IndexOf($Arguments,'--only') + 1]
+            if ($script:InterruptAfterDelete) { $script:InterruptAfterDelete=$false;$global:LASTEXITCODE=1;Write-Output 'SIMULATED_PM2_START_INTERRUPTED';break }
+            $script:Pm2State[$name]=[pscustomobject]@{status='online';cwd=$script:RepositoryRoot;python=(Join-Path $script:RepositoryRoot 'venv\Scripts\python.exe');database='AGB2B_COPY'}
+            Write-Output 'SIMULATED_PM2_START_OUTPUT'
+        }
+        default { $global:LASTEXITCODE=1;Write-Output 'SIMULATED_PM2_UNKNOWN_OUTPUT' }
+    }
+}
 
 $script:SaveStateOriginal = (Get-Command Save-State).ScriptBlock
 function Save-State($State) {
@@ -179,6 +235,7 @@ Invoke-TestCase 'Refresh orders preflight, stopped APIs, restore, migration, and
     New-TestEnvironment
     $script:TestMode=$true
     $result=Invoke-RefreshWorkflow
+    Assert-True ($result -is [int]) 'Workflow must return exactly an integer exit code'
     Assert-Equal $result 0 'Refresh should complete'
     $names=@($script:Events)
     Assert-True ([Array]::IndexOf($names, 'sql-permissions') -lt [Array]::IndexOf($names, 'pm2-stop')) 'SQL permission preflight must precede stop'
@@ -254,6 +311,25 @@ Invoke-TestCase 'Completed-state Resume verifies idempotently without restoring'
     Assert-True ($script:Events -notcontains 'restore') 'Completed-state Resume must not restore'
     Assert-True ($script:Events -contains 'migration') 'Completed-state Resume must run idempotent final verification'
     Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'complete' 'Completed checkpoint must remain complete'
+}
+Invoke-TestCase 'PM2 helpers route native output to host and recover a delete/start interruption' {
+    New-TestEnvironment
+    $python=Join-Path $script:RepositoryRoot 'venv\Scripts\python.exe'
+    Assert-TargetedPm2Processes $python $script:RepositoryRoot
+    $script:InterruptAfterDelete=$true
+    $interrupted=$false
+    try { [void](& $script:InvokeTargetedPm2Original 'start-fresh' $python $script:RepositoryRoot) }
+    catch { $interrupted=$true }
+    Assert-True $interrupted 'Test must interrupt after delete and before start'
+    Assert-True (-not $script:Pm2State.ContainsKey('ag-test-api-primary-1')) 'Interrupted API should be absent'
+    Assert-TargetedPm2Processes $python $script:RepositoryRoot
+    $returned=@(& $script:InvokeTargetedPm2Original 'start-fresh' $python $script:RepositoryRoot)
+    Assert-Equal $returned.Count 0 'PM2 operational output must not leak into the workflow success pipeline'
+    foreach ($name in @('ag-test-api-primary-1','ags-test-student-api-primary-1')) {
+        Assert-True ($script:Pm2State.ContainsKey($name)) "Approved API $name must be recreated"
+        Assert-Equal $script:Pm2State[$name].status 'online' "Approved API $name must be online"
+    }
+    Assert-Equal $script:Pm2State.Count 2 'Only the two approved APIs may be started'
 }
 
 Remove-Item $script:Root -Recurse -Force -ErrorAction SilentlyContinue
