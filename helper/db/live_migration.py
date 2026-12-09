@@ -273,7 +273,9 @@ def migration_grant_psy_capacity_to_ins_ocon(
 ) -> None:
     """
     Grant one unit of each PSY package to existing accounts in the supplied roles.
-    Default scope is ins/ocon; the school migration passes only sch.
+    Default scope is ins/ocon; the separately marked school migration passes
+    only sch. Together the two migrations cover every eligible existing
+    purchaser in all three roles without replaying either role family.
 
     Existing balances are incremented, never replaced. Missing capacity
     parents are created only when absent, and missing package rows are

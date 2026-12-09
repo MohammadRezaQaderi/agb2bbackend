@@ -12,13 +12,13 @@ Each new package row starts with `total_allowed=1`, `allowed=1`, and `used=0`.
 
 ## Existing accounts
 
-Live migration `2026_12_04_grant_psy_capacity_to_ins_ocon` grants one additional unit of each of the 14 new PSY packages to every existing `ins` and `ocon` account.
+The live migration grants one additional unit of each of the 14 newly introduced PSY packages to every existing eligible `ins`, `ocon`, and `sch` account. The grants use two existing, independently marked migrations: `2026_12_04_grant_psy_capacity_to_ins_ocon` covers `ins` and `ocon`, and `2026_12_05_grant_psy_capacity_to_sch` explicitly covers `sch`.
 
 - Existing PSY balances are incremented; `used` is never changed.
 - If an eligible account has no capacity parent, one parent row is created. Missing PSY package rows are then created with one unit.
 - A `capacity_logs` row is written for each grant, linked to the actual package row and its parent capacity.
 - Duplicate PSY rows or a missing capacity parent stop the migration.
-- Existing `sch` accounts are not included; new `sch` signups still receive all packages.
+- Existing `sch` accounts are explicitly included by the second migration; new `sch` signups receive one unit of every available package through the signup path.
 - Existing zero AG/SCL balances are not backfilled. Existing AG/SCL duplicates and counter anomalies are outside this migration.
 
 ## Deployment order
@@ -29,4 +29,4 @@ Live migration `2026_12_04_grant_psy_capacity_to_ins_ocon` grants one additional
 4. Run the live migration **before** deploying the updated signup code. This prevents a newly registered account from receiving the PSY grant from both the migration and the new signup path.
 5. Deploy the updated backend signup code.
 
-The migration is tracked in `dbo.schema_migrations`. Its package updates, audit-log inserts, and migration marker are committed together. No live database operation is performed by this source change.
+Each migration is tracked in `dbo.schema_migrations`. Its package updates, audit-log inserts, and migration marker are committed together. The final verifier compares expected and actual package and audit grants separately for INS, OCON, and SCH. A completed COPY already carrying both grant markers and durable grant evidence is verified in place; the runner does not replay either historical grant migration or alter the completed database. No live database operation is performed by this source change.

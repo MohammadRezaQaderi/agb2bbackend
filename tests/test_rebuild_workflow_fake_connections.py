@@ -477,6 +477,52 @@ def test_grant_inventory_requires_exact_package_and_audit_coverage():
         rebuild.validate_grant_inventory(users, packages, audits + [audits[0]])
 
 
+def test_grant_inventory_reports_expected_and_actual_counts_for_each_purchaser_role():
+    users = [(7, "ins"), (8, "ins"), (9, "ocon"), (10, "sch"), (11, "sch"), (12, "sch")]
+    packages = []
+    audits = []
+    package_id = 1
+    for user_id, role in users:
+        for package_name in rebuild.PSY:
+            packages.append((user_id, role, package_name, package_id, user_id, user_id, 1, 0, 1))
+            audits.append((user_id, package_name, user_id, package_id, 1, 0, 1))
+            package_id += 1
+
+    report = rebuild.validate_grant_inventory(users, packages, audits)
+
+    assert report["roles"] == {
+        "ins": {
+            "users": 2,
+            "expected_grants": 2 * len(rebuild.PSY),
+            "actual_package_grants": 2 * len(rebuild.PSY),
+            "actual_audit_grants": 2 * len(rebuild.PSY),
+            "remaining": 2 * len(rebuild.PSY),
+            "used": 0,
+        },
+        "ocon": {
+            "users": 1,
+            "expected_grants": len(rebuild.PSY),
+            "actual_package_grants": len(rebuild.PSY),
+            "actual_audit_grants": len(rebuild.PSY),
+            "remaining": len(rebuild.PSY),
+            "used": 0,
+        },
+        "sch": {
+            "users": 3,
+            "expected_grants": 3 * len(rebuild.PSY),
+            "actual_package_grants": 3 * len(rebuild.PSY),
+            "actual_audit_grants": 3 * len(rebuild.PSY),
+            "remaining": 3 * len(rebuild.PSY),
+            "used": 0,
+        },
+    }
+
+    incomplete_school_packages = [row for row in packages if not (row[0] == 10 and row[2] == rebuild.PSY[0])]
+    incomplete_school_audits = [row for row in audits if not (row[0] == 10 and row[1] == rebuild.PSY[0])]
+    with pytest.raises(RuntimeError, match="coverage is incomplete"):
+        rebuild.validate_grant_inventory(users, incomplete_school_packages, incomplete_school_audits)
+
+
 def test_read_only_diagnosis_mode_returns_without_migration_writes(monkeypatch):
     conn = StrictConnection()
     calls = []

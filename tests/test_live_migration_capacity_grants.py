@@ -74,3 +74,18 @@ def test_live_migration_stops_before_writes_when_psy_package_rows_are_duplicated
         )
         for statement, _ in cursor.statements
     )
+
+
+def test_school_grant_dry_run_explicitly_targets_sch_users(capsys):
+    cursor = DryRunCursor(eligible_users=3)
+
+    migration_grant_psy_capacity_to_ins_ocon(
+        None,
+        cursor,
+        dry_run=True,
+        role_parameters=("sch",),
+    )
+
+    output = capsys.readouterr().out
+    assert f"{len(PACKAGE_NAMES)} PSY packages to 3 sch users" in output
+    assert any("u.[role] IN (?)" in statement and params == ("sch",) for statement, params in cursor.statements)

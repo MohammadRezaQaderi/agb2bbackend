@@ -2863,20 +2863,30 @@ def validate_grant_inventory(role_rows, package_rows, audit_rows):
         )
         actual_logs[key] = True
     require(set(actual_logs) == expected, "Initial grant audit coverage is incomplete.")
+    role_grant_counts = {}
+    for role in ROLES:
+        eligible_count = sum(value == role for value in purchasers.values())
+        expected_count = eligible_count * len(PSY)
+        actual_package_count = sum(purchasers[key[0]] == role for key in actual_packages)
+        actual_audit_count = sum(purchasers[key[0]] == role for key in actual_logs)
+        require(
+            actual_package_count == expected_count and actual_audit_count == expected_count,
+            f"{role.upper()} PSY grant inventory differs: expected {expected_count}, "
+            f"found {actual_package_count} package rows and {actual_audit_count} audit rows.",
+        )
+        role_grant_counts[role] = {
+            "users": eligible_count,
+            "expected_grants": expected_count,
+            "actual_package_grants": actual_package_count,
+            "actual_audit_grants": actual_audit_count,
+            "remaining": sum(actual_packages[key][2] for key in actual_packages if purchasers[key[0]] == role),
+            "used": sum(actual_packages[key][3] for key in actual_packages if purchasers[key[0]] == role),
+        }
     return {
         "purchasers": len(purchasers),
         "package_rows": len(actual_packages),
         "grant_logs": len(actual_logs),
-        "roles": {
-            role: {
-                "users": sum(value == role for value in purchasers.values()),
-                "packages": sum(purchasers[key[0]] == role for key in actual_packages),
-                "remaining": sum(actual_packages[key][2] for key in actual_packages if purchasers[key[0]] == role),
-                "used": sum(actual_packages[key][3] for key in actual_packages if purchasers[key[0]] == role),
-                "grant_logs": sum(purchasers[key[0]] == role for key in actual_logs),
-            }
-            for role in ROLES
-        },
+        "roles": role_grant_counts,
     }
 
 
