@@ -300,8 +300,8 @@ if /I "%~1"=="jlist" (
 set /p STATE=<"%PM2_TEST_STATE%"
 if /I "%~1"=="delete" (
   >>"%PM2_TEST_DELETE_LOG%" echo %~2
-  if /I "%~2"=="ag-test-api-primary-1" set "STATE=!STATE:A=!"
-  if /I "%~2"=="ags-test-student-api-primary-1" set "STATE=!STATE:B=!"
+  if /I "%~2"=="ag-test-api-primary-1" set "STATE=B"
+  if /I "%~2"=="ags-test-student-api-primary-1" set "STATE=A"
   >"%PM2_TEST_STATE%" echo !STATE!
   echo SIMULATED_PM2_DELETE_OUTPUT
   exit /b 0
@@ -316,8 +316,8 @@ if /I "%~1"=="start" (
     echo SIMULATED_PM2_START_INTERRUPTED
     exit /b 19
   )
-  if /I "%~4"=="ag-test-api-primary-1" if "!STATE:A=!"=="!STATE!" set "STATE=!STATE! A"
-  if /I "%~4"=="ags-test-student-api-primary-1" if "!STATE:B=!"=="!STATE!" set "STATE=!STATE! B"
+  if /I "%~4"=="ag-test-api-primary-1" set "STATE=A B"
+  if /I "%~4"=="ags-test-student-api-primary-1" set "STATE=A B"
   >"%PM2_TEST_STATE%" echo !STATE!
   echo SIMULATED_PM2_START_OUTPUT
   exit /b 0
