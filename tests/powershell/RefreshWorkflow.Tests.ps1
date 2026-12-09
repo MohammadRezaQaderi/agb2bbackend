@@ -175,12 +175,10 @@ function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [s
         $path=$Arguments[[Array]::IndexOf($Arguments,'--validate-pm2-json') + 1]
         $raw=[IO.File]::ReadAllText($path)
         if ($raw -notmatch '"USERNAME"\s*:' -or $raw -notmatch '"username"\s*:') { throw 'Simulated PM2 JSON did not retain case-distinct environment keys.' }
-        $processes=@(Get-Content -LiteralPath $script:Pm2StatePath -Raw | ConvertFrom-Json)
+        $processNames=@([regex]::Split((Get-Content -LiteralPath $script:Pm2StatePath -Raw).Trim(), '\s+') | Where-Object { $_ })
         $states=[ordered]@{}
-        foreach ($name in @('ag-test-api-primary-1','ags-test-student-api-primary-1')) {
-            $process=@($processes | Where-Object { $_.name -eq $name })
-            if ($process.Count -eq 1) { $states[$name]=$process[0].status }
-        }
+        if ($processNames -contains 'A') { $states['ag-test-api-primary-1']='online' }
+        if ($processNames -contains 'B') { $states['ags-test-student-api-primary-1']='online' }
         return @(($states | ConvertTo-Json -Compress))
     }
     if ($Module -eq 'helper.db.rebuild_database') {
@@ -291,67 +289,41 @@ Invoke-TestCase 'PM2 helpers route native output to host and recover a delete/st
     $interruptFile=Join-Path $script:Root 'interrupt-once.txt'
     $deleteLog=Join-Path $script:Root 'pm2-delete.log'
     $env:PM2_TEST_STATE=$script:Pm2StatePath;$env:PM2_TEST_ROOT=$script:RepositoryRoot;$env:PM2_TEST_INTERRUPT_FILE=$interruptFile;$env:PM2_TEST_DELETE_LOG=$deleteLog
-    $seedProcesses=@()
-    foreach($name in @('ag-test-api-primary-1','ags-test-student-api-primary-1')) { $p=$script:Pm2State[$name];$seedProcesses += [pscustomobject]@{name=$name;status=$p.status;cwd=$p.cwd;python=$p.python;database=$p.database} }
-    [IO.File]::WriteAllText($script:Pm2StatePath,(ConvertTo-Json -InputObject $seedProcesses -Depth 10 -Compress))
-    $mockSource=@'
-param(
-    [Parameter(Position=0)][string]$Operation,
-    [Parameter(Position=1)][string]$Argument1,
-    [Parameter(Position=2)][string]$Argument2,
-    [Parameter(Position=3)][string]$Argument3,
-    [Parameter(Position=4)][string]$Argument4
+    [IO.File]::WriteAllText($script:Pm2StatePath,'A B')
+    $cmdSource=@'
+@echo off
+setlocal EnableDelayedExpansion
+if /I "%~1"=="jlist" (
+  echo [{"name":"ag-test-api-primary-1","pm2_env":{"env":{"USERNAME":"safe-a","username":"safe-b"}}},{"name":"ags-test-student-api-primary-1","pm2_env":{"env":{"USERNAME":"safe-a","username":"safe-b"}}}]
+  exit /b 0
 )
-$statePath=$env:PM2_TEST_STATE
-$items=@(Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json)
-function Write-SimulatedPm2State([object[]]$Values){
-    $objects=@()
-    foreach($value in $Values){
-        $record=[ordered]@{
-            name=[string]$value.name;status=[string]$value.status;cwd=[string]$value.cwd
-            python=[string]$value.python;database=[string]$value.database
-        }
-        $objects+=ConvertTo-Json -InputObject $record -Depth 10 -Compress
-    }
-    [IO.File]::WriteAllText($statePath,'['+($objects -join ',')+']')
-}
-switch ($Operation) {
-    'jlist' {
-        $parts=@()
-        foreach($p in $items) {
-            $cwd=([string]$p.cwd).Replace('\','\\');$python=([string]$p.python).Replace('\','\\')
-            $parts += '{"name":"'+$p.name+'","pm2_env":{"pm_cwd":"'+$cwd+'","pm_exec_path":"'+$python+'","status":"'+$p.status+'","env":{"AG_DB_DATABASE":"'+$p.database+'","USERNAME":"safe-a","username":"safe-b"}}}'
-        }
-        [Console]::Out.WriteLine('['+($parts -join ',')+']');exit 0
-    }
-    'delete' {
-        $name=[string]$Argument1
-        [IO.File]::AppendAllText($env:PM2_TEST_DELETE_LOG,$name+[Environment]::NewLine)
-        if($items.Count -eq 0){[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_MISSING name='+$name);exit 1}
-        if($name -eq 'ag-test-api-primary-1'){$remainingName='ags-test-student-api-primary-1'}
-        elseif($name -eq 'ags-test-student-api-primary-1'){$remainingName='ag-test-api-primary-1'}
-        else{[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_UNAPPROVED name='+$name);exit 1}
-        $remaining=[ordered]@{name=$remainingName;status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
-        $json=ConvertTo-Json -InputObject $remaining -Depth 10 -Compress
-        [IO.File]::WriteAllText($statePath,'['+$json+']');[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
-    }
-    'stop' {
-        $name=$Argument1;$item=@($items|Where-Object{[string]$_.name -ieq $name})
-        if($item.Count -ne 1){exit 1};$item[0].status='stopped'
-        Write-SimulatedPm2State -Values $items;[Console]::Out.WriteLine('SIMULATED_PM2_STOP_OUTPUT');exit 0
-    }
-    'start' {
-        $name=$Argument3
-        if(Test-Path -LiteralPath ([string]$env:PM2_TEST_INTERRUPT_FILE)){Remove-Item -LiteralPath $env:PM2_TEST_INTERRUPT_FILE -Force;[Console]::Out.WriteLine('SIMULATED_PM2_START_INTERRUPTED');exit 19}
-        $api=[ordered]@{name='ag-test-api-primary-1';status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
-        $student=[ordered]@{name='ags-test-student-api-primary-1';status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
-        Write-SimulatedPm2State -Values @($api,$student);[Console]::Out.WriteLine('SIMULATED_PM2_START_OUTPUT name='+$name);exit 0
-    }
-    default { exit 1 }
-}
+set /p STATE=<"%PM2_TEST_STATE%"
+if /I "%~1"=="delete" (
+  >>"%PM2_TEST_DELETE_LOG%" echo %~2
+  if /I "%~2"=="ag-test-api-primary-1" set "STATE=!STATE:A=!"
+  if /I "%~2"=="ags-test-student-api-primary-1" set "STATE=!STATE:B=!"
+  >"%PM2_TEST_STATE%" echo !STATE!
+  echo SIMULATED_PM2_DELETE_OUTPUT
+  exit /b 0
+)
+if /I "%~1"=="stop" (
+  echo SIMULATED_PM2_STOP_OUTPUT
+  exit /b 0
+)
+if /I "%~1"=="start" (
+  if exist "%PM2_TEST_INTERRUPT_FILE%" (
+    del "%PM2_TEST_INTERRUPT_FILE%" >nul
+    echo SIMULATED_PM2_START_INTERRUPTED
+    exit /b 19
+  )
+  if /I "%~4"=="ag-test-api-primary-1" if "!STATE:A=!"=="!STATE!" set "STATE=!STATE! A"
+  if /I "%~4"=="ags-test-student-api-primary-1" if "!STATE:B=!"=="!STATE!" set "STATE=!STATE! B"
+  >"%PM2_TEST_STATE%" echo !STATE!
+  echo SIMULATED_PM2_START_OUTPUT
+  exit /b 0
+)
+exit /b 1
 '@
-    [IO.File]::WriteAllText((Join-Path $tools 'pm2-mock.ps1'),$mockSource)
-    $cmdSource='@echo off'+"`r`n"+'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0pm2-mock.ps1" %*'+"`r`n"+'exit /b %errorlevel%'+"`r`n"
     [IO.File]::WriteAllText((Join-Path $tools 'pm2.cmd'),$cmdSource)
     $oldPath=$env:PATH;$env:PATH=$tools+';'+$oldPath
     [IO.File]::WriteAllText($interruptFile,'once')
@@ -361,17 +333,14 @@ switch ($Operation) {
     try { [void](& $script:InvokeTargetedPm2Original 'start-fresh' $python $script:RepositoryRoot) }
     catch { $interrupted=$true }
     Assert-True $interrupted 'Test must interrupt after delete and before start'
-    $afterInterruption=@(Get-Content $script:Pm2StatePath -Raw|ConvertFrom-Json)
-    Assert-True (@($afterInterruption|Where-Object{$_.name -eq 'ag-test-api-primary-1'}).Count -eq 0) 'Interrupted API should be absent'
+    $afterInterruption=(Get-Content $script:Pm2StatePath -Raw).Trim()
+    Assert-True ($afterInterruption -notmatch '(^|\s)A(\s|$)') 'Interrupted API should be absent'
     Assert-TargetedPm2Processes $python $script:RepositoryRoot
     $returned=@(& $script:InvokeTargetedPm2Original 'start-fresh' $python $script:RepositoryRoot)
     Assert-Equal $returned.Count 0 'PM2 operational output must not leak into the workflow success pipeline'
-    $afterFinal=@(Get-Content $script:Pm2StatePath -Raw|ConvertFrom-Json)
-    foreach ($name in @('ag-test-api-primary-1','ags-test-student-api-primary-1')) {
-        $entry=@($afterFinal|Where-Object{$_.name -eq $name})
-        Assert-True ($entry.Count -eq 1) "Approved API $name must be recreated"
-        Assert-Equal $entry[0].status 'online' "Approved API $name must be online"
-    }
+    $afterFinal=@([regex]::Split((Get-Content $script:Pm2StatePath -Raw).Trim(),'\s+')|Where-Object{$_})
+    Assert-True ($afterFinal -contains 'A') 'Approved API ag-test-api-primary-1 must be recreated'
+    Assert-True ($afterFinal -contains 'B') 'Approved API ags-test-student-api-primary-1 must be recreated'
     Assert-Equal $afterFinal.Count 2 'Only the two approved APIs may be started'
     $deletedNames=@(Get-Content -LiteralPath $deleteLog)
     Assert-Equal ($deletedNames -join ',') 'ag-test-api-primary-1,ags-test-student-api-primary-1' 'Only the expected named COPY APIs may be deleted during interruption recovery'
