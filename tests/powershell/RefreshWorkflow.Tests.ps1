@@ -305,7 +305,14 @@ param(
 $statePath=$env:PM2_TEST_STATE
 $items=@(Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json)
 function Write-SimulatedPm2State([object[]]$Values){
-    $objects=@($Values | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 10 -Compress })
+    $objects=@()
+    foreach($value in $Values){
+        $record=[ordered]@{
+            name=[string]$value.name;status=[string]$value.status;cwd=[string]$value.cwd
+            python=[string]$value.python;database=[string]$value.database
+        }
+        $objects+=ConvertTo-Json -InputObject $record -Depth 10 -Compress
+    }
     [IO.File]::WriteAllText($statePath,'['+($objects -join ',')+']')
 }
 switch ($Operation) {
