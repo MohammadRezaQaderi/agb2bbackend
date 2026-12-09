@@ -342,10 +342,10 @@ switch ($Operation) {
     }
     'start' {
         $name=$Argument3
-        if(Test-Path $env:PM2_TEST_INTERRUPT_FILE){Remove-Item $env:PM2_TEST_INTERRUPT_FILE -Force;[Console]::Out.WriteLine('SIMULATED_PM2_START_INTERRUPTED');exit 19}
-        $items=@($items|Where-Object{$_.name -ne $name})
-        $items += [pscustomobject]@{name=$name;status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
-        Write-SimulatedPm2State -Values $items;[Console]::Out.WriteLine('SIMULATED_PM2_START_OUTPUT');exit 0
+        if(Test-Path -LiteralPath ([string]$env:PM2_TEST_INTERRUPT_FILE)){Remove-Item -LiteralPath $env:PM2_TEST_INTERRUPT_FILE -Force;[Console]::Out.WriteLine('SIMULATED_PM2_START_INTERRUPTED');exit 19}
+        $api=[ordered]@{name='ag-test-api-primary-1';status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
+        $student=[ordered]@{name='ags-test-student-api-primary-1';status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
+        Write-SimulatedPm2State -Values @($api,$student);[Console]::Out.WriteLine('SIMULATED_PM2_START_OUTPUT name='+$name);exit 0
     }
     default { exit 1 }
 }
