@@ -72,6 +72,7 @@ def _texts(path):
     ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("level", [0.0, 0.45, 1.0])
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, level):
     history = [PsyAttempt(_labels(0.4), datetime(2026, 9, 1))]  # old entry without answers
@@ -90,6 +91,7 @@ def test_summary_shows_dash_for_risk_of_attempts_without_answers():
     assert summary.variables["[T2_RISK]"] == "۰"
 
 
+@pytest.mark.private_docx
 def test_parent_report_fields_and_blocks(tmp_path):
     parent = ocd.build_plans(_context(_labels(0.5), {"85": 2, "89": 1, "90": 1}))[3]
     scores = ocd.score(_labels(0.5), {"85": 2, "89": 1, "90": 1})

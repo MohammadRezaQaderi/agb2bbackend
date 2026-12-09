@@ -53,6 +53,7 @@ def _texts(path):
     ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("labels", [SAMPLE, _labels(*([30] * 8)), _labels(50, 10, 50, 10, 50, 10, 50, 10)])
 def test_templates_fill_without_placeholders_and_with_eight_distinct_tubes(tmp_path, labels):
     report, summary = gardner.build_plans(_context(labels))

@@ -44,6 +44,7 @@ def _texts(path):
     ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("values", list(itertools.product((5, 40), repeat=5))[::5])
 def test_templates_fill_and_keep_one_result_per_factor(tmp_path, values):
     report, summary = neo.build_plans(_context(_labels(*values)))

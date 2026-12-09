@@ -79,6 +79,7 @@ def _texts(path):
     ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("share, correct", [(0.1, 10), (0.6, 36), (0.95, 58)])
 def test_templates_fill_without_placeholders_or_markers(tmp_path, share, correct):
     answers = {str(q): 1 for q in RAVEN_IDS}

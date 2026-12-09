@@ -68,6 +68,7 @@ def _texts(path):
     ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("labels", [_labels(), _labels(0.5, 0.5, 0.5), _labels(0.0, 0.0, 1.0)])
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, labels):
     history = [PsyAttempt(_labels(0.4, 0.4, 0.4), datetime(2026, 9, 1))]

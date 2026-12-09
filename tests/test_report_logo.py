@@ -74,6 +74,7 @@ def _ink_box(picture: Path, color) -> tuple[int, int, int, int]:
     return mask.getbbox()
 
 
+@pytest.mark.private_docx
 @needs_templates
 @pytest.mark.parametrize("key", LOGO_SLOTS)
 def test_only_the_logo_slot_changes(key, tmp_path):
@@ -92,6 +93,7 @@ def test_only_the_logo_slot_changes(key, tmp_path):
     assert changed == {f"word/_rels/{part}.rels" for part in SLOT_PARTS[key]}
 
 
+@pytest.mark.private_docx
 @needs_templates
 @pytest.mark.parametrize("key", LOGO_SLOTS)
 def test_generated_package_is_valid(key, tmp_path):
@@ -113,6 +115,7 @@ def test_generated_package_is_valid(key, tmp_path):
                     assert posixpath.normpath(f"word/{relation.get('Target')}").replace("word//", "") in names
 
 
+@pytest.mark.private_docx
 @needs_templates
 @pytest.mark.parametrize("key", LOGO_SLOTS)
 @pytest.mark.parametrize("size", [(900, 300), (300, 900), (400, 400), (40, 20), (3000, 1500)])
@@ -135,6 +138,7 @@ def test_logo_keeps_its_proportions_inside_the_slot(key, size, tmp_path):
         assert image.width / image.height == pytest.approx(report_logo._drawing_aspect(part, relation), rel=0.05)
 
 
+@pytest.mark.private_docx
 @needs_templates
 def test_transparent_jpeg_and_webp_logos(tmp_path):
     transparent = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
@@ -170,6 +174,7 @@ def _unusable_logos(folder: Path) -> dict[str, object]:
     }
 
 
+@pytest.mark.private_docx
 @needs_templates
 def test_absent_or_unusable_logo_leaves_the_template_untouched(tmp_path, caplog):
     folder = _unpack("scl/Report5.docx", tmp_path / "docx")
@@ -204,6 +209,7 @@ def test_configured_default_is_used_only_without_a_usable_own_logo(tmp_path, mon
     assert load_logo(tmp_path / "nope.png").getpixel((5, 5)) == BLUE
 
 
+@pytest.mark.private_docx
 @needs_templates
 def test_unknown_template_logo_keeps_the_document(tmp_path, monkeypatch, caplog):
     folder = _unpack("scl/Report6.docx", tmp_path / "docx")
@@ -213,6 +219,7 @@ def test_unknown_template_logo_keeps_the_document(tmp_path, monkeypatch, caplog)
     assert _files(folder) == before and "no recognisable logo slot" in caplog.text
 
 
+@pytest.mark.private_docx
 @needs_templates
 def test_template_logo_file_survives_when_another_picture_uses_it(tmp_path):
     folder = _unpack("scl/Report5.docx", tmp_path / "docx")
@@ -268,6 +275,7 @@ def _generate(report: int, folder: Path, logo, monkeypatch) -> Path:
     return output
 
 
+@pytest.mark.private_docx
 @needs_templates
 @pytest.mark.parametrize("report", [5, 6])
 def test_logos_do_not_leak_between_organizations(report, tmp_path, monkeypatch):
@@ -359,6 +367,7 @@ def _soffice() -> str | None:
     return None
 
 
+@pytest.mark.private_docx
 @needs_templates
 @pytest.mark.skipif(_soffice() is None or shutil.which("pdftoppm") is None, reason="needs LibreOffice and pdftoppm")
 @pytest.mark.parametrize("key", ["scl/Report4.docx", "scl/Report5.docx", "scl/Report6.docx"])

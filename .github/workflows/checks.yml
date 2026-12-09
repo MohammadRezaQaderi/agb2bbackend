@@ -9,8 +9,6 @@ on:
 jobs:
   python:
     runs-on: ubuntu-latest
-    environment:
-      name: private-report-templates
     permissions:
       contents: read
     steps:
@@ -22,37 +20,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y unixodbc-dev
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
-      - name: Download private report-template release asset
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          GH_TOKEN: ${{ secrets.REPORT_TEMPLATE_READ_TOKEN }}
-          REPORT_TEMPLATE_SOURCE_REPOSITORY: ${{ vars.REPORT_TEMPLATE_SOURCE_REPOSITORY }}
-          REPORT_TEMPLATE_RELEASE_TAG: ${{ vars.REPORT_TEMPLATE_RELEASE_TAG }}
-          REPORT_TEMPLATE_ARCHIVE_SHA256: ${{ vars.REPORT_TEMPLATE_ARCHIVE_SHA256 }}
-        run: |
-          if [[ -z "$GH_TOKEN" || -z "$REPORT_TEMPLATE_SOURCE_REPOSITORY" || -z "$REPORT_TEMPLATE_RELEASE_TAG" || ! "$REPORT_TEMPLATE_ARCHIVE_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
-            echo "::error::Private report-template provisioning is not configured. See helper/db/README.md."
-            exit 1
-          fi
-          mkdir -m 700 -p "$RUNNER_TEMP/private-report-templates"
-          if ! gh release download "$REPORT_TEMPLATE_RELEASE_TAG" \
-            --repo "$REPORT_TEMPLATE_SOURCE_REPOSITORY" \
-            --pattern "agb2b-report-templates.zip" \
-            --dir "$RUNNER_TEMP/private-report-templates" >/dev/null 2>&1; then
-            echo "::error::Private report-template release asset could not be read."
-            exit 1
-          fi
-      - name: Verify and stage private report templates
-        env:
-          REPORT_TEMPLATE_ARCHIVE_SHA256: ${{ vars.REPORT_TEMPLATE_ARCHIVE_SHA256 }}
-        run: >-
-          python scripts/provision_private_report_templates.py
-          --archive "$RUNNER_TEMP/private-report-templates/agb2b-report-templates.zip"
-          --archive-sha256 "$REPORT_TEMPLATE_ARCHIVE_SHA256"
-          --target "$GITHUB_WORKSPACE/report_templates"
       - name: Run checks
-        env:
-          PYTEST_ADDOPTS: --tb=no --show-capture=no
         run: python scripts/checks.py
 
   pytest:

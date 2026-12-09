@@ -220,6 +220,7 @@ def _soffice():
     return None
 
 
+@pytest.mark.private_docx
 @pytest.mark.skipif(_soffice() is None or not TEMPLATE.is_file(), reason="needs LibreOffice and the Report5 template")
 def test_libreoffice_builds_every_factor_header_table_after_repair(tmp_path):
     """Fabricated reproducer of the real failure: without the repair LibreOffice

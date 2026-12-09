@@ -10,7 +10,7 @@ CHECKS = (
     (sys.executable, "-m", "ruff", "check", "."),
     (sys.executable, "-m", "ruff", "check", "tests", "--select", "E4,E7,E9,F,I"),
     (sys.executable, "-m", "ruff", "format", "--check", "tests"),
-    (sys.executable, "-m", "pytest", "-q"),
+    (sys.executable, "-m", "pytest", "-q", "-m", "not private_docx"),
     (sys.executable, "-c", "from main import app; assert app.routes"),
 )
 

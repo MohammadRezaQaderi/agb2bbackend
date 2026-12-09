@@ -168,6 +168,7 @@ def test_split_run_replacement_preserves_runs():
     )
 
 
+@pytest.mark.private_docx
 def test_repository_template_contains_exact_report1_media_and_shared_logo():
     template = Path(word_helper.REPORT1_TEMPLATE)
     with zipfile.ZipFile(template) as archive:
@@ -198,6 +199,7 @@ def test_png_logo_is_converted_to_jpeg_without_changing_docx_target(tmp_path):
         assert image.mode == "RGB"
 
 
+@pytest.mark.private_docx
 def test_first_report_generation_keeps_docx_and_requires_nonempty_pdf(tmp_path, monkeypatch):
     chart_dir = tmp_path / "charts"
     rendered = render_report_media(build_chart_data(representative_labels()), chart_dir)

@@ -66,6 +66,7 @@ def _texts(path):
     ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("answer_id", [1, 3, 5])
 def test_templates_fill_without_tokens_or_markers(tmp_path, answer_id):
     labels, answers = _answered(answer_id, **{"59": 3})

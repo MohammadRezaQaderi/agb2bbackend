@@ -71,6 +71,7 @@ def _texts(path):
     ]
 
 
+@pytest.mark.private_docx
 @pytest.mark.parametrize("good", [1.0, 0.6, 0.35, 0.0])
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, good):
     history = [PsyAttempt(_labels(0.5), datetime(2026, 9, 1))]
@@ -83,6 +84,7 @@ def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, go
             assert not any(re.fullmatch(rf"{family}\d+", text) for text in texts), family
 
 
+@pytest.mark.private_docx
 def test_self_esteem_level_two_uses_fixed_closing_marker(tmp_path):
     labels = _labels(
         1.0, **{"generalSE.social": 18, "professionalSE.social": 5, "socialSE.social": 5, "familySE.social": 5}

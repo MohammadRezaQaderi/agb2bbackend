@@ -48,6 +48,7 @@ def _texts(path):
         _labels(e=17, i=17, s=14, n=14),
     ],
 )
+@pytest.mark.private_docx
 def test_templates_fill_with_one_type_and_four_preferences(tmp_path, labels):
     scores = mbti.score(labels)
     for plan in mbti.build_plans(_context(labels)):

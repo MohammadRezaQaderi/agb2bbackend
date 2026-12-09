@@ -102,6 +102,7 @@ def _cells_with_blocks_missing(tree) -> list:
     return [cell for cell in tree.getroot().iter(f"{W}tc") if not _blocks(cell) or _blocks(cell)[-1].tag != f"{W}p"]
 
 
+@pytest.mark.private_docx
 @needs_templates
 @pytest.mark.parametrize("level", [1, 2, 3, 4])
 @pytest.mark.parametrize("report, boxes", [(3, 16), (4, 8)])
@@ -126,6 +127,7 @@ def test_filtered_boxes_keep_borders_and_content(report, boxes, level, tmp_path)
     assert etree.tostring(root) == once
 
 
+@pytest.mark.private_docx
 @needs_templates
 def test_tables_outside_the_boxes_are_untouched(tmp_path):
     tree = _filter(3, _template(3, tmp_path), 3)
@@ -183,6 +185,7 @@ def _lost_boxes(tree, docx: Path) -> list[str]:
     return lost
 
 
+@pytest.mark.private_docx
 @needs_templates
 @needs_libreoffice
 @pytest.mark.parametrize("report, level", [(3, 3), (3, 4), (4, 1), (4, 3)])
@@ -195,6 +198,7 @@ def test_libreoffice_keeps_outline_and_stripe_of_every_box(report, level, tmp_pa
     assert _lost_boxes(tree, docx) == []
 
 
+@pytest.mark.private_docx
 @needs_templates
 def test_report3_generator_repairs_its_boxes(tmp_path, monkeypatch):
     template = _template(3, tmp_path / "template")
@@ -220,6 +224,7 @@ def test_report3_generator_repairs_its_boxes(tmp_path, monkeypatch):
     _assert_valid_boxes(output, 16)
 
 
+@pytest.mark.private_docx
 @needs_templates
 def test_report4_generator_repairs_its_boxes(tmp_path, monkeypatch):
     output = tmp_path / "out.docx"
@@ -266,6 +271,7 @@ def _box(paragraphs: int, color: str) -> str:
     )
 
 
+@pytest.mark.private_docx
 @needs_templates
 @needs_libreoffice
 @pytest.mark.skipif(shutil.which("pdftoppm") is None, reason="needs pdftoppm")

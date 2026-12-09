@@ -93,6 +93,7 @@ def _texts(path):
         _labels(**{s: 5 for s in ("love.needs", "survive.needs", "freedom.needs", "power.needs", "game.needs")}),
     ],
 )
+@pytest.mark.private_docx
 def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, labels):
     history = [PsyAttempt(_labels(), datetime(2026, 9, 1))]
     plans = needs.build_plans(_context(labels, history))
@@ -104,6 +105,7 @@ def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, la
             assert not any(re.fullmatch(rf"{family}\d+", text) for text in texts), family
 
 
+@pytest.mark.private_docx
 def test_teacher_sheet_fills_dotted_name_fields(tmp_path):
     teacher = needs.build_plans(_context(_labels()))[4]
     assert teacher.keep == {"Teacherprofile1"}

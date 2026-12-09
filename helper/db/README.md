@@ -506,40 +506,38 @@ identity and recovery paths, no duplicate phone groups, an enabled trusted
 unique `users.phone` index, and fail-closed authentication/recovery behavior.
 No account may be selected, merged, or deleted based on phone lookup alone.
 
-## Report template CI assets
+## CI and complete local test coverage
 
-Required report DOCX templates are ignored by Git (`*.docx`) and this repository
-contains the original 49 approved report files used by local rendering checks.
-Their exact relative paths and SHA-256 digests are in
-[`scripts/private_report_template_manifest.json`](../../scripts/private_report_template_manifest.json).
-The consolidated commit's full offline checks passed against these files:
-**660 passed, 5 skipped**.
+Report tests remain in the repository. Tests that need the ignored private DOCX
+files are explicitly marked `private_docx`; synthetic report logic, report
+catalog/API behavior, authentication, payment, migration, and capacity tests
+remain in the asset-independent CI selection.
 
-The exact archive is published in the owner-controlled private repository
-[`agb2b-private-assets`](https://github.com/MohammadRezaQaderi/agb2b-private-assets),
-release [`report-templates-v1.0.0`](https://github.com/MohammadRezaQaderi/agb2b-private-assets/releases/tag/report-templates-v1.0.0).
-GitHub reports the release as immutable. Its `agb2b-report-templates.zip`
-archive SHA-256 is
-`2f78ffda101b1a7686bb59d54216247c343621587cd1bea8bdccdbc27d27455f`.
-The three `agb2bbackend` repository variables are configured with that source,
-tag, and digest.
+Run the CI-equivalent static checks and asset-independent suite with:
 
-The full-suite Python job uses the `private-report-templates` environment,
-which requires review by `MohammadRezaQaderi`; only same-repository PRs may
-download the asset. GitHub does not pass secrets to fork-triggered workflows.
-The read token is scoped to the download step. Download output is suppressed,
-pytest tracebacks and captured output are disabled in CI to avoid document
-content in logs, and the workflow does not cache or upload the private files.
-The provisioning script verifies the archive digest and every file digest,
-rejects extra/missing/unsafe entries, and stages them with owner-only
-permissions on the ephemeral runner. Provisioning regressions cover integrity
-failures, unexpected inventory, cleanup, and overwrite refusal.
+```bash
+python scripts/checks.py
+```
 
-The remaining owner action is to create a fine-grained personal access token
-with read-only **Contents** permission on only `agb2b-private-assets`, then add
-it as the **environment secret** `REPORT_TEMPLATE_READ_TOKEN` under
-`agb2bbackend` → Settings → Environments → `private-report-templates`.
-Do not paste the token into chat or put it in a repository-level secret. After
-adding it, approve the environment deployment for the reviewed PR run and
-confirm the full-check Python job passes. No report assets belong in this
-repository, public storage, or unrestricted workflow artifacts.
+That command runs pinned Ruff checks, formatting checks, the complete suite
+excluding only `private_docx` tests, and an application import check. CI also
+runs the focused capacity and payment test job. The underlying CI test selection
+is `python -m pytest -q -m "not private_docx"`. The complete local suite runs
+with the original approved templates available at `report_templates/`:
+
+```bash
+python -m pytest -q
+```
+
+To run just the DOCX-dependent integration tests locally:
+
+```bash
+python -m pytest -q -m private_docx
+```
+
+The templates remain ignored by Git; no workflow downloads, caches, or publishes
+them. The owner-controlled private asset repository and its versioned release
+are retained separately and are not part of CI. The latest full local run with
+those templates passed: **660 passed, 5 skipped**. CI coverage excludes only
+tests explicitly marked `private_docx`; it does not skip or weaken the
+asset-independent report logic or application tests.
