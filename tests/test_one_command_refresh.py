@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from helper.db import rebuild_database
-from helper.db.refresh_safety import validate_move_plan, validate_refresh_policy
 from helper.db.rebuild_guards import database_generation, verify_rebuild_connection
+from helper.db.refresh_safety import validate_move_plan, validate_refresh_policy
 
 
 class GenerationCursor:
