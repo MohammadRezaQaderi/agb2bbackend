@@ -304,6 +304,10 @@ param(
 )
 $statePath=$env:PM2_TEST_STATE
 $items=@(Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json)
+function Write-SimulatedPm2State([object[]]$Values){
+    $objects=@($Values | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 10 -Compress })
+    [IO.File]::WriteAllText($statePath,'['+($objects -join ',')+']')
+}
 switch ($Operation) {
     'jlist' {
         $parts=@()
@@ -321,19 +325,19 @@ switch ($Operation) {
         # Keep the mock's list mutation independent of PowerShell's case-insensitive
         # property binder, which also models PM2's duplicate-case JSON payload.
         $remaining=@($items | Select-Object -Skip 1)
-        [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($remaining) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
+        Write-SimulatedPm2State -Values $remaining;[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
     }
     'stop' {
         $name=$Argument1;$item=@($items|Where-Object{[string]$_.name -ieq $name})
         if($item.Count -ne 1){exit 1};$item[0].status='stopped'
-        [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($items) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_STOP_OUTPUT');exit 0
+        Write-SimulatedPm2State -Values $items;[Console]::Out.WriteLine('SIMULATED_PM2_STOP_OUTPUT');exit 0
     }
     'start' {
         $name=$Argument3
         if(Test-Path $env:PM2_TEST_INTERRUPT_FILE){Remove-Item $env:PM2_TEST_INTERRUPT_FILE -Force;[Console]::Out.WriteLine('SIMULATED_PM2_START_INTERRUPTED');exit 19}
         $items=@($items|Where-Object{$_.name -ne $name})
         $items += [pscustomobject]@{name=$name;status='online';cwd=$env:PM2_TEST_ROOT;python=(Join-Path $env:PM2_TEST_ROOT 'venv\Scripts\python.exe');database='AGB2B_COPY'}
-        [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($items) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_START_OUTPUT');exit 0
+        Write-SimulatedPm2State -Values $items;[Console]::Out.WriteLine('SIMULATED_PM2_START_OUTPUT');exit 0
     }
     default { exit 1 }
 }
