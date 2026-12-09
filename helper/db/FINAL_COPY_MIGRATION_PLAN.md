@@ -1,5 +1,35 @@
 # AGB2B_COPY final migration runbook
 
+## Physical final-copy acceptance record
+
+The operator completed the production snapshot migration into `AGB2B_COPY` on
+2026-12-09 using the workflow validated at commit
+`044a4a00d5a80a86d55822fb3e3cc62c07330a7e`. The completed database backup is
+`AGB2B_COPY_COMPLETED_20261209.bak`; `RESTORE VERIFYONLY WITH CHECKSUM` passed.
+The operator reported `FINAL_COPY_MIGRATION_COMPLETE`, durable completion and
+independent verification, and confirmed production `AGB2B` remained untouched.
+
+Accepted physical results:
+
+- Account reconciliation passed; final user count: 18,900.
+- Eligible purchasers: 1,993; PSY capacity grants: 27,902.
+- Quiz attempts: 65,254; quiz answers: 5,117,864; independent full quiz
+  verification passed.
+- Purchase schema verification passed. Purchase smoke, replay/idempotency and
+  rollback verification passed for `ins`, `sch`, and `ocon`.
+- The completed backup passed checksum verification.
+
+The two retained duplicate-phone groups are `9241/11468` and `5901/11926`.
+They are accepted compatibility exceptions for this COPY migration only. All
+four accounts and their relationships remain preserved. This acceptance does
+not establish strict production-ready identity verification or authorize
+phone-based account selection, merging, or deletion. Strict production
+readiness still requires owner-resolved identities and recovery paths, unique
+phone ownership, and an enabled trusted unique phone index.
+
+This record describes the operator-reported physical outcome; it does not
+change the migration implementation, approval rules, or target guards.
+
 Run the existing guarded migration implementation through one entrypoint:
 `helper.db.rebuild_database --final-copy`. The runner derives current quiz counts,
 checks the actual SQL Server/database identity on its connection and every child,
