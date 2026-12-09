@@ -1,11 +1,16 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [ValidateSet('Refresh', 'Resume')]
-    [string]$Mode,
+    [ValidateSet('', 'Refresh', 'Resume')]
+    [string]$Mode = '',
+    [switch]$InitializePolicy,
+    [switch]$TestMode,
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$EnvironmentFile = (Join-Path (Split-Path -Parent $PSScriptRoot) '.env'),
-    [string]$PrivatePolicy = 'C:\ProgramData\AGB2B\refresh-policy.json'
+    [string]$PrivatePolicy = 'C:\ProgramData\AGB2B\refresh-policy.json',
+    [string]$PriorPreview = 'C:\migration-private\refresh-20261209-144036\preview.json',
+    [string]$PriorManifest = 'C:\migration-private\refresh-20261209-144036\runtime-approved.json',
+    [string]$RedisPasswordFile = 'C:\Users\Administrator\AppData\Local\AGB2B-private\redis-password.txt',
+    [string]$StateDirectory = 'C:\ProgramData\AGB2B'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,13 +18,15 @@ Set-StrictMode -Version Latest
 $SourceDatabase = 'AGB2B'
 $DestinationDatabase = 'AGB2B_COPY'
 $AllowedApiNames = @('ag-test-api-primary-1', 'ags-test-student-api-primary-1')
-$StateRoot = 'C:\ProgramData\AGB2B'
+$StateRoot = $StateDirectory
 $StateFile = Join-Path $StateRoot 'refresh-state.json'
 $LockFile = Join-Path $StateRoot 'refresh.lock'
 $HeldLock = $null
 $StoppedApis = $false
 $MigrationSucceeded = $false
 $SqlConnection = $null
+$WorkflowCompleted = $false
+$ApiStartupAttempted = $false
 
 function Read-LocalEnvironment([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'Required local environment file is missing.' }
@@ -52,6 +59,25 @@ function Assert-PrivateAcl([string]$Path) {
 function Read-JsonPrivate([string]$Path) {
     Assert-PrivateAcl $Path
     return Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+}
+
+function Assert-ApplicationEnvironment() {
+    $required = @{
+        AG_ENV = 'production'
+        AG_DB_DATABASE = 'AGB2B_COPY'
+        AG_BASE_PATH = 'D:\WebSites\TestProjects'
+        AG_REDIS_CACHE_OTP = 'verify_cache_AGB2B_COPY'
+        AG_REDIS_QUEUE_NAME = 'userAGB2BCOPYReport'
+        AG_LIBREOFFICE_PATH = 'D:\Program Files\LibreOffice\program\soffice.exe'
+    }
+    foreach ($name in $required.Keys) {
+        $actual = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if ([string]$actual -ine [string]$required[$name]) { throw "Required production COPY application setting $name differs from its verified value." }
+    }
+    if ($env:AG_MELLAT_ENABLED -match '^(?i:true|yes|1|on)$') { throw 'Mellat must remain disabled.' }
+    foreach ($name in @('AG_DB_SERVER', 'AG_DB_UID', 'AG_DB_PWD', 'AG_PASSWORD_SECRET_KEY', 'AG_KAVENEGAR_API_KEY', 'AG_REDIS_HOST', 'AG_REDIS_PORT', 'AG_REDIS_DB')) {
+        if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name, 'Process'))) { throw "Required application setting $name is missing." }
+    }
 }
 
 function Open-Sql([string]$Catalog = 'master') {
@@ -96,13 +122,71 @@ function Get-DatabaseIdentity($Connection, [string]$Database, [switch]$AllowMiss
     return $table.Rows[0]
 }
 
+function Get-VerifiedRestoreRecord($Connection, [string]$BackupSetGuid, [long]$BaselineRestoreId, [switch]$AllowMissing) {
+    $guid = Quote-SqlLiteral $BackupSetGuid
+    $table = Invoke-Reader $Connection ("SELECT rh.restore_history_id,rh.restore_date,bs.backup_set_uuid,rh.destination_database_name FROM msdb.dbo.restorehistory rh JOIN msdb.dbo.backupset bs ON bs.backup_set_id=rh.backup_set_id WHERE rh.destination_database_name=N'AGB2B_COPY' AND bs.backup_set_uuid=" + $guid + " ORDER BY rh.restore_history_id")
+    $latest = Invoke-Reader $Connection "SELECT TOP (1) rh.restore_history_id,bs.backup_set_uuid,rh.destination_database_name FROM msdb.dbo.restorehistory rh LEFT JOIN msdb.dbo.backupset bs ON bs.backup_set_id=rh.backup_set_id WHERE rh.destination_database_name=N'AGB2B_COPY' ORDER BY rh.restore_history_id DESC"
+    if ($table.Rows.Count -eq 0 -and $AllowMissing) {
+        $latestId = if ($latest.Rows.Count -eq 0) { 0L } else { [long]$latest.Rows[0]['restore_history_id'] }
+        if ($latestId -ne $BaselineRestoreId) { throw 'Another restore occurred after this workflow saved its pre-restore checkpoint.' }
+        return $null
+    }
+    if ($table.Rows.Count -ne 1) { throw 'The verified backup must have exactly one COPY restore-history record.' }
+    if ($latest.Rows.Count -ne 1 -or [string]$latest.Rows[0]['backup_set_uuid'] -ine $BackupSetGuid -or
+        [long]$latest.Rows[0]['restore_history_id'] -ne [long]$table.Rows[0]['restore_history_id']) {
+        throw 'A different or repeated restore replaced the expected COPY restore operation.'
+    }
+    return $table.Rows[0]
+}
+
+function Get-LatestCopyRestoreId($Connection) {
+    $latest = Invoke-Reader $Connection "SELECT TOP (1) restore_history_id FROM msdb.dbo.restorehistory WHERE destination_database_name=N'AGB2B_COPY' ORDER BY restore_history_id DESC"
+    if ($latest.Rows.Count -eq 0) { return 0L }
+    return [long]$latest.Rows[0]['restore_history_id']
+}
+
+function Complete-RestoreGenerationCapture($Connection, $State, [string]$Python, [string]$Root) {
+    $restore = Get-VerifiedRestoreRecord $Connection ([string]$State.backup_set_guid) ([long]$State.restore_history_baseline_id)
+    if ($State.restore_history_id -and [long]$State.restore_history_id -ne [long]$restore['restore_history_id']) {
+        throw 'COPY restore history no longer matches the durable restore operation.'
+    }
+    $destination = Get-DatabaseIdentity $Connection $DestinationDatabase
+    if ($State.destination_database_guid -and [string]$State.destination_database_guid -ine [string]$destination['database_guid']) {
+        throw 'COPY database identity changed after the recorded restore.'
+    }
+    Invoke-NonQuery $Connection 'ALTER DATABASE [AGB2B_COPY] SET ALLOW_SNAPSHOT_ISOLATION ON;'
+    $snapshot = Invoke-Reader $Connection "SELECT snapshot_isolation_state FROM sys.databases WHERE name=N'AGB2B_COPY'"
+    if ($snapshot.Rows.Count -ne 1 -or [int]$snapshot.Rows[0]['snapshot_isolation_state'] -ne 1) { throw 'COPY snapshot isolation could not be verified after restore/recovery.' }
+    $State.restore_history_id = [long]$restore['restore_history_id']
+    $State.restore_date_utc = ([datetime]$restore['restore_date']).ToUniversalTime().ToString('o')
+    $State.destination_database_guid = [string]$destination['database_guid']
+    Set-RefreshStage $State 'restore_verified'
+    Save-State $State
+    $generation = Get-DatabaseGeneration $Python $Root
+    $confirm = Get-VerifiedRestoreRecord $Connection ([string]$State.backup_set_guid) ([long]$State.restore_history_baseline_id)
+    if ([long]$confirm['restore_history_id'] -ne [long]$State.restore_history_id) {
+        throw 'Another restore occurred while capturing the restored database generation.'
+    }
+    $State.generation = $generation
+    $State.generation_captured_utc = [DateTime]::UtcNow.ToString('o')
+    Set-RefreshStage $State 'restored'
+    Save-State $State
+}
+
 function Set-PrivateStateAcl([string]$Path) {
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     & icacls $Path /inheritance:r /grant:r "$($identity):(OI)(CI)F" 'SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not restrict the migration state directory ACL.' }
 }
 
+function Set-PrivateFileAcl([string]$Path) {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    & icacls $Path /inheritance:r /grant:r "$($identity):F" 'SYSTEM:F' 'BUILTIN\Administrators:F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not restrict a private migration file ACL.' }
+}
+
 function Save-State($State) {
+    Assert-StateSchema $State
     $temporary = "$StateFile.tmp"
     $json = $State | ConvertTo-Json -Depth 20
     [IO.File]::WriteAllText($temporary, $json, [Text.UTF8Encoding]::new($false))
@@ -110,7 +194,92 @@ function Save-State($State) {
     Move-Item -LiteralPath $temporary -Destination $StateFile -Force
 }
 
-function Invoke-RefreshRestore($Connection, $Policy, $State) {
+function Get-RefreshStateProperties() {
+    return @(
+        'workflow_id', 'mode', 'source_database', 'destination_database',
+        'sql_connection_address', 'expected_server_name', 'source_database_guid',
+        'destination_database_guid', 'backup_path', 'backup_set_guid',
+        'restore_history_baseline_id', 'restore_history_id', 'restore_date_utc', 'generation', 'generation_captured_utc',
+        'stage', 'previous_stage', 'started_utc', 'completed_utc', 'account_policy_path'
+    )
+}
+
+function New-RefreshState([string]$ModeValue, $Policy, [string]$AccountPolicyPath) {
+    return [pscustomobject][ordered]@{
+        workflow_id = [guid]::NewGuid().ToString('N')
+        mode = $ModeValue
+        source_database = $SourceDatabase
+        destination_database = $DestinationDatabase
+        sql_connection_address = [string]$Policy.sql_connection_address
+        expected_server_name = [string]$Policy.expected_server_name
+        source_database_guid = $null
+        destination_database_guid = $null
+        backup_path = $null
+        backup_set_guid = $null
+        restore_history_baseline_id = $null
+        restore_history_id = $null
+        restore_date_utc = $null
+        generation = $null
+        generation_captured_utc = $null
+        stage = 'preflight'
+        previous_stage = $null
+        started_utc = [DateTime]::UtcNow.ToString('o')
+        completed_utc = $null
+        account_policy_path = $AccountPolicyPath
+    }
+}
+
+function Set-RefreshStage($State, [string]$NextStage) {
+    $transitions = @{
+        preflight = @('backup_verified')
+        backup_verified = @('restore_verified')
+        restore_verified = @('restored')
+        restored = @('migration_in_progress')
+        migration_in_progress = @('migration_verified')
+        migration_verified = @('complete')
+        complete = @()
+    }
+    if ($NextStage -eq $State.stage) { return }
+    if ($NextStage -notin $transitions[[string]$State.stage]) { throw 'Illegal durable refresh stage transition.' }
+    $State.previous_stage = [string]$State.stage
+    $State.stage = $NextStage
+}
+
+function Assert-StateSchema($State) {
+    if ($null -eq $State) { throw 'Durable refresh state is missing.' }
+    $actual = @($State.PSObject.Properties.Name | Sort-Object)
+    $expected = @(Get-RefreshStateProperties | Sort-Object)
+    if (Compare-Object $actual $expected) { throw 'Durable refresh state schema is incomplete or contains unknown fields.' }
+    if ($State.source_database -ne $SourceDatabase -or $State.destination_database -ne $DestinationDatabase -or
+        -not $State.workflow_id -or -not $State.sql_connection_address -or
+        $State.expected_server_name -ne 'AFRANET-1HD5S7I' -or
+        $State.stage -notin @('preflight', 'backup_verified', 'restore_verified', 'restored', 'migration_in_progress', 'migration_verified', 'complete')) {
+        throw 'Durable refresh state target, generation, or stage is invalid.'
+    }
+    $expectedPrevious = @{
+        preflight = $null; backup_verified = 'preflight'; restore_verified = 'backup_verified'
+        restored = 'restore_verified'; migration_in_progress = 'restored'
+        migration_verified = 'migration_in_progress'; complete = 'migration_verified'
+    }
+    if ($State.previous_stage -ne $expectedPrevious[[string]$State.stage]) {
+        throw 'Durable refresh state stage transition evidence is invalid.'
+    }
+    if ($State.stage -in @('restore_verified', 'restored', 'migration_in_progress', 'migration_verified', 'complete') -and
+        (-not $State.backup_path -or -not $State.backup_set_guid -or -not $State.source_database_guid)) {
+        throw 'Durable refresh state is missing the verified source backup identity.'
+    }
+    if ($State.stage -in @('backup_verified', 'restore_verified', 'restored', 'migration_in_progress', 'migration_verified', 'complete') -and
+        $null -eq $State.restore_history_baseline_id) { throw 'Durable refresh state is missing its pre-restore history checkpoint.' }
+    if ($State.stage -in @('restored', 'migration_in_progress', 'migration_verified', 'complete') -and
+        (-not $State.restore_history_id -or -not $State.destination_database_guid -or -not $State.generation)) {
+        throw 'Durable post-restore state is missing backup or exact restore identity evidence.'
+    }
+    if ($State.stage -eq 'restore_verified' -and (-not $State.restore_history_id -or -not $State.destination_database_guid)) {
+        throw 'Durable restore checkpoint is missing exact SQL Server restore evidence.'
+    }
+}
+
+function Invoke-RefreshRestore($Connection, $Policy, $State, [string]$Python, [string]$Root) {
     $sourceIdentityBefore = Get-DatabaseIdentity $Connection $SourceDatabase
     $sourceFiles = Invoke-Reader $Connection ("SELECT physical_name FROM sys.master_files WHERE database_id=DB_ID(" + (Quote-SqlLiteral $SourceDatabase) + ")")
     $backupPath = Join-Path $Policy.backup_directory ("AGB2B_FINAL_" + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.bak')
@@ -121,18 +290,38 @@ function Invoke-RefreshRestore($Connection, $Policy, $State) {
     Invoke-NonQuery $Connection ('RESTORE VERIFYONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ' WITH CHECKSUM;')
     $header = Invoke-Reader $Connection ('RESTORE HEADERONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ';')
     if ($header.Rows.Count -ne 1 -or $header.Rows[0]['DatabaseName'] -ne $SourceDatabase -or [int]$header.Rows[0]['BackupType'] -ne 1 -or
-        [string]$header.Rows[0]['ServerName'] -ine [string]$Policy.sql_server -or [string]$header.Rows[0]['BackupSetGUID'] -eq '' -or
+        [string]$header.Rows[0]['ServerName'] -ine [string]$Policy.expected_server_name -or [string]$header.Rows[0]['BackupSetGUID'] -eq '' -or
         -not $header.Columns.Contains('IsCopyOnly') -or -not [bool]$header.Rows[0]['IsCopyOnly'] -or
         -not $header.Columns.Contains('HasBackupChecksums') -or -not [bool]$header.Rows[0]['HasBackupChecksums'] -or
         [datetime]$header.Rows[0]['DatabaseCreationDate'] -ne [datetime]$sourceIdentityBefore['create_date']) {
         throw 'Verified backup header does not identify a full AGB2B database backup.'
     }
+    $State.backup_path = $backupPath
+    $State.backup_set_guid = [string]$header.Rows[0]['BackupSetGUID']
+    $State.source_database_guid = [string]$sourceIdentityBefore['database_guid']
+    $State.restore_history_baseline_id = Get-LatestCopyRestoreId $Connection
+    Set-RefreshStage $State 'backup_verified'
+    Save-State $State
     $sourceIdentityAfter = Get-DatabaseIdentity $Connection $SourceDatabase
     if ($sourceIdentityBefore['database_name'] -ne $sourceIdentityAfter['database_name'] -or
         [string]$sourceIdentityBefore['create_date'] -ne [string]$sourceIdentityAfter['create_date'] -or
         [string]$sourceIdentityBefore['database_guid'] -ne [string]$sourceIdentityAfter['database_guid']) {
         throw 'Source database identity changed while its backup was being created.'
     }
+    Invoke-RestoreVerifiedBackup $Connection $Policy $State $Python $Root
+}
+
+function Invoke-RestoreVerifiedBackup($Connection, $Policy, $State, [string]$Python, [string]$Root) {
+    $backupPath = [string]$State.backup_path
+    Invoke-NonQuery $Connection ('RESTORE VERIFYONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ' WITH CHECKSUM;')
+    $header = Invoke-Reader $Connection ('RESTORE HEADERONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ';')
+    if ($header.Rows.Count -ne 1 -or $header.Rows[0]['DatabaseName'] -ne $SourceDatabase -or
+        [string]$header.Rows[0]['BackupSetGUID'] -ine [string]$State.backup_set_guid -or
+        [string]$header.Rows[0]['ServerName'] -ine [string]$State.expected_server_name -or
+        -not [bool]$header.Rows[0]['IsCopyOnly'] -or -not [bool]$header.Rows[0]['HasBackupChecksums']) {
+        throw 'Saved source backup no longer matches the durable verified backup identity.'
+    }
+    $sourceFiles = Invoke-Reader $Connection ("SELECT physical_name FROM sys.master_files WHERE database_id=DB_ID(" + (Quote-SqlLiteral $SourceDatabase) + ")")
     $list = Invoke-Reader $Connection ('RESTORE FILELISTONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ';')
     if ($list.Rows.Count -lt 1) { throw 'Backup contains no physical database files.' }
     $moves = [Collections.Generic.List[string]]::new()
@@ -165,8 +354,7 @@ function Invoke-RefreshRestore($Connection, $Policy, $State) {
     $movePlan = [ordered]@{ destination_database = $DestinationDatabase; source_paths = @($sourcePathArray); move_paths = @($movePaths); owners = @($moveOwners) } | ConvertTo-Json -Depth 10 -Compress
     [IO.File]::WriteAllText($movePlanPath, $movePlan, [Text.UTF8Encoding]::new($false))
     Assert-PrivateAcl $movePlanPath
-    Push-Location $RepositoryRoot
-    try { & $Python -u -m helper.db.refresh_safety --validate-move-plan $movePlanPath; if ($LASTEXITCODE -ne 0) { throw 'Restore target path validation failed.' } } finally { Pop-Location }
+    [void](Invoke-PythonModule $Python $Root 'helper.db.refresh_safety' @('--validate-move-plan', $movePlanPath))
     $target = Get-DatabaseIdentity $Connection $DestinationDatabase -AllowMissing
     $targetName = Quote-SqlIdentifier $DestinationDatabase
     if ($target) { Invoke-NonQuery $Connection ("ALTER DATABASE $targetName SET SINGLE_USER WITH ROLLBACK IMMEDIATE;") }
@@ -178,52 +366,93 @@ function Invoke-RefreshRestore($Connection, $Policy, $State) {
         try { Invoke-NonQuery $Connection "ALTER DATABASE $targetName SET MULTI_USER;" } catch { }
     }
     Invoke-NonQuery $Connection "ALTER DATABASE $targetName SET ALLOW_SNAPSHOT_ISOLATION ON;"
-    $State.backup_path = $backupPath
-    $State.backup_set_guid = [string]$header.Rows[0]['BackupSetGUID']
-    $State.source_server = Get-ServerIdentity $Connection
-    $State.source_database = $SourceDatabase
-    $State.source_database_guid = [string]$sourceIdentityBefore['database_guid']
-    $State.destination_database = $DestinationDatabase
-    $restoredBackup = Invoke-Reader $Connection ("SELECT TOP (1) bs.backup_set_uuid FROM msdb.dbo.restorehistory rh LEFT JOIN msdb.dbo.backupset bs ON bs.backup_set_id=rh.backup_set_id WHERE rh.destination_database_name=N'AGB2B_COPY' ORDER BY rh.restore_history_id DESC")
-    if ($restoredBackup.Rows.Count -ne 1 -or [string]$restoredBackup.Rows[0]['backup_set_uuid'] -ine [string]$header.Rows[0]['BackupSetGUID']) { throw 'Destination restore history does not identify the just-verified source backup.' }
-    $State.stage = 'restored'
-    Save-State $State
+    Complete-RestoreGenerationCapture $Connection $State $Python $Root
     Write-Host 'STAGE_PASS backup_verified_restore_snapshot_isolation'
 }
 
-function Assert-TargetedPm2Processes() {
-    $processJson = & pm2 jlist 2>$null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect PM2 process identities.' }
-    $processes = ([string]$processJson | ConvertFrom-Json)
+function Assert-TargetedPm2Processes([string]$Python, [string]$Root) {
+    [void](Get-Pm2TargetStates $Python $Root)
+}
+
+function Get-Pm2TargetStates([string]$Python, [string]$Root) {
+    $processJson = @(& pm2 jlist 2>$null) -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($processJson)) { throw 'Could not inspect PM2 process identities.' }
+    $jsonPath = Join-Path $StateRoot 'pm2-processes.json'
+    [IO.File]::WriteAllText($jsonPath, $processJson, [Text.UTF8Encoding]::new($false))
+    Assert-PrivateAcl $jsonPath
+    try {
+        Push-Location $Root
+        try {
+            $validated = Invoke-PythonModule $Python $Root 'helper.db.refresh_safety' @('--validate-pm2-json', $jsonPath, '--repository-root', $Root)
+        } finally { Pop-Location }
+        return ([string]($validated -join '') | ConvertFrom-Json)
+    } finally { Remove-Item -LiteralPath $jsonPath -Force -ErrorAction SilentlyContinue }
+}
+
+function Assert-Pm2Status([string]$ExpectedStatus, [string]$Python, [string]$Root) {
+    $states = Get-Pm2TargetStates $Python $Root
     foreach ($name in $AllowedApiNames) {
-        $matches = @($processes | Where-Object { $_.name -eq $name })
-        if ($matches.Count -ne 1) { throw 'Expected exactly one process for each approved COPY API.' }
-        $process = $matches[0]
-        $cwd = [IO.Path]::GetFullPath([string]$process.pm2_env.pm_cwd).TrimEnd('\')
-        if ($cwd -ieq 'D:\WebSites\AGB2B' -or $cwd.StartsWith('D:\WebSites\AGB2B\', [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to stop/restart an API hosted from the protected old application directory.' }
-        $configuredDb = ''
-        if ($process.pm2_env.env -and $process.pm2_env.env.PSObject.Properties['AG_DB_DATABASE']) { $configuredDb = [string]$process.pm2_env.env.AG_DB_DATABASE }
-        if ($configuredDb -and $configuredDb -ne $DestinationDatabase) { throw 'A named API is not configured for AGB2B_COPY.' }
+        if ([string]$states.$name -ne $ExpectedStatus) { throw "Approved COPY API did not reach expected PM2 status $ExpectedStatus." }
     }
 }
 
-function Invoke-TargetedPm2([string]$Action) {
+function Invoke-TargetedPm2([string]$Action, [string]$Python, [string]$Root) {
+    $env:PYTHON_PATH = $Python
     foreach ($name in $AllowedApiNames) {
-        if ($Action -eq 'restart') { & pm2 restart $name --update-env 2>$null } else { & pm2 stop $name 2>$null }
-        if ($LASTEXITCODE -ne 0) { throw "PM2 failed the targeted $Action action for an approved COPY API." }
+        if ($Action -eq 'start-fresh') {
+            & pm2 delete $name 2>$null
+            if ($LASTEXITCODE -ne 0) { throw 'PM2 could not remove a stopped COPY API before ecosystem startup.' }
+            Push-Location $Root
+            try {
+                & pm2 start (Join-Path $Root 'deployment\ecosystem.config.js') --only $name --update-env 2>$null
+                if ($LASTEXITCODE -ne 0) { throw 'Ecosystem-based targeted COPY API startup failed.' }
+            } finally { Pop-Location }
+        } else {
+            & pm2 stop $name 2>$null
+            if ($LASTEXITCODE -ne 0) { throw "PM2 failed the targeted $Action action for an approved COPY API." }
+        }
     }
+    if ($Action -eq 'stop') {
+        $stopped = $false
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            try { Assert-Pm2Status 'stopped' $Python $Root; $stopped = $true; break } catch { Start-Sleep -Seconds 1 }
+        }
+        if (-not $stopped) { throw 'Both approved COPY APIs were not confirmed stopped before database operations.' }
+    }
+    if ($Action -eq 'start-fresh') { Assert-Pm2Status 'online' $Python $Root }
 }
 
-function Get-TargetSummary() {
+function Stop-TargetedApisBestEffort([string]$Python, [string]$Root) {
+    $stopErrors = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in $AllowedApiNames) {
+        $stopped = $false
+        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            try {
+                & pm2 stop $name 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) { $stopped = $true; break }
+            } catch { }
+            Start-Sleep -Seconds 1
+        }
+        if (-not $stopped) { $stopErrors.Add($name) }
+    }
+    if ($stopErrors.Count -gt 0) { throw ('Could not stop approved COPY API process(es): ' + ($stopErrors -join ', ')) }
+    $verified = $false
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        try { Assert-Pm2Status 'stopped' $Python $Root; $verified = $true; break } catch { Start-Sleep -Seconds 1 }
+    }
+    if (-not $verified) { throw 'Failure cleanup could not confirm both approved COPY APIs stopped.' }
+}
+
+function Get-TargetSummary([string]$ExpectedServerName) {
     $connection = Open-Sql $DestinationDatabase
     try {
-        if ((Get-ServerIdentity $connection) -ine [string]$env:AG_DB_SERVER) { throw 'Final report target server differs from the authorized server.' }
+        if ((Get-ServerIdentity $connection) -ine $ExpectedServerName) { throw 'Final report target server differs from the authorized server.' }
         $query = "SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')) AS server_name, DB_NAME() AS database_name, (SELECT COUNT_BIG(*) FROM dbo.users) AS users, (SELECT COUNT_BIG(*) FROM dbo.quiz_attempt) AS attempts, (SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer) AS answers; SELECT u.role,COUNT_BIG(*) AS grant_rows FROM dbo.capacity_logs l JOIN dbo.users u ON u.user_id=l.user_id WHERE l.package_name LIKE 'PSY[_]%' AND l.[change]=1 GROUP BY u.role ORDER BY u.role;"
         $command = $connection.CreateCommand(); $command.CommandText = $query; $command.CommandTimeout = 0
         $reader = $command.ExecuteReader()
         try {
             $reader.Read() | Out-Null
-            if ([string]$reader['database_name'] -ne $DestinationDatabase -or [string]$reader['server_name'] -ine [string]$env:AG_DB_SERVER) { throw 'Final report database identity differs from authorized COPY.' }
+            if ([string]$reader['database_name'] -ne $DestinationDatabase -or [string]$reader['server_name'] -ine $ExpectedServerName) { throw 'Final report database identity differs from authorized COPY.' }
             $summary = [ordered]@{ users = [long]$reader['users']; quiz_attempts = [long]$reader['attempts']; quiz_answers = [long]$reader['answers']; psy_grant_rows_by_role = @() }
             if ($reader.NextResult()) { while ($reader.Read()) { $summary.psy_grant_rows_by_role += [ordered]@{ role = [string]$reader['role']; rows = [long]$reader['grant_rows'] } } }
             return $summary
@@ -240,134 +469,154 @@ function Get-DatabaseGeneration([string]$Python, [string]$Root) {
     return $token
 }
 
-try {
-    Add-Type -AssemblyName System.Data
-    $RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
-    if ($RepositoryRoot.TrimEnd('\') -ieq 'D:\WebSites\AGB2B') { throw 'Do not run the migration coordinator from the protected old application directory.' }
-    New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null
-    if ((Get-Item -LiteralPath $StateRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Migration state directory cannot be a reparse point.' }
-    Set-PrivateStateAcl $StateRoot
-    Assert-PrivateAcl $EnvironmentFile
-    Read-LocalEnvironment $EnvironmentFile
-    $policy = Read-JsonPrivate $PrivatePolicy
-    if ($env:AG_DB_UID -eq '' -or $env:AG_DB_PWD -eq '' -or $env:AG_DB_SERVER -eq '') { throw 'Database environment credentials or server are not configured.' }
-    if ($env:AG_PASSWORD_SECRET_KEY -eq '' -or $env:AG_KAVENEGAR_API_KEY -eq '') { throw 'Required existing application encryption or SMS configuration is missing.' }
-    if ($env:AG_MELLAT_ENABLED -match '^(?i:true|yes|1|on)$') { throw 'Mellat must remain disabled during refresh and migration.' }
-    if ($policy.source_database -ne $SourceDatabase -or $policy.destination_database -ne $DestinationDatabase -or
-        $policy.sql_server -ne $env:AG_DB_SERVER) { throw 'Private migration policy target does not exactly match the authorized source, destination, and server.' }
-    foreach ($directory in @($policy.backup_directory, $policy.data_directory, $policy.log_directory)) {
-        if (-not [IO.Path]::IsPathRooted([string]$directory)) { throw 'Private policy file paths must be absolute.' }
-    }
-    if (-not (Test-Path -LiteralPath (Split-Path -Parent $policy.backup_directory) -PathType Container)) { throw 'Backup parent directory is unavailable.' }
-    if (-not [IO.Path]::IsPathRooted([string]$policy.account_policy_path) -or ([IO.Path]::GetFullPath([string]$policy.account_policy_path)).StartsWith([IO.Path]::GetFullPath($RepositoryRoot), [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Private account policy must be an absolute path outside the repository.' }
-    $accountPolicy = Read-JsonPrivate ([string]$policy.account_policy_path)
-    if ($accountPolicy.format_version -ne 1) { throw 'Unsupported private account migration policy format.' }
-    $Python = Join-Path $RepositoryRoot 'venv\Scripts\python.exe'
-    if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { $Python = 'python' }
-    $env:AG_DB_DATABASE = $DestinationDatabase
-    $env:AG_FINAL_COPY_MODE = '1'
-    $env:AG_REBUILD_EXPECTED_DATABASE = $DestinationDatabase
-    $env:AG_REBUILD_EXPECTED_SERVER = [string]$env:AG_DB_SERVER
-    $env:AG_MELLAT_ENABLED = 'false'
-    $env:AG_REHEARSAL_REDIS_HOST = [string]$policy.migration_redis.host
-    $env:AG_REHEARSAL_REDIS_PORT = [string]$policy.migration_redis.port
-    $env:AG_REHEARSAL_REDIS_DB = [string]$policy.migration_redis.database
-    $env:AG_REHEARSAL_REDIS_PASSWORD = [string]$policy.migration_redis.password
-    $env:AG_REHEARSAL_OTP_CACHE = [string]$policy.migration_redis.otp_namespace
-    if ($env:AG_REHEARSAL_OTP_CACHE -notmatch '^AGB2B_REHEARSAL_[A-Za-z0-9_]+$' -or $env:AG_REHEARSAL_OTP_CACHE -eq $env:AG_REDIS_CACHE_OTP) { throw 'Migration OTP cache namespace is not isolated.' }
-    if (($env:AG_REHEARSAL_REDIS_HOST -ieq $env:AG_REDIS_HOST) -and [int]$env:AG_REHEARSAL_REDIS_PORT -eq [int]$env:AG_REDIS_PORT -and [int]$env:AG_REHEARSAL_REDIS_DB -eq [int]$env:AG_REDIS_DB) { throw 'Migration Redis endpoint/database must be isolated from application Redis.' }
-    Push-Location $RepositoryRoot
-    try {
-        & $Python -u -m helper.db.refresh_safety --validate-policy $PrivatePolicy --account-policy ([string]$policy.account_policy_path)
-        if ($LASTEXITCODE -ne 0) { throw 'Private migration policy preflight failed.' }
-    } finally { Pop-Location }
-    if ([IO.Path]::GetFullPath($PrivatePolicy).StartsWith([IO.Path]::GetFullPath($RepositoryRoot), [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Private refresh policy must be outside the repository.' }
+function Assert-SqlPermissions($Connection) {
+    $result = Invoke-Reader $Connection "SELECT ISNULL(HAS_PERMS_BY_NAME(N'AGB2B',N'DATABASE',N'BACKUP DATABASE'),0) AS source_backup, ISNULL(IS_SRVROLEMEMBER(N'sysadmin'),0) AS is_sysadmin, ISNULL(IS_SRVROLEMEMBER(N'dbcreator'),0) AS is_dbcreator, ISNULL(HAS_PERMS_BY_NAME(N'AGB2B_COPY',N'DATABASE',N'CONTROL'),0) AS copy_control"
+    if ($result.Rows.Count -ne 1) { throw 'Could not verify backup, restore, and migration permissions.' }
+    $row = $result.Rows[0]
+    if ([int]$row['source_backup'] -ne 1 -and [int]$row['is_sysadmin'] -ne 1) { throw 'SQL login lacks BACKUP DATABASE permission on AGB2B.' }
+    if ([int]$row['is_sysadmin'] -ne 1 -and [int]$row['is_dbcreator'] -ne 1) { throw 'SQL login requires sysadmin or dbcreator membership for the guarded COPY restore.' }
+    if ([int]$row['copy_control'] -ne 1 -and [int]$row['is_sysadmin'] -ne 1) { throw 'SQL login lacks CONTROL permission on AGB2B_COPY for existing migrations.' }
+    [void](Invoke-Reader $Connection 'SELECT TOP (0) restore_history_id FROM msdb.dbo.restorehistory;')
+    [void](Invoke-Reader $Connection 'SELECT TOP (0) backup_set_uuid FROM msdb.dbo.backupset;')
+}
 
-    if ((Test-Path -LiteralPath $LockFile -PathType Leaf) -and ((Get-Item -LiteralPath $LockFile).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Workflow lock cannot be a reparse point.' }
-    $HeldLock = [IO.File]::Open($LockFile, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    Write-Host "STAGE_START preflight mode=$Mode"
-    $SqlConnection = Open-Sql 'master'
-    if ((Get-ServerIdentity $SqlConnection) -ine [string]$policy.sql_server) { throw 'Connected SQL Server identity differs from the private policy.' }
-    $source = Get-DatabaseIdentity $SqlConnection $SourceDatabase
-    if ($null -eq $source) { throw 'Protected AGB2B source database is unavailable.' }
-    $destinationPreflight = Get-DatabaseIdentity $SqlConnection $DestinationDatabase -AllowMissing
-    if ((Test-Path -LiteralPath $StateFile -PathType Leaf) -and ((Get-Item -LiteralPath $StateFile).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refresh state file cannot be a reparse point.' }
-    if ($Mode -eq 'Resume') {
-        if (-not (Test-Path -LiteralPath $StateFile -PathType Leaf)) { throw 'Resume requested without a durable refresh state.' }
-        Assert-PrivateAcl $StateFile
-        $State = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
-        if ($State.stage -notin @('restored', 'migration_in_progress', 'migration_verified', 'complete') -or -not $State.generation) { throw 'Refresh did not persist a complete restore generation; run an explicit Refresh.' }
-        if ($State.destination_database -ne $DestinationDatabase -or $State.source_database -ne $SourceDatabase -or $State.source_server -ine [string]$policy.sql_server) { throw 'Stored refresh state target identity differs.' }
-        if (-not (Test-Path -LiteralPath ([string]$State.backup_path) -PathType Leaf)) { throw 'The verified source snapshot needed for recovery is missing.' }
-        Invoke-NonQuery $SqlConnection ('RESTORE VERIFYONLY FROM DISK=' + (Quote-SqlLiteral ([string]$State.backup_path)) + ' WITH CHECKSUM;')
-        $resumeHeader = Invoke-Reader $SqlConnection ('RESTORE HEADERONLY FROM DISK=' + (Quote-SqlLiteral ([string]$State.backup_path)) + ';')
-        if ($resumeHeader.Rows.Count -ne 1 -or [string]$resumeHeader.Rows[0]['BackupSetGUID'] -ine [string]$State.backup_set_guid -or $resumeHeader.Rows[0]['DatabaseName'] -ne $SourceDatabase) { throw 'Saved source backup identity differs from durable refresh state.' }
-        if (-not (Get-DatabaseIdentity $SqlConnection $DestinationDatabase)) { throw 'Resume destination is unavailable.' }
-    } else {
-        $State = [pscustomobject]@{ workflow_id = [guid]::NewGuid().ToString('N'); mode = 'Refresh'; source_database = $SourceDatabase; destination_database = $DestinationDatabase; source_server = [string]$policy.sql_server; stage = 'preflight'; backup_path = $null; generation = $null; started_utc = [DateTime]::UtcNow.ToString('o') }
-        Save-State $State
-    }
-    $accountPolicyJson = $accountPolicy | ConvertTo-Json -Depth 30 -Compress
-    $accountPolicyTemp = Join-Path $StateRoot ("active-account-policy-$($State.workflow_id).json")
-    if ((Test-Path -LiteralPath $accountPolicyTemp -PathType Leaf) -and ((Get-Item -LiteralPath $accountPolicyTemp).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Private active policy file cannot be a reparse point.' }
-    [IO.File]::WriteAllText($accountPolicyTemp, $accountPolicyJson, [Text.UTF8Encoding]::new($false))
-    Assert-PrivateAcl $accountPolicyTemp
-    if (-not (Test-Path -LiteralPath $policy.backup_directory -PathType Container) -or
-        -not (Test-Path -LiteralPath $policy.data_directory -PathType Container) -or
-        -not (Test-Path -LiteralPath $policy.log_directory -PathType Container)) { throw 'Backup/data/log destinations must already exist.' }
-    Assert-TargetedPm2Processes
-    Invoke-TargetedPm2 'stop'; $StoppedApis = $true
-    if ($Mode -eq 'Refresh') { Invoke-RefreshRestore $SqlConnection $policy $State }
-
-    $env:AG_REBUILD_EXPECTED_GENERATION = Get-DatabaseGeneration $Python $RepositoryRoot
-    if ($Mode -eq 'Resume' -and $State.generation -and $State.generation -ne $env:AG_REBUILD_EXPECTED_GENERATION) { throw 'Destination database generation changed since the saved migration checkpoint.' }
-    $State.generation = $env:AG_REBUILD_EXPECTED_GENERATION
-    $State.mode = $Mode
-    Save-State $State
-
+function Test-MigrationRedis([string]$Python) {
     Write-Host 'STAGE_START isolated_migration_redis_preflight'
-    $redisCheck = & $Python -c "from walrus import Database; import os; d=Database(host=os.environ['AG_REHEARSAL_REDIS_HOST'], port=int(os.environ['AG_REHEARSAL_REDIS_PORT']), db=int(os.environ['AG_REHEARSAL_REDIS_DB']), password=os.environ.get('AG_REHEARSAL_REDIS_PASSWORD') or None); print(d.ping()); d.close()" 2>$null
-    if ($LASTEXITCODE -ne 0 -or $redisCheck -notcontains 'True') { throw 'Isolated migration Redis PING failed; no data was cleared.' }
+    $result = & $Python -u -c "from walrus import Database; import os; d=Database(host=os.environ['AG_REHEARSAL_REDIS_HOST'], port=int(os.environ['AG_REHEARSAL_REDIS_PORT']), db=int(os.environ['AG_REHEARSAL_REDIS_DB']), password=os.environ.get('AG_REHEARSAL_REDIS_PASSWORD') or None); ok=d.ping(); d.close(); print('PING_OK' if ok else 'PING_FAILED')" 2>$null
+    if ($LASTEXITCODE -ne 0 -or $result -notcontains 'PING_OK') { throw 'Isolated migration Redis PING failed; no data was cleared.' }
     Write-Host 'STAGE_PASS isolated_migration_redis_preflight'
+}
 
-    $State.stage = 'migration_in_progress'; Save-State $State
-    Push-Location $RepositoryRoot
+function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [string[]]$Arguments) {
+    Push-Location $Root
+    try { $result = & $Python -u -m $Module @Arguments } finally { Pop-Location }
+    if ($LASTEXITCODE -ne 0) { throw "Python stage $Module failed." }
+    return $result
+}
+
+function Initialize-RefreshPolicy() {
+    Add-Type -AssemblyName System.Data
+    Assert-PrivateAcl $EnvironmentFile; Read-LocalEnvironment $EnvironmentFile; Assert-ApplicationEnvironment
+    $RepositoryRoot=[IO.Path]::GetFullPath($RepositoryRoot)
+    if ($RepositoryRoot.TrimEnd('\') -ine 'D:\WebSites\TestProjects\agb2bbackend') { throw 'Initialize from D:\WebSites\TestProjects\agb2bbackend.' }
+    $Python=Join-Path $RepositoryRoot 'venv\Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw 'Repository venv Python is required.' }
+    Assert-PrivateAcl $PriorPreview; Assert-PrivateAcl $PriorManifest; Assert-PrivateAcl $RedisPasswordFile
+    $redisPassword=(Get-Content -LiteralPath $RedisPasswordFile -Raw).Trim()
+    if ([string]::IsNullOrWhiteSpace($redisPassword)) { throw 'Migration Redis password file is empty.' }
+    $sql=Open-Sql 'master'
     try {
-        & $Python -u -m helper.db.rebuild_database --final-copy --target-database $DestinationDatabase --expected-server $env:AG_DB_SERVER --confirm-offline-and-verified-backup --legacy-rehearsal-compatibility --runtime-manifest (Join-Path $StateRoot 'runtime-account-manifest.json') --approval-policy $accountPolicyTemp --preview-file (Join-Path $StateRoot 'current-account-preview.json') --approval-template (Join-Path $StateRoot 'current-account-approval.json')
-        if ($LASTEXITCODE -ne 0) { throw 'Central guarded database migration workflow failed; APIs remain stopped.' }
-    } finally { Pop-Location }
-    if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $State.generation) { throw 'COPY generation changed after final verification; do not restart APIs.' }
-    $FinalInventory = Get-TargetSummary
-    if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $State.generation) { throw 'COPY generation changed while collecting the final report.' }
-    $State.stage = 'migration_verified'; Save-State $State
-    $MigrationSucceeded = $true
-    foreach ($name in @('AG_REHEARSAL_REDIS_HOST','AG_REHEARSAL_REDIS_PORT','AG_REHEARSAL_REDIS_DB','AG_REHEARSAL_REDIS_PASSWORD','AG_REHEARSAL_OTP_CACHE','AG_FINAL_COPY_MODE','AG_REBUILD_EXPECTED_DATABASE','AG_REBUILD_EXPECTED_SERVER','AG_REBUILD_EXPECTED_GENERATION')) { Remove-Item -Path ("Env:\$name") -ErrorAction SilentlyContinue }
-    $env:AG_DB_DATABASE = $DestinationDatabase
-    $env:AG_MELLAT_ENABLED = 'false'
-    Invoke-TargetedPm2 'restart'
-    $StoppedApis = $false
-    foreach ($url in @('http://localhost:5559/ag_api/health', 'http://localhost:5560/ags_api/health')) {
-        $healthy = $false
-        for ($attempt = 0; $attempt -lt 12; $attempt++) {
-            try {
-                $response = Invoke-RestMethod -Uri $url -TimeoutSec 5
-                if ($response.status -eq 'healthy') { $healthy = $true; break }
-            } catch { Start-Sleep -Seconds 5 }
+        if ((Get-ServerIdentity $sql) -cne 'AFRANET-1HD5S7I') { throw 'Unexpected SQL Server SERVERPROPERTY identity.' }
+        Assert-SqlPermissions $sql
+        $files=Invoke-Reader $sql "SELECT DB_NAME(database_id) AS database_name,type_desc,physical_name FROM sys.master_files WHERE database_id IN (DB_ID(N'AGB2B'),DB_ID(N'AGB2B_COPY')) ORDER BY database_id,file_id"
+        $src=@($files.Rows|Where-Object { $_['database_name'] -eq 'AGB2B' -and $_['type_desc'] -eq 'ROWS' })
+        $data=@($files.Rows|Where-Object { $_['database_name'] -eq 'AGB2B_COPY' -and $_['type_desc'] -eq 'ROWS' })
+        $logs=@($files.Rows|Where-Object { $_['database_name'] -eq 'AGB2B_COPY' -and $_['type_desc'] -eq 'LOG' })
+        if (!$src.Count -or !$data.Count -or !$logs.Count) { throw 'Could not derive the existing SQL data/log directories.' }
+        $env:AG_REHEARSAL_REDIS_HOST='127.0.0.1';$env:AG_REHEARSAL_REDIS_PORT='16389';$env:AG_REHEARSAL_REDIS_DB='0';$env:AG_REHEARSAL_REDIS_PASSWORD=$redisPassword;$env:AG_REHEARSAL_OTP_CACHE='AGB2B_REHEARSAL_OTP'
+        Test-MigrationRedis $Python
+        New-Item -ItemType Directory -Path $StateRoot -Force|Out-Null; Set-PrivateStateAcl $StateRoot
+        if ($env:AG_REDIS_HOST -ieq '127.0.0.1' -and [int]$env:AG_REDIS_PORT -eq 16389 -and [int]$env:AG_REDIS_DB -eq 0) { throw 'Migration Redis endpoint overlaps the application Redis endpoint/database.' }
+        $accountPath=Join-Path $StateRoot 'account-policy.json'
+        [void](Invoke-PythonModule $Python $RepositoryRoot 'helper.db.refresh_safety' @('--initialize-account-policy', '--prior-preview', $PriorPreview, '--prior-manifest', $PriorManifest, '--output-policy', $accountPath))
+        Set-PrivateFileAcl $accountPath
+        $policy=[ordered]@{
+            sql_connection_address=[string]$env:AG_DB_SERVER; expected_server_name='AFRANET-1HD5S7I'; source_database='AGB2B'; destination_database='AGB2B_COPY'
+            backup_directory=[IO.Path]::GetDirectoryName([string]$src[0]['physical_name'])
+            data_directory=[IO.Path]::GetDirectoryName([string]$data[0]['physical_name'])
+            log_directory=[IO.Path]::GetDirectoryName([string]$logs[0]['physical_name'])
+            account_policy_path=$accountPath; runtime_manifest_path='C:\Users\Administrator\AppData\Local\AGB2B-private\final-copy-runtime.json'
+            migration_redis=[ordered]@{host='127.0.0.1';port=16389;database=0;password=$redisPassword;otp_namespace='AGB2B_REHEARSAL_OTP'}
         }
-        if (-not $healthy) { throw 'A targeted COPY API failed its health check; migration is complete but service recovery needs operator attention.' }
+        if (Test-Path -LiteralPath $PrivatePolicy -PathType Leaf) { throw 'Refresh policy already exists; initialization will not overwrite it.' }
+        [IO.File]::WriteAllText($PrivatePolicy,($policy|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false)); Set-PrivateFileAcl $PrivatePolicy
+        Write-Host 'PRIVATE_REFRESH_POLICY_INITIALIZED; prior approval validated; private values were not displayed.'
+    } finally { $sql.Dispose() }
+}
+
+function Invoke-RefreshWorkflow() {
+    $errorText=$null;$sql=$null;$lock=$null;$state=$null;$apiStartAttempted=$false;$apiStopAttempted=$false;$completed=$false
+    try {
+        Add-Type -AssemblyName System.Data
+        $RepositoryRoot=[IO.Path]::GetFullPath($RepositoryRoot)
+        if (-not $TestMode -and $RepositoryRoot.TrimEnd('\') -ine 'D:\WebSites\TestProjects\agb2bbackend') { throw 'Run from D:\WebSites\TestProjects\agb2bbackend.' }
+        if ($RepositoryRoot.TrimEnd('\') -ieq 'D:\WebSites\AGB2B') { throw 'Protected old application directory is not a migration checkout.' }
+        New-Item -ItemType Directory -Path $StateRoot -Force|Out-Null
+        if ((Get-Item $StateRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'State directory cannot be a reparse point.' }
+        Set-PrivateStateAcl $StateRoot; Assert-PrivateAcl $EnvironmentFile; Read-LocalEnvironment $EnvironmentFile; Assert-ApplicationEnvironment
+        $Python=Join-Path $RepositoryRoot 'venv\Scripts\python.exe'; if (-not (Test-Path $Python -PathType Leaf)) { throw 'Repository venv Python is required.' }
+        if (-not (Test-Path $PrivatePolicy -PathType Leaf)) { throw 'Run -InitializePolicy once before Refresh or Resume.' }
+        $policy=Read-JsonPrivate $PrivatePolicy
+        if ($policy.source_database -ne 'AGB2B' -or $policy.destination_database -ne 'AGB2B_COPY' -or $policy.sql_connection_address -ine $env:AG_DB_SERVER -or $policy.expected_server_name -cne 'AFRANET-1HD5S7I') { throw 'Private source/destination/connection/actual-server policy differs.' }
+        if ([string]$policy.runtime_manifest_path -cne 'C:\Users\Administrator\AppData\Local\AGB2B-private\final-copy-runtime.json' -or
+            [string]$policy.migration_redis.host -cne '127.0.0.1' -or [int]$policy.migration_redis.port -ne 16389 -or
+            [int]$policy.migration_redis.database -ne 0 -or [string]$policy.migration_redis.otp_namespace -cne 'AGB2B_REHEARSAL_OTP') {
+            throw 'Private runtime manifest or isolated migration Redis identity differs from the approved local configuration.'
+        }
+        Assert-PrivateAcl ([string]$policy.runtime_manifest_path)
+        foreach ($d in @($policy.backup_directory,$policy.data_directory,$policy.log_directory)) { if (-not [IO.Path]::IsPathRooted([string]$d) -or -not (Test-Path $d -PathType Container)) { throw 'Private SQL directories must exist and be absolute.' } }
+        $account=Read-JsonPrivate ([string]$policy.account_policy_path)
+        $env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false';$env:AG_FINAL_COPY_MODE='1';$env:AG_REBUILD_EXPECTED_DATABASE='AGB2B_COPY';$env:AG_REBUILD_EXPECTED_SERVER=[string]$policy.expected_server_name
+        $env:AG_REHEARSAL_REDIS_HOST=[string]$policy.migration_redis.host;$env:AG_REHEARSAL_REDIS_PORT=[string]$policy.migration_redis.port;$env:AG_REHEARSAL_REDIS_DB=[string]$policy.migration_redis.database;$env:AG_REHEARSAL_REDIS_PASSWORD=[string]$policy.migration_redis.password;$env:AG_REHEARSAL_OTP_CACHE=[string]$policy.migration_redis.otp_namespace
+        if ($env:AG_REHEARSAL_OTP_CACHE -ne 'AGB2B_REHEARSAL_OTP' -or $env:AG_REHEARSAL_OTP_CACHE -eq $env:AG_REDIS_CACHE_OTP) { throw 'Migration OTP namespace is not isolated.' }
+        if (($env:AG_REHEARSAL_REDIS_HOST -ieq $env:AG_REDIS_HOST) -and [int]$env:AG_REHEARSAL_REDIS_PORT -eq [int]$env:AG_REDIS_PORT -and [int]$env:AG_REHEARSAL_REDIS_DB -eq [int]$env:AG_REDIS_DB) { throw 'Migration Redis endpoint overlaps application Redis.' }
+        [void](Invoke-PythonModule $Python $RepositoryRoot 'helper.db.refresh_safety' @('--validate-policy', $PrivatePolicy, '--account-policy', [string]$policy.account_policy_path))
+        if ((Test-Path $LockFile -PathType Leaf) -and ((Get-Item $LockFile).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Lock cannot be a reparse point.' }
+        $lock=[IO.File]::Open($LockFile,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        $sql=Open-Sql 'master';if ((Get-ServerIdentity $sql) -cne [string]$policy.expected_server_name) { throw 'Connected SQL Server identity differs from expected SERVERPROPERTY name.' }
+        $source=Get-DatabaseIdentity $sql 'AGB2B';if ($null -eq $source) { throw 'Protected source AGB2B is unavailable.' }
+        $dest=Get-DatabaseIdentity $sql 'AGB2B_COPY' -AllowMissing;if ($null -eq $dest) { throw 'AGB2B_COPY must exist before replacement.' };Assert-SqlPermissions $sql
+        if ($Mode -eq 'Resume') {
+            if (-not (Test-Path $StateFile -PathType Leaf)) { throw 'No durable state; use -Mode Refresh.' };Assert-PrivateAcl $StateFile;$state=Get-Content $StateFile -Raw|ConvertFrom-Json;Assert-StateSchema $state
+            if ($state.stage -notin @('backup_verified','restore_verified','restored','migration_in_progress','migration_verified','complete') -or
+                $state.sql_connection_address -ine $env:AG_DB_SERVER -or $state.expected_server_name -cne $policy.expected_server_name -or
+                $state.account_policy_path -ine $policy.account_policy_path) { throw 'State is not a valid resumable checkpoint.' }
+            if (-not (Test-Path ([string]$state.backup_path) -PathType Leaf) -or [string]$source['database_guid'] -ine [string]$state.source_database_guid) { throw 'Verified backup or protected source identity changed.' }
+            Invoke-NonQuery $sql ('RESTORE VERIFYONLY FROM DISK='+ (Quote-SqlLiteral ([string]$state.backup_path)) +' WITH CHECKSUM;')
+            $h=Invoke-Reader $sql ('RESTORE HEADERONLY FROM DISK='+ (Quote-SqlLiteral ([string]$state.backup_path)) +';')
+            if ($h.Rows.Count -ne 1 -or [string]$h.Rows[0]['BackupSetGUID'] -ine [string]$state.backup_set_guid -or [string]$h.Rows[0]['ServerName'] -ine [string]$policy.expected_server_name) { throw 'Saved backup identity differs from durable state.' }
+        } else { $state=New-RefreshState $Mode $policy ([string]$policy.account_policy_path);Save-State $state }
+        $activePolicy=Join-Path $StateRoot ('active-policy-'+$state.workflow_id+'.json');[IO.File]::WriteAllText($activePolicy,($account|ConvertTo-Json -Depth 30 -Compress),[Text.UTF8Encoding]::new($false));Set-PrivateFileAcl $activePolicy
+        Assert-TargetedPm2Processes $Python $RepositoryRoot;Test-MigrationRedis $Python;$apiStopAttempted=$true;Invoke-TargetedPm2 'stop' $Python $RepositoryRoot
+        if ($Mode -eq 'Refresh') { Invoke-RefreshRestore $sql $policy $state $Python $RepositoryRoot }
+        elseif ($state.stage -eq 'backup_verified') {
+            $record=Get-VerifiedRestoreRecord $sql ([string]$state.backup_set_guid) ([long]$state.restore_history_baseline_id) -AllowMissing
+            if ($null -eq $record) { Invoke-RestoreVerifiedBackup $sql $policy $state $Python $RepositoryRoot } else { Complete-RestoreGenerationCapture $sql $state $Python $RepositoryRoot }
+        } elseif ($state.stage -eq 'restore_verified') { Complete-RestoreGenerationCapture $sql $state $Python $RepositoryRoot }
+        else {
+            $record=Get-VerifiedRestoreRecord $sql ([string]$state.backup_set_guid) ([long]$state.restore_history_baseline_id)
+            if ([long]$record['restore_history_id'] -ne [long]$state.restore_history_id -or (Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'COPY restore generation changed since the saved checkpoint.' }
+        }
+        $env:AG_REBUILD_EXPECTED_GENERATION=[string]$state.generation;$state.mode=$Mode;Save-State $state;Test-MigrationRedis $Python
+        $alreadyComplete = $state.stage -eq 'complete'
+        if ($state.stage -notin @('migration_verified', 'complete')) { Set-RefreshStage $state 'migration_in_progress' }
+        Save-State $state
+        $preview=Join-Path $StateRoot 'current-account-preview.json';$approval=Join-Path $StateRoot 'current-account-approval.json'
+        [void](Invoke-PythonModule $Python $RepositoryRoot 'helper.db.rebuild_database' @('--final-copy', '--target-database', 'AGB2B_COPY', '--expected-server', [string]$policy.expected_server_name, '--confirm-offline-and-verified-backup', '--legacy-rehearsal-compatibility', '--runtime-manifest', [string]$policy.runtime_manifest_path, '--approval-policy', $activePolicy, '--preview-file', $preview, '--approval-template', $approval))
+        if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed after final verification.' }
+        $report=Get-TargetSummary ([string]$policy.expected_server_name)
+        if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed while collecting report.' }
+        if (-not $alreadyComplete -and $state.stage -eq 'migration_in_progress') { Set-RefreshStage $state 'migration_verified';Save-State $state }
+        foreach ($n in @('AG_REHEARSAL_REDIS_HOST','AG_REHEARSAL_REDIS_PORT','AG_REHEARSAL_REDIS_DB','AG_REHEARSAL_REDIS_PASSWORD','AG_REHEARSAL_OTP_CACHE','AG_FINAL_COPY_MODE','AG_REBUILD_EXPECTED_DATABASE','AG_REBUILD_EXPECTED_SERVER','AG_REBUILD_EXPECTED_GENERATION')) { Remove-Item -Path ("Env:\$n") -ErrorAction SilentlyContinue }
+        $env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false';$apiStartAttempted=$true;Invoke-TargetedPm2 'start-fresh' $Python $RepositoryRoot
+        foreach ($url in @('http://localhost:5559/ag_api/health','http://localhost:5560/ags_api/health')) { $ok=$false;for ($j=0;$j -lt 12;$j++) { try { if ((Invoke-RestMethod -Uri $url -TimeoutSec 5).status -eq 'healthy') {$ok=$true;break} } catch {Start-Sleep -Seconds 5} };if (-not $ok) {throw 'A target COPY API failed health verification.'} }
+        if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed during health checks.' }
+        if (-not $alreadyComplete) { Set-RefreshStage $state 'complete';$state.completed_utc=[DateTime]::UtcNow.ToString('o');Save-State $state }
+        $completed=$true
+        Write-Host 'FINAL_COPY_REFRESH_AND_MIGRATION_COMPLETE';Write-Host ('Report: '+($report|ConvertTo-Json -Compress)+" strict_phone_uniqueness=UNRESOLVED_REVIEWED_EXCEPTIONS Mellat=disabled report_scheduler=not_started")
+    } catch { $errorText=$_.Exception.Message }
+    finally {
+        if (-not $completed -and ($apiStartAttempted -or $apiStopAttempted)) {
+            try { Stop-TargetedApisBestEffort $Python $RepositoryRoot }
+            catch { $cleanupError = $_.Exception.Message; if ($errorText) { $errorText += ' Cleanup verification also failed: ' + $cleanupError } else { $errorText = $cleanupError } }
+        }
+        if ($sql) { try { $sql.Dispose() } catch { } }
+        if ($lock) { try { $lock.Dispose() } catch { } }
     }
-    if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $State.generation) { throw 'COPY generation changed during health checks.' }
-    $State.stage = 'complete'; $State.completed_utc = [DateTime]::UtcNow.ToString('o'); Save-State $State
-    Write-Host 'FINAL_COPY_REFRESH_AND_MIGRATION_COMPLETE'
-    Write-Host ('Report: ' + ($FinalInventory | ConvertTo-Json -Compress) + " source=$SourceDatabase destination=$DestinationDatabase stage=$($State.stage) generation=$($State.generation) strict_phone_uniqueness=UNRESOLVED_REVIEWED_EXCEPTIONS Mellat=disabled report_scheduler=not_started")
-} catch {
-    Write-Error ('Refresh/migration stopped safely: ' + $_.Exception.Message)
-    if ($MigrationSucceeded -and $State.stage -eq 'migration_verified') {
-        try { Invoke-TargetedPm2 'stop'; $StoppedApis = $true } catch { Write-Warning 'Could not stop a targeted API after finalization verification failed.' }
-    }
-    if ($StoppedApis -and -not $MigrationSucceeded) { Write-Warning 'The two COPY APIs remain stopped. Do not start them until the destination is verified or restored from the just-created source backup.' }
-    exit 1
-} finally {
-    if ($SqlConnection) { $SqlConnection.Dispose() }
-    if ($HeldLock) { $HeldLock.Dispose() }
+    if ($errorText) {[Console]::Error.WriteLine('Refresh/migration stopped safely: '+$errorText);return 1};return 0
+}
+
+if (-not $TestMode) {
+    try { if ($InitializePolicy) { if ($Mode) { throw '-InitializePolicy cannot be combined with a migration mode.' };Initialize-RefreshPolicy;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, or -InitializePolicy.'};$rc=Invoke-RefreshWorkflow;if($rc -ne 0){exit $rc} }
+    catch {[Console]::Error.WriteLine('Refresh setup stopped safely: '+$_.Exception.Message);exit 1}
 }

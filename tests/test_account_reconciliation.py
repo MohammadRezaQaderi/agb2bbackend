@@ -245,6 +245,27 @@ def private_policy_for(plan, manifest=None):
     return policy
 
 
+def test_prior_approved_preview_and_manifest_convert_to_reusable_policy():
+    from helper.db.refresh_safety import derive_private_account_policy
+
+    plan = build_preview(make_snapshot(), {11984: "09123456001", 12554: "09123456002"})
+    manifest = approved_manifest(plan)
+    policy = derive_private_account_policy(plan, manifest)
+    rebound = build_snapshot_bound_manifest(plan, policy)
+    assert rebound["preview_sha256"] == plan["preview_sha256"]
+    assert policy["approved_inventory_fingerprints"] == approval_policy_fingerprints(plan)
+
+
+def test_prior_policy_conversion_rejects_manifest_bound_to_another_preview():
+    from helper.db.refresh_safety import derive_private_account_policy
+
+    plan = build_preview(make_snapshot(), {11984: "09123456001", 12554: "09123456002"})
+    manifest = approved_manifest(plan)
+    manifest["preview_sha256"] = "0" * 64
+    with pytest.raises(ReconciliationError, match="preview"):
+        derive_private_account_policy(plan, manifest)
+
+
 def test_preview_and_approval_enforce_exact_inventory_and_expected_ownership():
     plan = make_plan()
     manifest = approved_manifest(plan)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,7 +10,11 @@ import pytest
 
 from helper.db import rebuild_database
 from helper.db.rebuild_guards import database_generation, verify_rebuild_connection
-from helper.db.refresh_safety import validate_move_plan, validate_refresh_policy
+from helper.db.refresh_safety import (
+    validate_move_plan,
+    validate_pm2_process_payload,
+    validate_refresh_policy,
+)
 
 
 class GenerationCursor:
@@ -108,6 +114,79 @@ def test_refresh_policy_fails_closed_for_wrong_database_pair():
     policy = {"source_database": "AGB2B", "destination_database": "AGB2B"}
     with pytest.raises(ValueError, match="only AGB2B as source"):
         validate_refresh_policy(policy, {}, configured_server="sql-copy", mellat_enabled=False)
+
+
+def test_refresh_safety_cli_accepts_move_plan_mode_and_rejects_conflicting_modes(tmp_path):
+    plan = tmp_path / "moves.json"
+    plan.write_text(
+        '{"source_paths":["D:/source.mdf"],"move_paths":["D:/copy.mdf"],"owners":[null],'
+        '"destination_database":"AGB2B_COPY"}',
+        encoding="utf-8",
+    )
+    accepted = subprocess.run(
+        [sys.executable, "-m", "helper.db.refresh_safety", "--validate-move-plan", str(plan)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert accepted.returncode == 0
+    assert accepted.stdout.strip() == "RESTORE_MOVE_PLAN_VALID"
+    rejected = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "helper.db.refresh_safety",
+            "--validate-move-plan",
+            str(plan),
+            "--validate-policy",
+            str(plan),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rejected.returncode != 0
+
+
+def test_pm2_payload_requires_exact_copy_directory_database_and_both_apps():
+    names = ("ag-test-api-primary-1", "ags-test-student-api-primary-1")
+    payload = [
+        {
+            "name": name,
+            "pm2_env": {
+                "pm_cwd": r"D:\WebSites\TestProjects\agb2bbackend",
+                "pm_exec_path": r"D:\WebSites\TestProjects\agb2bbackend\venv\Scripts\python.exe",
+                "status": "online",
+                "env": {"AG_DB_DATABASE": "AGB2B_COPY", "USERNAME": "x", "username": "y"},
+            },
+        }
+        for name in names
+    ]
+    states = validate_pm2_process_payload(
+        payload,
+        repository_root=r"D:\WebSites\TestProjects\agb2bbackend",
+        expected_python_path=r"D:\WebSites\TestProjects\agb2bbackend\venv\Scripts\python.exe",
+    )
+    assert set(states) == set(names)
+    bad = [dict(payload[0]), dict(payload[1])]
+    bad[1] = {**bad[1], "pm2_env": {**bad[1]["pm2_env"], "env": {}}}
+    with pytest.raises(ValueError, match="not positively verified"):
+        validate_pm2_process_payload(
+            bad,
+            repository_root=r"D:\WebSites\TestProjects\agb2bbackend",
+            expected_python_path=r"D:\WebSites\TestProjects\agb2bbackend\venv\Scripts\python.exe",
+        )
+    bad_python = [dict(payload[0]), dict(payload[1])]
+    bad_python[0] = {
+        **bad_python[0],
+        "pm2_env": {**bad_python[0]["pm2_env"], "pm_exec_path": r"C:\Python\python.exe"},
+    }
+    with pytest.raises(ValueError, match="repository virtual-environment Python"):
+        validate_pm2_process_payload(
+            bad_python,
+            repository_root=r"D:\WebSites\TestProjects\agb2bbackend",
+            expected_python_path=r"D:\WebSites\TestProjects\agb2bbackend\venv\Scripts\python.exe",
+        )
 
 
 def test_committed_purchase_schema_is_verified_without_reexecuting_ddl(monkeypatch):
