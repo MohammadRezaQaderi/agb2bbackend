@@ -86,7 +86,7 @@ def render_scatter_chart(items, branches=None, label_top=4, width=1600, height=1
         weight = "bold" if zero else "normal"
         s.append(f'<line x1="{left}" x2="{right}" y1="{_n(gy)}" y2="{_n(gy)}" stroke="{INK if zero else GRID}" stroke-width="{3 if zero else 2}"{dash}/>')
         s.append(f'<text x="{left - 18}" y="{_n(gy + 8)}" text-anchor="end" font-size="24" font-weight="{weight}" fill="{INK if zero else MUTED}">{_fa_num(g)}</text>')
-    s.append(f'<text x="40" y="{_n((top + bottom) / 2)}" text-anchor="middle" font-size="24" fill="{MUTED}" transform="rotate(-90 40 {_n((top + bottom) / 2)})">همبستگی شخصیت (۱۰- تا ۱۰+)</text>')
+    # s.append(f'<text x="40" y="{_n((top + bottom) / 2)}" text-anchor="middle" font-size="24" fill="{MUTED}" transform="rotate(-90 40 {_n((top + bottom) / 2)})">همبستگی شخصیت (۱۰- تا ۱۰+)</text>')
     ty = y(0)
     s.append(f'<rect x="{left + 8}" y="{_n(ty - 42)}" width="100" height="36" rx="18" fill="#FFFFFF" stroke="#C5C9DD" stroke-width="2"/>')
     s.append(f'<text x="{left + 58}" y="{_n(ty - 16)}" text-anchor="middle" font-size="22" font-weight="bold" fill="{INK}">صفر</text>')

@@ -4,16 +4,20 @@ from datetime import datetime
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Identity,
     Integer,
+    Index,
     String,
     Text,
     Unicode,
     UnicodeText,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -143,6 +147,16 @@ class Capacity(Base, TimestampMixin):
 
 class CapacityPackage(Base, TimestampMixin):
     __tablename__ = "capacity_package"
+    __table_args__ = (
+        Index(
+            "uq_capacity_package_user_package",
+            "user_id",
+            "package_name",
+            unique=True,
+            mssql_where=text("user_id IS NOT NULL AND package_name IS NOT NULL"),
+            sqlite_where=text("user_id IS NOT NULL AND package_name IS NOT NULL"),
+        ),
+    )
 
     capacity_package_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     capacity_id: Mapped[int | None] = mapped_column(ForeignKey("capacity.capacity_id"), nullable=True)
@@ -241,6 +255,163 @@ class PaymentLog(Base, TimestampMixin):
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
     token: Mapped[str | None] = mapped_column(UnicodeText, nullable=True)
     product_data: Mapped[str | None] = mapped_column(UnicodeText, nullable=True)
+
+
+class PurchaseOrder(Base, TimestampMixin):
+    __tablename__ = "purchase_order"
+    __table_args__ = (
+        UniqueConstraint("purchaser_user_id", "idempotency_key", name="uq_purchase_order_purchaser_idempotency"),
+        UniqueConstraint("order_id", "purchaser_user_id", name="uq_purchase_order_id_purchaser"),
+        CheckConstraint("total_amount_toman >= 0", name="ck_purchase_order_total_nonnegative"),
+        CheckConstraint("purchaser_role IN ('ins','sch','ocon')", name="ck_purchase_order_purchaser_role"),
+        CheckConstraint("state IN ('draft','pending','paid','failed','canceled','expired')", name="ck_purchase_order_state"),
+        CheckConstraint("currency = 'IRT'", name="ck_purchase_order_currency"),
+        Index("ix_purchase_order_purchaser_created", "purchaser_user_id", "created_time"),
+        Index("ix_purchase_order_state_expires", "state", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    order_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    purchaser_user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), nullable=False)
+    purchaser_role: Mapped[str] = mapped_column(Unicode(20), nullable=False)
+    purchaser_profile_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    total_amount_toman: Mapped[int] = mapped_column(Integer, nullable=False)
+    price_schedule_version: Mapped[str] = mapped_column(String(100), nullable=False)
+    state: Mapped[str] = mapped_column(String(20), nullable=False, default="draft")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    canceled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class PurchaseOrderItem(Base, TimestampMixin):
+    __tablename__ = "purchase_order_item"
+    __table_args__ = (
+        UniqueConstraint("order_id", "category", "product_id", name="uq_purchase_order_item_product"),
+        UniqueConstraint("order_id", "id", name="uq_purchase_order_item_order_id"),
+        CheckConstraint("quantity > 0", name="ck_purchase_order_item_quantity_positive"),
+        CheckConstraint(
+            "unit_price_toman >= 0 AND line_total_toman >= 0",
+            name="ck_purchase_order_item_amounts_nonnegative",
+        ),
+        CheckConstraint(
+            "line_total_toman = unit_price_toman * quantity",
+            name="ck_purchase_order_item_total_matches_quantity",
+        ),
+        Index("ix_purchase_order_item_order", "order_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("purchase_order.order_id"), nullable=False)
+    category: Mapped[str] = mapped_column(String(10), nullable=False)
+    product_id: Mapped[str] = mapped_column(String(50), nullable=False)
+    product_name: Mapped[str] = mapped_column(Unicode(200), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price_toman: Mapped[int] = mapped_column(Integer, nullable=False)
+    line_total_toman: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    price_source: Mapped[str] = mapped_column(String(50), nullable=False)
+    price_schedule_version: Mapped[str] = mapped_column(String(100), nullable=False)
+
+
+class PaymentAttempt(Base, TimestampMixin):
+    __tablename__ = "payment_attempt"
+    __table_args__ = (
+        UniqueConstraint("order_id", "attempt_number", name="uq_payment_attempt_order_number"),
+        UniqueConstraint("order_id", "idempotency_key", name="uq_payment_attempt_order_idempotency"),
+        UniqueConstraint("order_id", "id", name="uq_payment_attempt_order_id"),
+        CheckConstraint("amount_toman >= 0", name="ck_payment_attempt_amount_nonnegative"),
+        CheckConstraint("state IN ('created','initialized','verified','failed','canceled','expired')", name="ck_payment_attempt_state"),
+        Index("ix_payment_attempt_order_state", "order_id", "state"),
+        Index(
+            "uq_payment_attempt_provider_payment",
+            "provider",
+            "provider_payment_id",
+            unique=True,
+            mssql_where=text("provider IS NOT NULL AND provider_payment_id IS NOT NULL"),
+            sqlite_where=text("provider IS NOT NULL AND provider_payment_id IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attempt_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("purchase_order.order_id"), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    provider_payment_id: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    redirect_url_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    amount_toman: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    state: Mapped[str] = mapped_column(String(20), nullable=False, default="created")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class PaymentVerification(Base, TimestampMixin):
+    __tablename__ = "payment_verification"
+    __table_args__ = (
+        UniqueConstraint("provider", "provider_reference", name="uq_payment_verification_provider_reference"),
+        UniqueConstraint("payment_attempt_id", name="uq_payment_verification_attempt"),
+        UniqueConstraint("order_id", "id", name="uq_payment_verification_order_id"),
+        ForeignKeyConstraint(
+            ["order_id", "payment_attempt_id"],
+            ["payment_attempt.order_id", "payment_attempt.id"],
+            name="fk_payment_verification_attempt_order",
+        ),
+        CheckConstraint("amount_toman >= 0", name="ck_payment_verification_amount_nonnegative"),
+        CheckConstraint("outcome IN ('succeeded','failed','canceled','expired')", name="ck_payment_verification_outcome"),
+        Index("ix_payment_verification_order", "order_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    payment_attempt_id: Mapped[int] = mapped_column(ForeignKey("payment_attempt.id"), nullable=False)
+    order_id: Mapped[str] = mapped_column(ForeignKey("purchase_order.order_id"), nullable=False)
+    provider: Mapped[str] = mapped_column(String(50), nullable=False)
+    provider_reference: Mapped[str] = mapped_column(String(150), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(20), nullable=False)
+    amount_toman: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    verified: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    verification_payload_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    verified_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class CapacityAllocation(Base, TimestampMixin):
+    __tablename__ = "capacity_allocation"
+    __table_args__ = (
+        UniqueConstraint("order_item_id", name="uq_capacity_allocation_order_item"),
+        UniqueConstraint("idempotency_key", name="uq_capacity_allocation_idempotency"),
+        ForeignKeyConstraint(
+            ["order_id", "order_item_id"],
+            ["purchase_order_item.order_id", "purchase_order_item.id"],
+            name="fk_capacity_allocation_item_order",
+        ),
+        ForeignKeyConstraint(
+            ["order_id", "purchaser_user_id"],
+            ["purchase_order.order_id", "purchase_order.purchaser_user_id"],
+            name="fk_capacity_allocation_order_purchaser",
+        ),
+        ForeignKeyConstraint(
+            ["order_id", "payment_verification_id"],
+            ["payment_verification.order_id", "payment_verification.id"],
+            name="fk_capacity_allocation_verification_order",
+        ),
+        CheckConstraint("quantity > 0", name="ck_capacity_allocation_quantity_positive"),
+        Index("ix_capacity_allocation_order", "order_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("purchase_order.order_id"), nullable=False)
+    order_item_id: Mapped[int] = mapped_column(ForeignKey("purchase_order_item.id"), nullable=False)
+    purchaser_user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), nullable=False)
+    capacity_package_id: Mapped[int] = mapped_column(ForeignKey("capacity_package.capacity_package_id"), nullable=False)
+    product_id: Mapped[str] = mapped_column(String(50), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    payment_verification_id: Mapped[int] = mapped_column(ForeignKey("payment_verification.id"), nullable=False)
 
 
 class Discount(Base, TimestampMixin):

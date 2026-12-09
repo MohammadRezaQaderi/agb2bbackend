@@ -3,7 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from helper.constants import PSY_PACKAGE_TITLES
+from helper.constants import PACKAGE_DISPLAY_NAMES, PSY_PACKAGE_TITLES
+from helper.psy_reports import REPORT_FILES as PSY_REPORT_FILES
 
 
 REPORT_STATUS_MESSAGES = {
@@ -22,8 +23,8 @@ REPORT_STATUS_MESSAGES = {
 
 CORE_REPORT_PRODUCTS = {
     "AG": {
-        "title": "کارنامه رغبت و توان",
-        "subtitle": "کارنامه‌های مرتبط با ذره‌بین",
+        "title": f"کارنامه {PACKAGE_DISPLAY_NAMES['AG']}: رغبت و توان",
+        "subtitle": f"کارنامه‌های مرتبط با {PACKAGE_DISPLAY_NAMES['AG']}",
         "description": "نتایج شخصیت‌شناسی، استعدادسنجی و هدایت تحصیلی و شغلی.",
         "icon": "school",
         "color": "#018790",
@@ -47,8 +48,8 @@ CORE_REPORT_PRODUCTS = {
         ],
     },
     "SCL": {
-        "title": "کارنامه دوپامین تحصیلی",
-        "subtitle": "کارنامه‌های مرتبط با دوپامین",
+        "title": f"کارنامه {PACKAGE_DISPLAY_NAMES['SCL']} تحصیلی",
+        "subtitle": f"کارنامه‌های مرتبط با {PACKAGE_DISPLAY_NAMES['SCL']}",
         "description": "نتایج آسیب‌شناسی تحصیلی و الگوی مطالعه.",
         "icon": "brain",
         "color": "#76153C",
@@ -71,6 +72,15 @@ CORE_REPORT_PRODUCTS = {
             },
         ],
     },
+}
+
+PSY_REPORT_KINDS = {
+    "report": {"title": "کارنامه {title}", "download": "کارنامه {title}", "icon": "psychology", "advisor": False},
+    "summary": {"title": "خلاصه {title} (ویژه مشاور)", "download": "خلاصه {title}", "icon": "advisor", "advisor": True},
+    "protocols": {"title": "پروتکل {title} (ویژه مشاور)", "download": "پروتکل {title}", "icon": "advisor", "advisor": True},
+    "family": {"title": "راهنمای خانواده {title} (ویژه مشاور)", "download": "راهنمای خانواده {title}", "icon": "advisor", "advisor": True},
+    "teacher": {"title": "برگهٔ معلم {title} (ویژه مشاور)", "download": "برگه معلم {title}", "icon": "advisor", "advisor": True},
+    "parent": {"title": "کارنامهٔ والدین {title} (ویژه مشاور)", "download": "کارنامه والدین {title}", "icon": "advisor", "advisor": True},
 }
 
 ADVISOR_REPORTS = {
@@ -253,28 +263,59 @@ def build_student_report_catalog(
             quiz_count,
             queue_statuses.get(package_name),
         )
-        if status not in {
-            "report_access_denied",
-            "quiz_incomplete",
-            "queued",
-            "generating",
-            "failed",
-        }:
-            status = "not_available"
-        psy_reports.append(
-            {
-                "id": f"{package_name.lower()}-report",
-                "title": f"کارنامه {PSY_PACKAGE_TITLES.get(package_name, package_name)}",
-                "icon": "psychology",
-                "package_name": package_name,
-                "download_action": None,
-                "file_name": None,
-                "download_name": None,
-                "status": status,
-                "status_message": REPORT_STATUS_MESSAGES[status],
-                "can_download": False,
-            }
-        )
+        report_files = PSY_REPORT_FILES.get(package_name)
+        if not report_files:
+            if status not in {
+                "report_access_denied",
+                "quiz_incomplete",
+                "queued",
+                "generating",
+                "failed",
+            }:
+                status = "not_available"
+            psy_reports.append(
+                {
+                    "id": f"{package_name.lower()}-report",
+                    "title": f"کارنامه {PSY_PACKAGE_TITLES.get(package_name, package_name)}",
+                    "icon": "psychology",
+                    "package_name": package_name,
+                    "download_action": None,
+                    "file_name": None,
+                    "download_name": None,
+                    "status": status,
+                    "status_message": REPORT_STATUS_MESSAGES[status],
+                    "can_download": False,
+                }
+            )
+            continue
+
+        title = PSY_PACKAGE_TITLES.get(package_name, package_name)
+        for report_key, file_name in report_files.items():
+            report_meta = PSY_REPORT_KINDS[report_key]
+            if report_meta["advisor"] and not include_advisor_reports:
+                continue
+            report_status = status
+            if (
+                report_permission == 1
+                and completed_quizzes >= quiz_count
+                and file_available(package_name, file_name)
+            ):
+                report_status = "ready"
+            psy_reports.append(
+                {
+                    "id": f"{package_name.lower()}-{report_key}",
+                    "title": report_meta["title"].format(title=title),
+                    "icon": report_meta["icon"],
+                    "package_name": package_name,
+                    "download_action": "get_psy_pdf",
+                    "report_key": report_key,
+                    "file_name": file_name,
+                    "download_name": f"{report_meta['download'].format(title=title)}.pdf",
+                    "status": report_status,
+                    "status_message": REPORT_STATUS_MESSAGES[report_status],
+                    "can_download": report_status == "ready",
+                }
+            )
 
     if psy_reports:
         status = _product_status(
@@ -284,8 +325,8 @@ def build_student_report_catalog(
         products.append(
             {
                 "code": "PSY",
-                "title": "کارنامه‌های روان‌شناسی",
-                "subtitle": "کارنامه‌های بسته‌های PSY",
+                "title": PACKAGE_DISPLAY_NAMES["PSY"],
+                "subtitle": f"کارنامه‌های بسته‌های {PACKAGE_DISPLAY_NAMES['PSY']}",
                 "description": "وضعیت کارنامه آزمون‌های روان‌شناسی فعال شما.",
                 "icon": "psychology",
                 "color": "#5B3FD6",

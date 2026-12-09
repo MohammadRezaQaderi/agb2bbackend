@@ -1,3 +1,4 @@
+from helper.constants import PACKAGE_DISPLAY_NAMES, get_kind_name
 from helper.db.sqlalchemy.queries.report_downloads import (
     _access_values as report_download_access_values,
 )
@@ -51,27 +52,63 @@ def test_report_catalog_explains_incomplete_and_missing_queue():
     assert ag["status"] == "quiz_incomplete"
     assert ag["completed_quizzes"] == 1
     assert scl["status"] == "not_requested"
+    assert ag["code"] == "AG"
+    assert PACKAGE_DISPLAY_NAMES["AG"] in ag["subtitle"]
+    assert scl["code"] == "SCL"
+    assert scl["title"].find(PACKAGE_DISPLAY_NAMES["SCL"]) >= 0
 
 
-def test_report_catalog_returns_granted_psy_packages_without_fake_downloads():
+def test_stable_package_codes_keep_new_display_names():
+    assert PACKAGE_DISPLAY_NAMES == {"AG": "قطب‌نما", "SCL": "خودنما", "PSY": "راه‌نما"}
+    assert get_kind_name("PSY") == "راه‌نما"
+    assert get_kind_name("PSY_ANX").startswith("راه‌نما")
+
+
+def test_report_catalog_returns_granted_psy_packages_without_fake_downloads(monkeypatch):
+    monkeypatch.setattr("helper.report_catalog.PSY_REPORT_FILES", {})
     catalog = build_student_report_catalog(
         access={
             "AG": {"permission": 0, "limit": 0},
             "SCL": {"permission": 0, "limit": 0},
-            "PSY_ANX": {"permission": 1, "limit": 1},
+            "PSY_MBTI": {"permission": 1, "limit": 1},
         },
-        quiz_counts={"AG": 7, "SCL": 4, "PSY_ANX": 5},
-        attempts_by_package={"AG": [], "SCL": [], "PSY_ANX": _attempts(5)},
-        queue_statuses={"AG": None, "SCL": None, "PSY_ANX": None},
+        quiz_counts={"AG": 7, "SCL": 4, "PSY_MBTI": 5},
+        attempts_by_package={"AG": [], "SCL": [], "PSY_MBTI": _attempts(5)},
+        queue_statuses={"AG": None, "SCL": None, "PSY_MBTI": None},
         file_available=lambda _package, _filename: False,
     )
 
     psy = catalog["products"][2]
     assert psy["code"] == "PSY"
-    assert psy["reports"][0]["title"] == "کارنامه اضطراب"
+    assert psy["reports"][0]["title"] == "کارنامه تیپ‌شناسی MBTI"
     assert psy["reports"][0]["status"] == "not_available"
     assert psy["reports"][0]["download_action"] is None
     assert psy["reports"][0]["can_download"] is False
+
+
+def test_psy_anx_reports_are_downloadable_and_advisor_reports_are_private():
+    kwargs = dict(
+        access={"PSY_ANX": {"permission": 1, "limit": 1}},
+        quiz_counts={"PSY_ANX": 5},
+        attempts_by_package={"PSY_ANX": _attempts(5)},
+        queue_statuses={"PSY_ANX": 2},
+        file_available=lambda _package, filename: filename == "PSY_ANX_Report.pdf",
+        product_filter="PSY",
+    )
+
+    student = build_student_report_catalog(**kwargs)["products"][0]["reports"]
+    assert [report["id"] for report in student] == ["psy_anx-report"]
+    assert student[0]["download_action"] == "get_psy_pdf"
+    assert student[0]["report_key"] == "report"
+    assert student[0]["can_download"] is True
+
+    advisor = build_student_report_catalog(**kwargs, include_advisor_reports=True)["products"][0]["reports"]
+    assert [report["id"] for report in advisor] == [
+        "psy_anx-report",
+        "psy_anx-summary",
+        "psy_anx-protocols",
+    ]
+    assert [report["status"] for report in advisor] == ["ready", "preparing", "preparing"]
 
 
 def test_report_catalog_requires_separate_report_permission():

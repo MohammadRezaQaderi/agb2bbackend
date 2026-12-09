@@ -93,6 +93,7 @@ def test_migration_plans_package_and_version_backfills(monkeypatch):
     assert ("quiz_attempt", "scoring_version", "VARCHAR(50) NULL", True) in added_columns
     assert [operation[0] for operation in sql_operations] == [
         "backfill setting.package_name as AG",
+        "normalize setting.package_name nullability after safe legacy backfill",
         "backfill quiz_attempt.definition_version",
         "backfill quiz_attempt.scoring_version",
     ]

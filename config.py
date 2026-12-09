@@ -16,7 +16,10 @@ IS_PRODUCTION = APP_ENV in {"prod", "production"}
 
 def _env(name: str, default: str = "", *, required_in_prod: bool = False) -> str:
     value = os.getenv(name)
-    if required_in_prod and IS_PRODUCTION and (value is None or not value.strip()):
+    placeholder_prefixes = ("SET_", "REPLACE_", "CHANGE_ME", "<")
+    if required_in_prod and IS_PRODUCTION and (
+        value is None or not value.strip() or value.strip().upper().startswith(placeholder_prefixes)
+    ):
         raise RuntimeError(f"{name} must be set when AG_ENV={APP_ENV}")
     return value if value is not None else default
 
@@ -104,7 +107,7 @@ LIBREOFFICE_RETRY_DELAY_SECONDS = float(_env("AG_LIBREOFFICE_RETRY_DELAY_SECONDS
 # Kavenegar SMS API configuration
 KAVENEGAR_API_KEY = _env(
     "AG_KAVENEGAR_API_KEY",
-    "5345574F44473868686938596E4744536C4E335232506B72687A376C6C743949666335584E727A653938343D",
+    "",
     required_in_prod=True,
 )
 KAVENEGAR_OTP_TEMPLATE = _env("AG_KAVENEGAR_OTP_TEMPLATE", "AGOTP")
@@ -114,7 +117,7 @@ KAVENEGAR_OTP_TEMPLATE = _env("AG_KAVENEGAR_OTP_TEMPLATE", "AGOTP")
 #   AG_PASSWORD_SECRET_KEY=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
 PASSWORD_SECRET_KEY = _env(
     "AG_PASSWORD_SECRET_KEY",
-    "8q2F8J7x1a6F1C5B8L3q6N2v9R4s7W0yF1z3X6C8q2M=",
+    "",
     required_in_prod=True,
 )
 
@@ -139,8 +142,8 @@ REDIS_QUEUE_NAME = _env("AG_REDIS_QUEUE_NAME", "userAGB2BCOPYReport")
 DB_DRIVER = _env("AG_DB_DRIVER", "ODBC Driver 17 for SQL Server")
 DB_SERVER = _env("AG_DB_SERVER", "localhost,1433")
 DB_DATABASE = _env("AG_DB_DATABASE", "AGB2B_COPY")
-DB_UID = _env("AG_DB_UID", "mgh27", required_in_prod=True)
-DB_PWD = _env("AG_DB_PWD", "m2711gH9985", required_in_prod=True)
+DB_UID = _env("AG_DB_UID", "", required_in_prod=True)
+DB_PWD = _env("AG_DB_PWD", "", required_in_prod=True)
 DB_TRUST_CERT = _env("AG_DB_TRUST_CERT", "yes")
 
 # Database Connection String
@@ -151,4 +154,30 @@ DB_CONN_STRING = (
     f'UID={DB_UID};'
     f'PWD={DB_PWD};'
     f'TrustServerCertificate={DB_TRUST_CERT}'
+)
+
+
+# Bank Mellat checkout. Disabled unless explicitly enabled by deployment config.
+# Credentials are never given source-code defaults.
+MELLAT_ENABLED = _env("AG_MELLAT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+MELLAT_USERNAME = _env("AG_MELLAT_USERNAME", "", required_in_prod=MELLAT_ENABLED)
+MELLAT_PASSWORD = _env("AG_MELLAT_PASSWORD", "", required_in_prod=MELLAT_ENABLED)
+MELLAT_TERMINAL_ID = _env("AG_MELLAT_TERMINAL_ID", "", required_in_prod=MELLAT_ENABLED)
+MELLAT_WSDL_URL = _env(
+    "AG_MELLAT_WSDL_URL",
+    "https://bpm.shaparak.ir/pgwchannel/services/pgw?wsdl",
+)
+MELLAT_PAYMENT_URL = _env(
+    "AG_MELLAT_PAYMENT_URL",
+    "https://bpm.shaparak.ir/pgwchannel/result.mellat?RefId=",
+)
+MELLAT_CALLBACK_URL = _env(
+    "AGB2B_MELLAT_CALLBACK_URL",
+    "",
+    required_in_prod=MELLAT_ENABLED,
+)
+MELLAT_RETURN_URL = _env(
+    "AGB2B_MELLAT_RETURN_URL",
+    "",
+    required_in_prod=MELLAT_ENABLED,
 )

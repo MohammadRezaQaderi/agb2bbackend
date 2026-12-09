@@ -22,7 +22,8 @@ from helper.diagram.ag_report2.report import BRANCH_COLORS as REPORT2_BRANCH_COL
 from helper.diagram.ag_report2.report import branch_id_for as report2_branch_id
 from helper.diagram.ag_report2.report import persianize_text as persianize_report2_text
 from helper.db.sqlalchemy import session_scope
-from helper.db.sqlalchemy.queries.quiz_labels import upsert_quiz_labels
+from helper.db.sqlalchemy.queries.quiz import list_attempts_for_user_kind
+from helper.db.sqlalchemy.queries.quiz_labels import get_quiz_labels, upsert_quiz_labels
 from helper.db.sqlalchemy.queries.scheduler_reports import (
     get_scheduler_student_context,
     list_completed_attempt_versions,
@@ -209,6 +210,8 @@ class AGReportScheduler:
             else:
                 consultant_name = f"{student.get('ocon_first_name') or ''} {student.get('ocon_last_name') or ''}".strip()
                 institute_name = consultant_name
+                if student.get("ocon_logo"):
+                    logo_path = os.path.join(INS_PIC_DIR, student["ocon_logo"])
 
             if student.get("consultant_user_id") and student["owner_role"] != "ocon":
                 consultant_name = (
@@ -1166,7 +1169,18 @@ class AGReportScheduler:
             raise
 
     def _handle_psy_labels(self, user_id: str, runtime_provider=None) -> None:
-        """Compute and persist labels for PSY packages without generating a PDF."""
+        """Compute and persist PSY labels, then render the package reports if it has any."""
+        from helper.quiz import answer_store
+        from helper.psy_reports import (
+            PsyAttempt,
+            PsyReportContext,
+            PsyStudent,
+            build_history_metadata,
+            has_reports,
+            history_attempts,
+            render_psy_reports,
+        )
+
         if runtime_provider is None:
             raise ValueError("PSY runtime provider is required")
         report_kind = runtime_provider.package_name
@@ -1175,27 +1189,69 @@ class AGReportScheduler:
                 update_redis_log_status(
                     session=session,
                     user_id=user_id,
-                    kind=runtime_provider.package_name,
+                    kind=report_kind,
                     result="PSY label computation started in scheduler",
                     status=1,
                 )
 
             labels, missing_questions = runtime_provider.score_user(int(user_id))
+            answers = answer_store.get_answers_for_user_kind(int(user_id), report_kind)
             with session_scope() as session:
-                stored_ag_labels = upsert_quiz_labels(
+                previous = get_quiz_labels(session=session, user_id=user_id, quiz_kind=report_kind)
+                finished = [
+                    attempt["edited_time"]
+                    for attempt in list_attempts_for_user_kind(session, int(user_id), report_kind)
+                    if int(attempt.get("state") or 0) == 2 and attempt.get("edited_time")
+                ]
+                attempt_marker = max(finished) if finished else None
+                metadata = build_history_metadata(
+                    previous,
+                    labels,
+                    attempt_marker,
+                    extra={"missing_questions": missing_questions},
+                    answers=answers,
+                )
+                upsert_quiz_labels(
                     session=session,
                     user_id=user_id,
-                    quiz_kind=runtime_provider.package_name,
+                    quiz_kind=report_kind,
                     labels=labels,
-                    metadata={"missing_questions": missing_questions},
+                    metadata=metadata,
                     definition_version=runtime_provider.definition_versions[0],
                     scoring_version=runtime_provider.scoring_version,
                 )
                 update_redis_log_status(
                     session=session,
                     user_id=user_id,
-                    kind=runtime_provider.package_name,
+                    kind=report_kind,
                     result="PSY labels stored successfully",
+                    status=2 if not has_reports(report_kind) else 1,
+                )
+
+            if not has_reports(report_kind):
+                return
+
+            student, student_name, phone, institute_name, consultant_name, _ = self._get_student_info(user_id)
+            grade = " - ".join(
+                part for part in (student.get("education_level"), student.get("education_field")) if part
+            )
+            context = PsyReportContext(
+                package_name=report_kind,
+                student=PsyStudent(student_name, grade, institute_name, consultant_name),
+                current=PsyAttempt(
+                    raw=dict(labels),
+                    date=attempt_marker,
+                    answers=answers,
+                ),
+                history=tuple(history_attempts(metadata)),
+            )
+            render_psy_reports(context, self._create_report_directory(phone))
+            with session_scope() as session:
+                update_redis_log_status(
+                    session=session,
+                    user_id=user_id,
+                    kind=report_kind,
+                    result="PSY reports generated successfully",
                     status=2,
                 )
         except Exception as exc:

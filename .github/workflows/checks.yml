@@ -2,11 +2,20 @@ name: Checks
 
 on:
   push:
+    branches: [develop]
   pull_request:
+    branches: [develop]
 
 jobs:
   python:
     runs-on: ubuntu-latest
+    env:
+      AG_ENV: ci
+      AG_DB_UID: ci-synthetic-user
+      AG_DB_PWD: ci-synthetic-password
+      AG_KAVENEGAR_API_KEY: ""
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,5 +25,35 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y unixodbc-dev
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
+      - name: Configure ephemeral synthetic password key
+        run: python -c "from cryptography.fernet import Fernet; print('AG_PASSWORD_SECRET_KEY=' + Fernet.generate_key().decode())" >> "$GITHUB_ENV"
       - name: Run checks
         run: python scripts/checks.py
+
+  pytest:
+    runs-on: ubuntu-latest
+    env:
+      AG_ENV: ci
+      AG_DB_UID: ci-synthetic-user
+      AG_DB_PWD: ci-synthetic-password
+      AG_KAVENEGAR_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ODBC library
+        run: sudo apt-get update && sudo apt-get install -y unixodbc-dev
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Configure ephemeral synthetic password key
+        run: python -c "from cryptography.fernet import Fernet; print('AG_PASSWORD_SECRET_KEY=' + Fernet.generate_key().decode())" >> "$GITHUB_ENV"
+      - name: Run focused capacity and payment tests
+        run: |
+          test_files=(tests/test_live_migration_capacity_grants.py tests/test_psy_capacity_packages.py)
+          for path in tests/test_assessment_pricing.py tests/test_purchase_orders.py tests/test_mellat_payments.py; do
+            if [ -f "$path" ]; then
+              test_files+=("$path")
+            fi
+          done
+          python -m pytest -q "${test_files[@]}"

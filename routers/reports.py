@@ -8,6 +8,7 @@ from config import REPORTS_DIR
 from helper.api_responses import api_error
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.report_downloads import get_report_download_status
+from helper.quiz.quiz_data_extractor import get_package_quiz_counts
 from helper.service_errors import exception_error_logging
 
 
@@ -81,7 +82,7 @@ async def get_ag_first_pdf(request: Request, phone: str, kind: str):
         phone,
         kind,
         "AG",
-        7,
+        get_package_quiz_counts(["AG"])["AG"],
         "Report1.pdf",
         "ag_api/get_report1",
         "get_report1",
@@ -96,7 +97,7 @@ async def get_ag_second_pdf(request: Request, phone: str, kind: str):
         phone,
         kind,
         "AG",
-        7,
+        get_package_quiz_counts(["AG"])["AG"],
         "Report2.pdf",
         "ag_api/get_report2",
         "get_report2",
@@ -111,7 +112,7 @@ async def get_scl_first_pdf(request: Request, phone: str, kind: str):
         phone,
         kind,
         "SCL",
-        4,
+        get_package_quiz_counts(["SCL"])["SCL"],
         "Report3.pdf",
         "ag_api/get_report3",
         "get_report3",
@@ -126,7 +127,7 @@ async def get_scl_second_pdf(request: Request, phone: str, kind: str):
         phone,
         kind,
         "SCL",
-        4,
+        get_package_quiz_counts(["SCL"])["SCL"],
         "Report4.pdf",
         "ag_api/get_report4",
         "get_report4",
@@ -141,7 +142,7 @@ async def get_scl_third_pdf(request: Request, phone: str, kind: str):
         phone,
         kind,
         "SCL",
-        4,
+        get_package_quiz_counts(["SCL"])["SCL"],
         "Report5.pdf",
         "ag_api/get_report4",
         "get_report4",
@@ -156,8 +157,30 @@ async def get_scl_fourth_pdf(request: Request, phone: str, kind: str):
         phone,
         kind,
         "SCL",
-        4,
+        get_package_quiz_counts(["SCL"])["SCL"],
         "Report6.pdf",
         "ag_api/get_report4",
         "get_report4",
+    )
+
+
+@router.get("/ags_api/get_psy_pdf/{phone}/{kind}/{report}")
+@router.get("/ag_api/get_psy_pdf/{phone}/{kind}/{report}")
+async def get_psy_pdf(request: Request, phone: str, kind: str, report: str):
+    from helper.psy_reports import REPORT_FILES
+    from quiz_packages.psy.provider import load_packages
+
+    kind = kind.upper()
+    report_filename = REPORT_FILES.get(kind, {}).get(report.lower())
+    if report_filename is None:
+        return _report_error(321, "درخواست برای دریافت کارنامه نامعتبر است.")
+    return await _get_report_pdf(
+        request,
+        phone,
+        kind,
+        kind,
+        len(load_packages().PACKAGES[kind]["quizzes"]),
+        report_filename,
+        "ag_api/get_psy_pdf",
+        "get_psy_pdf",
     )

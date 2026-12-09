@@ -15,6 +15,7 @@ import services.admin.admin_gateway as admin_gateway
 import services.auth.auth_gateway as auth_gateway
 import services.management_gateway as management_gateway
 import services.other.other_gateway as other_gateway
+import services.purchase_gateway as purchase_gateway
 import services.quiz.quiz_gateway as quiz_gateway
 import services.student.student_gateway as student_gateway
 import helper.auth_context as auth_context
@@ -116,6 +117,8 @@ STUDENT_DELETE_ACTIONS = {
 
 MANAGEMENT_INSERT_ACTIONS = {
     "ag_add_payment_order": other_gateway.add_payment_order,
+    "ag_create_purchase_order": purchase_gateway.create_purchase_order_action,
+    "ag_start_purchase_payment": purchase_gateway.start_mellat_payment_action,
     "ag_add_consultant": accounts_gateway.add_consultant,
     "ag_add_student": accounts_gateway.add_student,
     "ag_mark_notification_read": other_gateway.mark_notification_read,
@@ -124,6 +127,10 @@ MANAGEMENT_INSERT_ACTIONS = {
 MANAGEMENT_SELECT_ACTIONS = {
     "ag_get_dashboard": management_gateway.get_dashboard,
     "ag_get_capacity": management_gateway.get_capacity,
+    "ag_get_assessment_price_catalog": other_gateway.get_assessment_price_catalog,
+    "ag_get_purchase_order": purchase_gateway.get_purchase_order_action,
+    "ag_quote_assessment_price": other_gateway.quote_assessment_price,
+    "ag_quote_purchase_cart": other_gateway.quote_purchase_cart_action,
     "ag_get_psy_catalog": management_gateway.get_psy_catalog,
     "ag_get_students_without_product_access": management_gateway.get_students_without_product_access,
     "ag_get_consultants": management_gateway.get_consultants,

@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
+import scheduler.scheduler as scheduler_module
 from helper.db.sqlalchemy.base import Base
 from helper.db.sqlalchemy.models import QuizLabel, User
 from helper.db.sqlalchemy.queries.quiz_labels import (
@@ -13,7 +14,6 @@ from helper.db.sqlalchemy.queries.quiz_labels import (
     list_quiz_labels_for_user,
     upsert_quiz_labels,
 )
-import scheduler.scheduler as scheduler_module
 
 
 def _create_session():
@@ -119,6 +119,11 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
     )
     monkeypatch.setattr(scheduler_module, "upsert_quiz_labels", stored_labels)
     monkeypatch.setattr(scheduler_module, "update_redis_log_status", update_status)
+    monkeypatch.setattr(scheduler_module, "get_quiz_labels", Mock(return_value=None))
+    monkeypatch.setattr(scheduler_module, "list_attempts_for_user_kind", Mock(return_value=[]))
+    render = Mock()
+    monkeypatch.setattr("helper.psy_reports.render_psy_reports", render)
+    monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={"1": 2}))
 
     runtime = Mock(
         package_name="PSY_ANX",
@@ -126,10 +131,19 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
         scoring_version="v1",
     )
     runtime.score_user.return_value = ({"pen.worry": 10}, [3, 4])
-    report_scheduler = scheduler_module.AGReportScheduler.__new__(
-        scheduler_module.AGReportScheduler
-    )
+    report_scheduler = scheduler_module.AGReportScheduler.__new__(scheduler_module.AGReportScheduler)
     report_scheduler._log_error = Mock()
+    report_scheduler._get_student_info = Mock(
+        return_value=(
+            {"education_level": "دهم", "education_field": "ریاضی"},
+            "دانش‌آموز",
+            "0912",
+            "",
+            "",
+            None,
+        )
+    )
+    report_scheduler._create_report_directory = Mock(return_value="/tmp/reports/0912")
 
     report_scheduler._handle_psy_labels("10", runtime)
 
@@ -138,8 +152,38 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
         user_id="10",
         quiz_kind="PSY_ANX",
         labels={"pen.worry": 10},
-        metadata={"missing_questions": [3, 4]},
+        metadata={"missing_questions": [3, 4], "attempt_marker": None, "history": [], "answers": {"1": 2}},
         definition_version="v1",
         scoring_version="v1",
     )
+    context, directory = render.call_args.args
+    assert directory == "/tmp/reports/0912"
+    assert context.student.grade == "دهم - ریاضی"
+    assert context.current.raw == {"pen.worry": 10}
+    assert context.current.answers == {"1": 2}
+    assert [call.kwargs["status"] for call in update_status.call_args_list] == [1, 1, 2]
+
+
+def test_psy_package_without_reports_only_stores_labels(monkeypatch):
+    session = Mock()
+    update_status = Mock()
+    monkeypatch.setattr(scheduler_module, "session_scope", lambda: nullcontext(session))
+    monkeypatch.setattr(scheduler_module, "upsert_quiz_labels", Mock())
+    monkeypatch.setattr(scheduler_module, "update_redis_log_status", update_status)
+    monkeypatch.setattr(scheduler_module, "get_quiz_labels", Mock(return_value=None))
+    monkeypatch.setattr(scheduler_module, "list_attempts_for_user_kind", Mock(return_value=[]))
+    render = Mock()
+    monkeypatch.setattr("helper.psy_reports.render_psy_reports", render)
+    monkeypatch.setattr("helper.psy_reports.has_reports", lambda package_name: False)
+    monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={}))
+    monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={"1": 2}))
+
+    runtime = Mock(package_name="PSY_MBTI", definition_versions=("v1",), scoring_version="v1")
+    runtime.score_user.return_value = ({"I": 3}, [])
+    report_scheduler = scheduler_module.AGReportScheduler.__new__(scheduler_module.AGReportScheduler)
+    report_scheduler._log_error = Mock()
+
+    report_scheduler._handle_psy_labels("10", runtime)
+
+    render.assert_not_called()
     assert [call.kwargs["status"] for call in update_status.call_args_list] == [1, 2]

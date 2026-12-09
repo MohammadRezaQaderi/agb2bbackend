@@ -14,6 +14,9 @@ from typing import Iterable, List, Mapping, Sequence, Tuple
 import config
 from lxml import etree
 from PIL import Image, ImageOps
+
+from helper.office.report_logo import replace_organization_logo
+from helper.office.template_media import TemplateMedia
 from config import (
     REPORT1_TEMPLATE_PATH,
     REPORT2_TEMPLATE_PATH,
@@ -64,6 +67,59 @@ def convert_docx_to_pdf(source_file: Path | str, destination_file: Path | str) -
 def convert_word_to_pdf(source_file: Path | str, destination_file: Path | str) -> None:
     """Backward-compatible alias for LibreOffice document conversion."""
     convert_docx_to_pdf(source_file, destination_file)
+
+
+def _report5_diagnostic_preservation_enabled() -> bool:
+    """Return whether the opt-in Report5 diagnostic copy is enabled."""
+    value = os.getenv("AG_REPORT5_DIAGNOSTIC_PRESERVE_DOCX", "").strip().lower()
+    if value in {"", "0", "false", "no", "off"}:
+        return False
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    raise ValueError("AG_REPORT5_DIAGNOSTIC_PRESERVE_DOCX must be set to 1 or 0")
+
+
+def _copy_file_without_overwrite(source: Path, destination: Path) -> Path:
+    """Copy bytes to a new path exclusively, removing a partial copy on error."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    created = False
+    try:
+        with source.open("rb") as source_stream, destination.open("xb") as destination_stream:
+            created = True
+            shutil.copyfileobj(source_stream, destination_stream)
+    except Exception:
+        if created:
+            try:
+                destination.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    return destination
+
+
+def _preserve_report5_diagnostic_docx(source_docx: Path | str) -> Path | None:
+    """Save an exact, uniquely named Report5 DOCX copy when explicitly enabled."""
+    if not _report5_diagnostic_preservation_enabled():
+        return None
+
+    directory = os.getenv("AG_REPORT5_DIAGNOSTIC_DIR", "").strip()
+    if not directory:
+        raise ValueError(
+            "AG_REPORT5_DIAGNOSTIC_DIR is required when Report5 DOCX preservation is enabled"
+        )
+
+    source = Path(source_docx)
+    timestamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    unique_id = uuid.uuid4().hex
+    destination = Path(directory) / f"Report5_diagnostic_{timestamp}_{unique_id}.docx"
+    return _copy_file_without_overwrite(source, destination)
+
+
+def _preserve_report5_diagnostic_pdf(source_pdf: Path | str, captured_docx: Path | None) -> Path | None:
+    """Copy the matching Report5 PDF beside its captured DOCX without overwriting."""
+    if captured_docx is None:
+        return None
+    return _copy_file_without_overwrite(Path(source_pdf), captured_docx.with_suffix(".pdf"))
 
 
 def _resolve_libreoffice_command() -> str:
@@ -444,21 +500,24 @@ def replace_images_in_word_folder(
         replace_image_in_word_folder(source_folder, old, new)
 
 
-def _replace_report2_logo(source_folder: Path | str, source_file: Path | str) -> None:
-    """Replace Report2's shared header logo while preserving its media aspect ratio."""
-    target = Path(source_folder) / "word" / "media" / "image15.jpeg"
-    if not target.is_file():
-        raise FileNotFoundError("DOCX media target does not exist: image15.jpeg")
-    with Image.open(target) as original:
-        target_size = original.size
-    with Image.open(source_file) as opened:
-        logo = ImageOps.exif_transpose(opened).convert("RGBA")
-    logo.thumbnail(target_size, Image.Resampling.LANCZOS)
-    canvas = Image.new("RGB", target_size, "white")
-    x = (target_size[0] - logo.width) // 2
-    y = (target_size[1] - logo.height) // 2
-    canvas.paste(logo, (x, y), logo.getchannel("A"))
-    canvas.save(target, format="JPEG", quality=95)
+def replace_template_images(
+        source_folder: Path | str, template_key: str,
+        reference_names: Sequence[str], new_image_files: Sequence[Path | str],
+) -> None:
+    """Replace template pictures found by content (see helper.office.template_media)."""
+    media = TemplateMedia(source_folder, template_key)
+    for reference, new in zip(reference_names, new_image_files):
+        for actual in media.resolve(reference):
+            replace_image_in_word_folder(source_folder, actual, new)
+
+
+def _split_logo(
+        logo_name: str, image_names: Sequence[str], pictures: Sequence[Path | str],
+) -> tuple[list[tuple[str, Path | str]], Path | str | None]:
+    """Separate the organization logo the scheduler passes along with the AG charts."""
+    images = dict(zip(image_names, pictures))
+    logo = images.pop(logo_name, None)
+    return list(images.items()), logo
 
 
 def _replace_scl_report3_image(source_folder: Path | str, target_name: str, source_file: Path | str) -> None:
@@ -849,7 +908,9 @@ def remove_unneeded_files(user_directory: Path | str, files_to_keep: Iterable[st
     """Remove every file in the directory except the ones we need to keep."""
     base_dir = Path(user_directory)
     for file_path in base_dir.iterdir():
-        if file_path.is_file() and file_path.name not in files_to_keep:
+        # PSY package reports are published by helper.psy_reports and must survive
+        # AG/SCL report regeneration in the same student directory.
+        if file_path.is_file() and file_path.name not in files_to_keep and not file_path.name.startswith("PSY_"):
             file_path.unlink()
         else:
             continue
@@ -873,7 +934,11 @@ def generate_first_report_documents(
         with tempfile.TemporaryDirectory(prefix="ag-report1-", dir=user_directory) as temporary:
             folder_word = Path(temporary) / "docx"
             unzip_word_file(REPORT1_TEMPLATE, folder_word)
-            replace_images_in_word_folder(folder_word, image_names, user_report_pictures)
+            images, logo_path = _split_logo("image14.jpeg", image_names, user_report_pictures)
+            replace_template_images(
+                folder_word, "ag/Report1.docx", [name for name, _ in images], [path for _, path in images],
+            )
+            replace_organization_logo(folder_word, "ag/Report1.docx", logo_path)
 
             xml_parts = [folder_word / "word" / "document.xml"]
             xml_parts.extend((folder_word / "word").glob("header*.xml"))
@@ -923,11 +988,12 @@ def generate_second_report_documents(
             folder_word = Path(temporary) / "docx"
             unzip_word_file(REPORT2_TEMPLATE, folder_word)
             tree_path = folder_word / "word"
-            for image_name, image_path in zip(image_names, user_report_pictures):
-                if image_name == "image15.jpeg":
-                    _replace_report2_logo(folder_word, image_path)
-                else:
-                    replace_image_in_word_folder(folder_word, image_name, image_path)
+            media = TemplateMedia(folder_word, "ag/Report2.docx")
+            images, logo_path = _split_logo("image15.jpeg", image_names, user_report_pictures)
+            for image_name, image_path in images:
+                for actual in media.resolve(image_name):
+                    replace_image_in_word_folder(folder_word, actual, image_path)
+            replace_organization_logo(folder_word, "ag/Report2.docx", logo_path)
 
             replacements = {
                 key: _persianize_user_visible_numbers(value)
@@ -1346,6 +1412,7 @@ def generate_third_report_documents(
         unneeded: list[str],
         image_replacements: list[Tuple[str, Path | str]] = (),
         roadmap_images: Mapping[str, Path | str] | None = None,
+        logo_path: Path | str | None = None,
 ) -> Path:
     """Generate third report docx/pdf with provided data and assets."""
     try:
@@ -1358,8 +1425,11 @@ def generate_third_report_documents(
         tree = load_xml_file(tree_path / "document.xml")
 
         # Validate the media map before editing the isolated DOCX workspace.
+        media = TemplateMedia(folder_word, "scl/Report3.docx")
         for target_name, image_path in image_replacements:
-            _replace_scl_report3_image(folder_word, target_name, image_path)
+            for actual in media.resolve(target_name):
+                _replace_scl_report3_image(folder_word, actual, image_path)
+        replace_organization_logo(folder_word, "scl/Report3.docx", logo_path)
 
         headers = [*tree_path.glob("header*.xml"), *tree_path.glob("footer*.xml")]
         all_replacements = {**user_report_info, **report_text_replacements}
@@ -1383,7 +1453,7 @@ def generate_third_report_documents(
         for tag, color in zip(colors_tag, colors_color):
             tree = change_graphic_background_color(tree, color, tag, None)
 
-        tree = remove_labeled_texts(tree, unneeded, needed)
+        tree = repair_level_callouts(remove_labeled_texts(tree, unneeded, needed))
 
         if roadmap_images is None:
             raise ValueError("SCL Report3 requires generated surface, psych, and root roadmaps")
@@ -1510,6 +1580,261 @@ def generate_forth_report_documents(
         raise RuntimeError(f"Failed to generate SCL Report4 study-skills documents: {exc}") from exc
 
 
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def stabilize_tables_after_page_breaks(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Work around LibreOffice dropping the shading of tables that start a page.
+
+    The SCL templates open each section with a banner table (white text on a
+    coloured first row). When such a table directly follows a paragraph holding
+    only a page break, or directly follows another table, LibreOffice renders the
+    banner row without its cell shading, so the white title disappears. The one
+    banner that survives in the server PDFs is preceded by an ordinary empty
+    paragraph, so every banner table gets one:
+
+    * a thin (1pt, no spacing) empty paragraph, kept with the table, is inserted
+      between a page-break-only paragraph and the following table, and between
+      two directly adjacent tables;
+    * an ``mc:AlternateContent`` whose choice is just an inline picture is
+      replaced by that picture (Word shows the choice anyway).
+    """
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    w, mc = f"{{{_W_NS}}}", f"{{{_MC_NS}}}"
+
+    for alternate in list(root.iter(f"{mc}AlternateContent")):
+        choice = alternate.find(f"{mc}Choice")
+        if choice is None:
+            continue
+        drawings = [child for child in choice if child.tag == f"{w}drawing"]
+        is_inline_picture = (
+            len(drawings) == len(choice) == 1
+            and drawings[0].find("{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}inline")
+            is not None
+        )
+        if is_inline_picture:
+            alternate.getparent().replace(alternate, drawings[0])
+
+    body = root.find(f"{w}body")
+    if body is None:
+        return xml_tree
+
+    def is_break_only(paragraph) -> bool:
+        if paragraph.tag != f"{w}p":
+            return False
+        if "".join(node.text or "" for node in paragraph.iter(f"{w}t")).strip():
+            return False
+        if paragraph.find(f".//{w}drawing") is not None:
+            return False
+        has_break = any(br.get(f"{w}type") == "page" for br in paragraph.iter(f"{w}br"))
+        return has_break or paragraph.find(f"{w}pPr/{w}pageBreakBefore") is not None
+
+    for table in list(body.iterchildren(f"{w}tbl")):
+        previous = table.getprevious()
+        if previous is not None and (previous.tag == f"{w}tbl" or is_break_only(previous)):
+            table.addprevious(_thin_spacer_paragraph())
+    return xml_tree
+
+
+def _paginate_report5_safety_sections(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Keep each selected factor's level goal with its safety callout.
+
+    A long selected block can leave the nested safety table at the top of a
+    continuation page. Keep the final level-goal paragraph with that table, but
+    allow the rest of the selected advice to paginate naturally. This avoids
+    forcing sparse introduction pages while retaining the factor separator.
+    """
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    w = f"{{{_W_NS}}}"
+    marker = "در صورت مشاهده نشانه‌های خطر فوری"
+    goal_heading = "هدف این سطح"
+
+    for safety_table in list(root.iter(f"{w}tbl")):
+        text = "".join(node.text or "" for node in safety_table.iter(f"{w}t"))
+        if marker not in text:
+            continue
+
+        cell = safety_table.getparent()
+        if cell is None or cell.tag != f"{w}tc":
+            continue
+        siblings = list(cell)
+        safety_index = siblings.index(safety_table)
+        preceding_text = "".join(
+            part.text or "" for node in siblings[:safety_index] for part in node.iter(f"{w}t")
+        )
+        if goal_heading not in preceding_text:
+            # The introductory, always-present protocol callout has no factor
+            # level goal and must remain in the front matter.
+            continue
+        goal_paragraph = next(
+            (
+                node for node in reversed(siblings[:safety_index])
+                if node.tag == f"{w}p"
+                and "".join(part.text or "" for part in node.iter(f"{w}t")).strip()
+            ),
+            None,
+        )
+        if goal_paragraph is None:
+            continue
+
+        properties = goal_paragraph.find(f"{w}pPr")
+        if properties is None:
+            properties = etree.Element(f"{w}pPr")
+            goal_paragraph.insert(0, properties)
+        if properties.find(f"{w}keepNext") is None:
+            etree.SubElement(properties, f"{w}keepNext")
+
+    return xml_tree
+
+
+def _keep_report5_factor_headers_together(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Prevent a Report5 factor banner and its status row from splitting.
+
+    The factor heading and status are adjacent rows in the same header table.
+    Each row already has ``cantSplit``, but that only protects a row internally;
+    it does not prevent a page break between the colored banner and status row.
+    Link the paragraphs in those two rows with ``keepNext`` so they move as one
+    unit when conditional filtering changes the amount of preceding content.
+    """
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    w = f"{{{_W_NS}}}"
+
+    for table in root.iter(f"{w}tbl"):
+        rows = table.findall(f"{w}tr")
+        if len(rows) < 2:
+            continue
+
+        status_row = next(
+            (
+                index for index, row in enumerate(rows)
+                if "وضعیت:" in "".join(node.text or "" for node in row.iter(f"{w}t"))
+                and "اولویت مداخله:" in "".join(node.text or "" for node in row.iter(f"{w}t"))
+            ),
+            None,
+        )
+        if status_row is None:
+            continue
+
+        banner_row = next(
+            (
+                index for index in range(status_row - 1, -1, -1)
+                if any(
+                    fill not in {"FFFFFF", "1F2A44", "auto"}
+                    for fill in rows[index].xpath(".//w:tcPr/w:shd/@w:fill", namespaces={"w": _W_NS})
+                )
+            ),
+            None,
+        )
+        if banner_row is None:
+            continue
+
+        for row in rows[banner_row:status_row + 1]:
+            for paragraph in row.iter(f"{w}p"):
+                properties = paragraph.find(f"{w}pPr")
+                if properties is None:
+                    properties = etree.Element(f"{w}pPr")
+                    paragraph.insert(0, properties)
+                if properties.find(f"{w}keepNext") is None:
+                    etree.SubElement(properties, f"{w}keepNext")
+
+    return xml_tree
+
+
+def repair_level_callouts(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Remove the hollow level callouts that level filtering leaves in SCL content boxes.
+
+    Reports 3, 4 and 5 keep each advice text in a one-cell box (thin outline and
+    thick coloured stripe, defined on the cell) that also holds small nested
+    callout tables per level. Filtering deletes the paragraphs of the levels the
+    student does not have, which leaves nested tables whose cells contain no
+    block at all. Such ``w:tc`` elements are invalid OOXML (a cell must contain
+    at least one paragraph), and so is a cell that ends with a nested table.
+    Word repairs both silently; LibreOffice can instead fail to build the box,
+    or the table before it, and lays its cells out as plain paragraphs: borders,
+    fills and padding disappear although the DOCX still defines them.
+
+    Drop nested tables whose cells are all empty (they belong to levels that
+    were filtered out) and make every remaining cell end with a paragraph.
+    """
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    w = f"{{{_W_NS}}}"
+
+    def blocks(cell):
+        return [child for child in cell if child.tag != f"{w}tcPr"]
+
+    for nested in list(root.iter(f"{w}tbl")):
+        parent = nested.getparent()
+        if parent is None or parent.tag != f"{w}tc":
+            continue
+        cells = nested.findall(f".//{w}tc")
+        if cells and not any(blocks(cell) for cell in cells):
+            parent.remove(nested)
+
+    for cell in root.iter(f"{w}tc"):
+        content = blocks(cell)
+        if not content or content[-1].tag != f"{w}p":
+            cell.append(etree.Element(f"{w}p"))
+    return xml_tree
+
+
+def _let_report5_factor_content_split(xml_tree: etree.ElementTree) -> etree.ElementTree:
+    """Let each factor's one-row content table start on the header's page.
+
+    The content cell opens with the «تصویر وضعیت» heading, which carries
+    ``keepNext``. Once the cell ends with a paragraph (see
+    ``repair_level_callouts``), LibreOffice refuses to split that row
+    while its first paragraph is keep-with-next, so the whole table jumps to the
+    next page and the factor header is left alone at the bottom. In Word a
+    paragraph's keep-with-next inside a table is used to keep rows together; on
+    this single, splittable row the flag on the first paragraph is not expected
+    to change Word's layout (not verified in Word itself).
+    """
+    root = xml_tree.getroot() if hasattr(xml_tree, "getroot") else xml_tree
+    body = root.find(f"{{{_W_NS}}}body")
+    if body is None:
+        return xml_tree
+    w = f"{{{_W_NS}}}"
+
+    for header in body.iterchildren(f"{w}tbl"):
+        if not _is_report5_factor_header(header):
+            continue
+        content = header.getnext()
+        while content is not None and content.tag == f"{w}p":
+            content = content.getnext()
+        if content is None or content.tag != f"{w}tbl" or _is_report5_factor_header(content):
+            continue
+        rows = content.findall(f"{w}tr")
+        if len(rows) != 1:
+            continue
+        for cell in rows[0].findall(f"{w}tc"):
+            first = next((child for child in cell if child.tag == f"{w}p"), None)
+            if first is None:
+                continue
+            keep = first.find(f"{w}pPr/{w}keepNext")
+            if keep is not None:
+                keep.getparent().remove(keep)
+    return xml_tree
+
+
+def _is_report5_factor_header(table: etree._Element) -> bool:
+    text = "".join(node.text or "" for node in table.iter(f"{{{_W_NS}}}t"))
+    return "وضعیت:" in text and "اولویت مداخله:" in text
+
+
+def _thin_spacer_paragraph() -> etree._Element:
+    w = f"{{{_W_NS}}}"
+    paragraph = etree.Element(f"{w}p")
+    properties = etree.SubElement(paragraph, f"{w}pPr")
+    etree.SubElement(properties, f"{w}keepNext")
+    etree.SubElement(properties, f"{w}spacing", {f"{w}before": "0", f"{w}after": "0",
+                                                 f"{w}line": "20", f"{w}lineRule": "exact"})
+    run_properties = etree.SubElement(properties, f"{w}rPr")
+    etree.SubElement(run_properties, f"{w}sz", {f"{w}val": "2"})
+    etree.SubElement(run_properties, f"{w}szCs", {f"{w}val": "2"})
+    return paragraph
+
+
 def _generate_scl_level_report_documents(
         template: Path,
         report_name: str,
@@ -1519,6 +1844,7 @@ def _generate_scl_level_report_documents(
         needed: list[str],
         unneeded: list[str],
         image_replacements: Sequence[Tuple[str, Path | str]] = (),
+        logo_path: Path | str | None = None,
 ) -> None:
     """Fill an SCL level-based template (Report5/Report6): names, level blocks, images."""
     folder_word = Path(user_directory) / f"Tree{report_name}"
@@ -1528,11 +1854,13 @@ def _generate_scl_level_report_documents(
     tree = load_xml_file(tree_path / "document.xml")
 
     if image_replacements:
-        replace_images_in_word_folder(
+        replace_template_images(
             folder_word,
+            f"scl/{report_name}.docx",
             [old for old, _ in image_replacements],
             [new for _, new in image_replacements],
         )
+    replace_organization_logo(folder_word, f"scl/{report_name}.docx", logo_path)
 
     replace_texts_in_headers(
         folder_word,
@@ -1541,6 +1869,12 @@ def _generate_scl_level_report_documents(
     )
     # Keep only the block for the student's level in each factor (<prefix>fast1..4).
     tree = remove_labeled_texts(tree, unneeded, needed)
+    if report_name == "Report5":
+        tree = repair_level_callouts(tree)
+        tree = _paginate_report5_safety_sections(tree)
+        tree = _keep_report5_factor_headers_together(tree)
+        tree = _let_report5_factor_content_split(tree)
+    tree = stabilize_tables_after_page_breaks(tree)
     # Cover tokens such as "#name" are split across runs in the templates, so
     # use the run-spanning SCL replacer.
     tree = _replace_scl_report3_text_tokens(
@@ -1551,7 +1885,13 @@ def _generate_scl_level_report_documents(
     destination_docx = Path(user_directory) / f"{report_name}{phone}.docx"
     destination_pdf = Path(user_directory) / f"{report_name}.pdf"
     zip_word_folder(folder_word, destination_docx)
+    diagnostic_docx = (
+        _preserve_report5_diagnostic_docx(destination_docx)
+        if report_name == "Report5" else None
+    )
     convert_docx_to_pdf(destination_docx, destination_pdf)
+    if report_name == "Report5":
+        _preserve_report5_diagnostic_pdf(destination_pdf, diagnostic_docx)
     remove_unneeded_files(user_directory, DONT_REMOVE)
 
 
@@ -1564,6 +1904,7 @@ def generate_fifth_report_documents(
         needed: list[str],
         unneeded: list[str],
         image_replacements: Sequence[Tuple[str, Path | str]] = (),
+        logo_path: Path | str | None = None,
 ) -> None:
     """Generate the SCL counselor summary (Report5) with its score chart."""
     try:
@@ -1576,6 +1917,7 @@ def generate_fifth_report_documents(
             needed,
             unneeded,
             [*zip(image_names, user_report_pictures), *image_replacements],
+            logo_path=logo_path,
         )
     except Exception as exc:
         raise RuntimeError(f"Failed to generate fifth report documents: {exc}") from exc
@@ -1587,6 +1929,7 @@ def generate_sixth_report_documents(
         phone: str,
         needed: list[str],
         unneeded: list[str],
+        logo_path: Path | str | None = None,
 ) -> None:
     """Generate the SCL four-week worksheets (Report6) for the student's levels."""
     try:
@@ -1598,6 +1941,7 @@ def generate_sixth_report_documents(
             phone,
             needed,
             unneeded,
+            logo_path=logo_path,
         )
     except Exception as exc:
         raise RuntimeError(f"Failed to generate sixth report documents: {exc}") from exc
