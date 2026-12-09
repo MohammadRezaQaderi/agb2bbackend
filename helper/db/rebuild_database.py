@@ -2501,6 +2501,8 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
     )
     if require_capacity_evidence:
         verify_capacity_evidence(cur)
+    baseline = verify_capacity_baseline(conn, require_live_pregrant=False)
+    grant_inventory, _capacity_delta = verify_post_grant_capacity_state(cur, baseline["snapshot"])
     require(all(exists(cur, t) for t in TABLES), "Purchase schema incomplete.")
     require(PRODUCT in markers(cur), "Canonical product migration marker is missing.")
     verify_product_schema(cur)
@@ -2573,6 +2575,7 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
         ),
         "Orphan or mismatched quiz answers.",
     )
+    print("PSY_GRANT_COUNTS " + json.dumps(grant_inventory["roles"], sort_keys=True), flush=True)
     print(
         verification_class
         if verification_class
