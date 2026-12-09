@@ -315,7 +315,10 @@ switch ($Operation) {
     'delete' {
         $name=$Argument1
         $remaining=New-Object 'System.Collections.Generic.List[object]'
-        foreach($item in $items){if([string]$item.name -ine $name){$remaining.Add($item)}}
+        foreach($item in $items){$remaining.Add($item)}
+        for($index=$remaining.Count-1;$index -ge 0;$index--){
+            if([string]::Equals([string]$remaining[$index].name,[string]$name,[StringComparison]::OrdinalIgnoreCase)){$remaining.RemoveAt($index)}
+        }
         if($remaining.Count -eq $items.Count){[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_MISSING name='+$name+' available='+(@($items|ForEach-Object{$_.name}) -join ','));exit 1}
         [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject @($remaining) -Depth 10 -Compress));[Console]::Out.WriteLine('SIMULATED_PM2_DELETE_OUTPUT');exit 0
     }
