@@ -17,6 +17,7 @@ from PIL import Image, ImageOps
 
 from helper.office.report_logo import replace_organization_logo
 from helper.office.template_media import TemplateMedia
+from helper.diagram.ag_report2.report import TEMPLATE_DISPLAY_ORDER as REPORT2_TEMPLATE_DISPLAY_ORDER
 from config import (
     REPORT1_TEMPLATE_PATH,
     REPORT2_TEMPLATE_PATH,
@@ -1006,7 +1007,11 @@ def generate_second_report_documents(
                     "Report2 branch data/template mapping differs: "
                     f"data={sorted(fields_matched)}, template={sorted(fields_benchmark_name)}"
                 )
-            for branch_id in sorted(fields_benchmark_name):
+            if tuple(REPORT2_TEMPLATE_DISPLAY_ORDER) != (2, 1, 3, 4, 6, 5, 7):
+                raise ValueError("Report2 DOCX branch display order changed unexpectedly")
+            for branch_id in REPORT2_TEMPLATE_DISPLAY_ORDER:
+                if branch_id not in fields_benchmark_name:
+                    raise ValueError(f"Report2 template mapping is missing BranchId {branch_id}")
                 benchmark = fields_benchmark_name[branch_id]
                 recommended_fields = benchmark[0][1]
                 recommended_placeholder = recommended_fields[0]

@@ -29,6 +29,12 @@ BRANCH_ID_BY_LABEL = {
     "گروه هنر": 4, "مدیریت و خدمات": 5, "گروه مدیریت و خدمات": 5,
     "کشاورزی و امور دامی": 6, "گروه کشاورزی": 6, "صنعت": 7, "گروه صنعت": 7,
 }
+# Brain.xlsx's field-row C column retained the older 5/6 assignment, while
+# its CM1:CM7 branch summary cells use the canonical BranchId order above.
+# In the compiled workbook (SHA-256 a955111e...), BranchId 5 rows are labeled
+# Agriculture and BranchId 6 rows are labeled Management and Services.
+FIELD_BRANCH_ID_TO_CANONICAL = {1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 5, 7: 7}
+TEMPLATE_DISPLAY_ORDER = (2, 1, 3, 4, 6, 5, 7)
 
 # Domain keys intentionally correspond to the stable category labels used by
 # the existing AG report tables and calculation output.
@@ -106,6 +112,32 @@ def branch_id_for(branch: Mapping[str, Any]) -> int:
         raise ValueError(f"Unknown Report2 branch label: {label!r}") from exc
 
 
+def field_branch_id_for(field: Mapping[str, Any]) -> int:
+    """Normalize Brain field-row IDs to canonical Report2 branch identity."""
+    try:
+        source_id = int(field.get("BranchId", 0))
+        return FIELD_BRANCH_ID_TO_CANONICAL[source_id]
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError(f"Unknown Brain field BranchId: {field.get('BranchId')!r}") from exc
+
+
+def branch_scores_by_id(branches: list[Mapping[str, Any]]) -> dict[int, Any]:
+    """Bind branch suitability values by canonical ID, independent of order."""
+    scores: dict[int, Any] = {}
+    for branch in branches:
+        identifier = branch_id_for(branch)
+        if identifier in scores:
+            raise ValueError(f"Duplicate Report2 branch score for BranchId {identifier}")
+        scores[identifier] = branch.get("Value")
+    expected = {identifier for identifier, _, _ in BRANCHES}
+    if set(scores) != expected:
+        raise ValueError(
+            f"Report2 branch scores must contain BranchIds {sorted(expected)}; "
+            f"received {sorted(scores)}"
+        )
+    return scores
+
+
 def _renderers(
     branches: list[Mapping[str, Any]],
     categories: list[Mapping[str, Any]],
@@ -115,7 +147,7 @@ def _renderers(
     domains_chart = _load_chart_module("domains_bar_chart.py")
     scatter_chart = _load_chart_module("scatter_chart.py")
 
-    branch_scores = {branch_id_for(branch): branch.get("Value") for branch in branches}
+    branch_scores = branch_scores_by_id(branches)
     branch_label_by_id = {identifier: label for identifier, label, _ in BRANCHES}
     branch_items = [
         {"name": branch_label_by_id.get(identifier, label), "score": branch_scores[identifier],
@@ -140,7 +172,7 @@ def _renderers(
     ]
     scatter_items = []
     for item in fields:
-        identifier = int(item.get("BranchId", 0))
+        identifier = field_branch_id_for(item)
         branch_label = branch_label_by_id.get(identifier)
         if branch_label is None:
             continue

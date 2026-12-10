@@ -19,8 +19,10 @@ from helper.diagram.ag_report2 import render_report_media as render_report2_medi
 from helper.diagram.ag_report2.report import MEDIA_TARGETS as REPORT2_MEDIA_TARGETS
 from helper.diagram.ag_report2.report import BRANCHES as REPORT2_BRANCHES
 from helper.diagram.ag_report2.report import BRANCH_COLORS as REPORT2_BRANCH_COLORS
-from helper.diagram.ag_report2.report import branch_id_for as report2_branch_id
+from helper.diagram.ag_report2.report import branch_scores_by_id as report2_branch_scores_by_id
+from helper.diagram.ag_report2.report import field_branch_id_for as report2_field_branch_id
 from helper.diagram.ag_report2.report import persianize_text as persianize_report2_text
+from helper.diagram.ag_report2.branch_fit_chart import level as report2_branch_level
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.quiz import list_attempts_for_user_kind
 from helper.db.sqlalchemy.queries.quiz_labels import get_quiz_labels, upsert_quiz_labels
@@ -98,34 +100,15 @@ STATE_TAG_BY_BRANCH_ID = {
     5: '#m_state', 6: '#f_state', 7: '#i_state',
 }
 
-STATE_INFO = [
-    (('زممممممممد', 'زمممممممممد', 'زممممممممممد'), ('تممممممممد', 'تمممممممممد', 'تممممممممممد')),
-
-    (('زممد', 'زمممد', 'زممممد'), ('تممد', 'تمممد', 'تممممد')),
-
-    (('زمممممد', 'زممممممد', 'زمممممممد'), ('تمممممد', 'تممممممد', 'تمممممممد')),
-
-    (('زممممممممممممممممممممد', 'زمممممممممممممممممممممد', 'زممممممممممممممممممممممد'),
-     ('تممممممممممممممممممممد', 'تمممممممممممممممممممممد', 'تممممممممممممممممممممممد')),
-
-    (('زمممممممممممممممممد', 'زممممممممممممممممممد', 'زمممممممممممممممممممد'),
-     ('تمممممممممممممممممد', 'تممممممممممممممممممد', 'تمممممممممممممممممممد')),
-
-    (('زمممممممممممد', 'زممممممممممممد', 'زمممممممممممممد'), ('تمممممممممممد', 'تممممممممممممد', 'تمممممممممممممد')),
-
-    (('زممممممممممممممد', 'زمممممممممممممممد', 'زممممممممممممممممد'),
-     ('تممممممممممممممد', 'تمممممممممممممممد', 'تممممممممممممممممد')),
-]
 STATE_INFO_BY_BRANCH_ID = {
-    1: STATE_INFO[0],
-    2: STATE_INFO[1],
-    3: STATE_INFO[2],
-    4: STATE_INFO[3],
-    5: STATE_INFO[5],  # DOCX state placeholders put Management after Agriculture.
-    6: STATE_INFO[4],
-    7: STATE_INFO[6],
+    1: (('زممممممممد', 'زمممممممممد', 'زممممممممممد'), ('تممممممممد', 'تمممممممممد', 'تممممممممممد')),
+    2: (('زممد', 'زمممد', 'زممممد'), ('تممد', 'تمممد', 'تممممد')),
+    3: (('زمممممد', 'زممممممد', 'زمممممممد'), ('تمممممد', 'تممممممد', 'تمممممممد')),
+    4: (('زممممممممممممممممممممد', 'زمممممممممممممممممممممد', 'زممممممممممممممممممممممد'), ('تممممممممممممممممممممد', 'تمممممممممممممممممممممد', 'تممممممممممممممممممممممد')),
+    5: (('زمممممممممممد', 'زممممممممممممد', 'زمممممممممممممد'), ('تمممممممممممد', 'تممممممممممممد', 'تمممممممممممممد')),
+    6: (('زمممممممممممممممممد', 'زممممممممممممممممممد', 'زمممممممممممممممممممد'), ('تمممممممممممممممممد', 'تممممممممممممممممممد', 'تمممممممممممممممممممد')),
+    7: (('زممممممممممممممد', 'زمممممممممممممممد', 'زممممممممممممممممد'), ('تممممممممممممممد', 'تمممممممممممممممد', 'تممممممممممممممممد')),
 }
-
 # Keys are Brain BranchIds. The DOCX tables appear in a different visual order,
 # so table population must target the visible Persian placeholder by branch.
 FIELDS_BENCHMARK_NAME = {
@@ -158,6 +141,20 @@ BRANCH_COLOR = {
     1: "#E39B00", 2: "#E8505B", 3: "#9DB000", 4: "#1FA463",
     5: "#2F6FD6", 6: "#0FA3C9", 7: "#8456C9"
 }
+REPORT2_LEVEL_COLOR_SAMPLE_SCORE = {
+    "خیلی کم": 10,
+    "کم": 30,
+    "متوسط": 50,
+    "زیاد": 70,
+    "خیلی زیاد": 90,
+}
+
+
+def report2_suitability(value: float) -> Tuple[str, str]:
+    """Use Report2's branch-fit chart classification for its table and color."""
+    level = report2_branch_level(value)
+    color = get_fields_matches(REPORT2_LEVEL_COLOR_SAMPLE_SCORE[level])[1]
+    return level, color
 
 
 class AGReportScheduler:
@@ -554,7 +551,7 @@ class AGReportScheduler:
         """Sort and group suggested fields by branch."""
         branch_groups = {}
         for item in fields:
-            branch = int(item["BranchId"])
+            branch = report2_field_branch_id(item)
             if branch not in REPORT2_BRANCH_IDS:
                 raise ValueError(f"Unknown Report2 Brain BranchId: {branch}")
             branch_groups.setdefault(branch, []).append(item)
@@ -652,13 +649,11 @@ class AGReportScheduler:
         state_values_by_branch_id = {}
 
         try:
-            for branch in branches:
-                branch_id = report2_branch_id(branch)
+            branch_values = report2_branch_scores_by_id(branches)
+            for branch_id in REPORT2_BRANCH_IDS:
                 if branch_id not in STATE_TAG_BY_BRANCH_ID:
                     raise ValueError(f"Unknown Report2 Brain BranchId: {branch_id}")
-                if branch_id in state_values_by_branch_id:
-                    raise ValueError(f"Duplicate Report2 Brain BranchId: {branch_id}")
-                fields_match = get_fields_matches(branch["Value"])
+                fields_match = report2_suitability(branch_values[branch_id])
                 state_tag = STATE_TAG_BY_BRANCH_ID[branch_id]
                 colors_tag.append(state_tag)
                 colors_color.append(fields_match[1])
@@ -697,17 +692,17 @@ class AGReportScheduler:
         branch_labels = []
         branch_lines = []
         current_x = 0
-        state_data = []
+        state_values_by_branch_id = {}
+        branch_values = report2_branch_scores_by_id(branches)
 
-        for branch in branches:
-            branch_id = report2_branch_id(branch)
-            fields_match = get_fields_matches(branch["Value"])
+        for branch_id in REPORT2_BRANCH_IDS:
+            fields_match = report2_suitability(branch_values[branch_id])
             state_tag = STATE_TAG_BY_BRANCH_ID[branch_id]
             colors_tag.append(state_tag)
             colors_color.append(fields_match[1])
 
             tag_branch_color = f"#{branch_id}_branch_color"
-            branch_name = branch["Branch"]
+            branch_name = next(label for identifier, label, _ in REPORT2_BRANCHES if identifier == branch_id)
             branch_start_x = current_x
             branch_lines.append(current_x - 0.5)
 
@@ -717,15 +712,16 @@ class AGReportScheduler:
                 x_positions.append(current_x)
                 all_values.append(item["Personality"])
                 all_diameters.append(item["Ratio"])
-                all_colors.append(BRANCH_COLOR[int(item['BranchId'])])
+                all_colors.append(BRANCH_COLOR[report2_field_branch_id(item)])
                 current_x += 1
 
             branch_end_x = current_x - 1
             branch_labels.append(((branch_start_x + branch_end_x) / 2, branch_name))
             report_info[state_tag] = fields_match[0]
-            state_data.append(fields_match[0])
+            state_values_by_branch_id[branch_id] = fields_match[0]
             report_info[tag_branch_color] = REPORT2_BRANCH_COLORS[branch_id]
 
+        state_data = [state_values_by_branch_id[branch_id] for branch_id in REPORT2_BRANCH_IDS]
         with session_scope() as session:
             upsert_result_state(session=session, user_id=user_id, state_data=state_data)
         return {
