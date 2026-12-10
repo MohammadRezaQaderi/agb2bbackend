@@ -86,6 +86,43 @@ FIRST_REPORT_IMAGES = [
 
 SECOND_REPORT_IMAGES = REPORT2_MEDIA_TARGETS + ("image15.jpeg",)
 
+REPORT5_ADVICE_PREFIX_BY_CALC_KEY = {
+    "drug_addicion": "addictionadvice",
+    "body_problem": "bodyadvice",
+    "sleep_problem": "Sleepadvice",
+    "wage_future": "Wagefutureadvice",
+    "game_addiction": "Mobileadvice",
+    "anxiety": "Anxadvice",
+    "depression": "Depadvice",
+    "ocd": "Ocdadvice",
+    "motivation": "Motadvice",
+    "self_confident": "Confadvice",
+    "truma": "Trumaadvice",
+    "adhd": "Adhdadvice",
+    "family_problem": "Familyadvice",
+    "interpersonal": "Interadvice",
+    "ideal": "Idealadvice",
+}
+
+
+def select_report5_advice(factor_scores: Dict[str, float]) -> Dict[str, str]:
+    """Select existing Report5 advice blocks using the established SCL levels."""
+    selected = {}
+    for calc_key, advice_prefix in REPORT5_ADVICE_PREFIX_BY_CALC_KEY.items():
+        if calc_key not in factor_scores:
+            continue
+        value = factor_scores[calc_key]
+        if 0 <= value < 1:
+            level = 1
+        elif 1 <= value < 2:
+            level = 2
+        elif 2 <= value < 3:
+            level = 3
+        else:
+            level = 4
+        selected[calc_key] = f"{advice_prefix}{level}"
+    return selected
+
 CATEL_EFFECT = [
     ['سرآمد', ' ۱۶۴ به بالا', ' ۰/۰۰۳ ٪'], ['نابغه', ' ۱۴۸ - ۱۶۳', ' ۰/۱۳ ٪'],
     ['تیزهوش', ' ۱۳۲-۱۴۷', ' ۲/۱۴ ٪'], ['باهوش', ' ۱۲۰ - ۱۳۱', ' ۸/۲۹ ٪'],
@@ -916,24 +953,6 @@ class AGReportScheduler:
                 )
 
             # Prepare one shared presentation context for the complete SCL report set.
-            calc_key_to_advice = {
-                "drug_addicion": "addictionadvice",
-                "body_problem": "bodyadvice",
-                "sleep_problem": "Sleepadvice",
-                "wage_future": "Wagefutureadvice",
-                "game_addiction": "Mobileadvice",
-                "study_problem": "studyadvice",
-                "anxiety": "Anxadvice",
-                "depression": "Depadvice",
-                "ocd": "Ocdadvice",
-                "motivation": "Motadvice",
-                "self_confident": "Confadvice",
-                "truma": "Trumaadvice",
-                "adhd": "Adhdadvice",
-                "family_problem": "Familyadvice",
-                "interpersonal": "Interadvice",
-                "ideal": "Idealadvice",
-            }
             calc_key_to_prefix = {
                 "drug_addicion": "addict",
                 "body_problem": "body",
@@ -994,7 +1013,7 @@ class AGReportScheduler:
             report3_unneeded = []
             severity_states = {}
             priorities = {}
-            selected_advice = {}
+            selected_advice = select_report5_advice(scl_calc_data)
             for key in CALC_DATA:
                 if key not in scl_calc_data:
                     continue
@@ -1010,21 +1029,6 @@ class AGReportScheduler:
                 report3_text_replacements[f"{prefix}interfast"] = priority
                 report3_text_replacements[f"{prefix}scorefast"] = str(round_to_quarter(value * 2.5))
                 report3_text_replacements[f"{prefix}fast"] = get_report_text(f"{prefix}fast", value)
-
-                advice_key = calc_key_to_advice.get(key)
-                if advice_key:
-                    advice_labels = [f"{advice_key}{index}" for index in range(1, 5)]
-                    if 0 <= value < 1:
-                        keep_index = 0
-                    elif 1 <= value < 2:
-                        keep_index = 1
-                    elif 2 <= value < 3:
-                        keep_index = 2
-                    else:
-                        keep_index = 3
-                    selected_advice[key] = advice_labels[keep_index]
-                    for index, label in enumerate(advice_labels):
-                        (report3_needed if index == keep_index else report3_unneeded).append(label)
 
             def process_layer(keys, tags):
                 ordered_keys = order_r3_layer_factor_ids(keys, scl_calc_data)[:len(tags)]

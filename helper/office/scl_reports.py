@@ -395,6 +395,7 @@ def _report5_renderer(context: SCLReportContext, output_dir: Path, assets_dir: P
         needed=list(context.report5_needed),
         unneeded=list(context.report5_unneeded),
         logo_path=context.student.logo_path,
+        selected_advice=dict(context.selected_advice),
     )
     return output_dir / "Report5.pdf"
 

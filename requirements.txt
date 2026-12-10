@@ -19,4 +19,5 @@ CairoSVG==2.7.1
 numpy==2.2.2
 python-bidi==0.6.6
 python-docx==1.2.0
+python-dotenv==1.1.0
 suds==1.2.0

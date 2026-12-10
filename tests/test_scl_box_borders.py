@@ -1,6 +1,7 @@
-"""Content-box borders of SCL Report3 and Report4 (fabricated data only)."""
+"""Conditional content-box borders in the current SCL templates (fabricated data only)."""
 
 import os
+import re
 import shutil
 import subprocess
 import zipfile
@@ -11,28 +12,10 @@ from lxml import etree
 from PIL import Image, ImageChops
 
 from helper.office import scl_psshi, word_helper
-from helper.office.word_helper import load_xml_file, remove_labeled_texts, repair_level_callouts
+from helper.office.word_helper import load_xml_file, repair_level_callouts
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 TEMPLATES = Path(__file__).resolve().parents[1] / "report_templates" / "scl"
-ADVICE = (
-    "addictionadvice",
-    "bodyadvice",
-    "Sleepadvice",
-    "Wagefutureadvice",
-    "Mobileadvice",
-    "studyadvice",
-    "Anxadvice",
-    "Depadvice",
-    "Ocdadvice",
-    "Motadvice",
-    "Confadvice",
-    "Trumaadvice",
-    "Adhdadvice",
-    "Familyadvice",
-    "Interadvice",
-    "Idealadvice",
-)
 OUTLINE = ("top", "left", "bottom")
 LIGHT, STRIPE_SIZE = "E5E7EB", 24
 
@@ -64,9 +47,7 @@ def _template(report: int, folder: Path) -> etree._ElementTree:
 def _filter(report: int, tree, level: int, challenge: str = "dep"):
     """The conditional filtering of each report, without the repair."""
     if report == 3:
-        needed = [f"{name}{level}" for name in ADVICE]
-        unneeded = [f"{name}{other}" for name in ADVICE for other in range(1, 5) if other != level]
-        return remove_labeled_texts(tree, unneeded, needed)
+        return tree  # The updated Report3 template no longer has advice blocks.
     scl_psshi._filter_psshi_blocks(tree, {skill: level for skill in scl_psshi.PSSHI_SKILLS}, challenge)
     return tree
 
@@ -105,7 +86,7 @@ def _cells_with_blocks_missing(tree) -> list:
 @pytest.mark.private_docx
 @needs_templates
 @pytest.mark.parametrize("level", [1, 2, 3, 4])
-@pytest.mark.parametrize("report, boxes", [(3, 16), (4, 8)])
+@pytest.mark.parametrize("report, boxes", [(4, 8)])
 def test_filtered_boxes_keep_borders_and_content(report, boxes, level, tmp_path):
     tree = _filter(report, _template(report, tmp_path), level)
     assert _cells_with_blocks_missing(tree)  # what LibreOffice cannot handle
@@ -202,9 +183,18 @@ def test_libreoffice_keeps_outline_and_stripe_of_every_box(report, level, tmp_pa
 @needs_templates
 def test_report3_generator_repairs_its_boxes(tmp_path, monkeypatch):
     template = _template(3, tmp_path / "template")
-    labels = {f"{name}{level}" for name in ADVICE for level in range(1, 5)}
-    parts = [template, *(load_xml_file(p) for p in (tmp_path / "template" / "word").glob("header*.xml"))]
-    tokens = {token for part in parts for token in word_helper._report3_template_markers(part)} - labels
+    parts = [
+        template,
+        *(load_xml_file(p) for p in (tmp_path / "template" / "word").glob("header*.xml")),
+        *(load_xml_file(p) for p in (tmp_path / "template" / "word").glob("footer*.xml")),
+    ]
+    advice_markers = re.compile(
+        r"(?i)(?:addictionadvice|bodyadvice|sleepadvice|wagefutureadvice|mobileadvice|"
+        r"depadvice|anxadvice|ocdadvice|motadvice|confadvice|trumaadvice|adhdadvice|"
+        r"familyadvice|interadvice|idealadvice)[1-4]"
+    )
+    assert not any(advice_markers.search("".join(part.getroot().itertext())) for part in parts)
+    tokens = {token for part in parts for token in word_helper._report3_template_markers(part)}
     roadmap = tmp_path / "roadmap.png"
     Image.new("RGB", (800, 900), "white").save(roadmap)
     output = tmp_path / "out.docx"
@@ -217,11 +207,11 @@ def test_report3_generator_repairs_its_boxes(tmp_path, monkeypatch):
         [],
         [],
         dict.fromkeys(tokens, "نمونه"),
-        needed=sorted(label for label in labels if label.endswith("3")),
-        unneeded=sorted(label for label in labels if not label.endswith("3")),
+        needed=[],
+        unneeded=[],
         roadmap_images=dict.fromkeys(("surface", "psych", "root"), roadmap),
     )
-    _assert_valid_boxes(output, 16)
+    _assert_valid_boxes(output, 0)
 
 
 @pytest.mark.private_docx

@@ -6,6 +6,8 @@ import posixpath
 import shutil
 import subprocess
 import zipfile
+import io
+import hashlib
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -17,6 +19,7 @@ import config
 from helper.db.sqlalchemy.queries import scheduler_reports
 from helper.office import report_logo, scl_reports, word_helper
 from helper.office.report_logo import LOGO_SLOTS, load_logo, replace_organization_logo
+from helper.office.report_logo import SCL_TEMPLATE_BRAND_MEDIA, validate_scl_template_brand_media
 from helper.office.template_media import file_md5
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "report_templates"
@@ -25,9 +28,9 @@ RED, BLUE = (200, 0, 0, 255), (0, 0, 200, 255)
 SLOT_PARTS = {
     "ag/Report1.docx": {f"header{n}.xml" for n in (1, 5, 9, 13, 17, 21, 25, 29)},
     "ag/Report2.docx": {f"header{n}.xml" for n in (1, 4, 8, 12)},
-    "scl/Report3.docx": {"document.xml"},
+    "scl/Report3.docx": {"footer1.xml", "footer4.xml"},
     "scl/Report4.docx": {"footer1.xml"},
-    "scl/Report5.docx": {"footer4.xml"},
+    "scl/Report5.docx": {"footer1.xml"},
     "scl/Report6.docx": {"header1.xml"},
 }
 needs_templates = pytest.mark.skipif(
@@ -45,6 +48,65 @@ def _logo(path: Path, size=(300, 300), color=RED, **save) -> Path:
     image = Image.new("RGBA", size, color)
     (image.convert("RGB") if path.suffix in {".jpg", ".jpeg"} else image).save(path, **save)
     return path
+
+
+def _brand_assets(folder: Path, institution: str, template_key: str, color) -> Path:
+    logo = _logo(folder / f"{institution}.png", color=color)
+    media_roles = SCL_TEMPLATE_BRAND_MEDIA[template_key]
+    first_part = next(iter(media_roles.values()))
+    template = TEMPLATES / template_key
+    with zipfile.ZipFile(template) as archive:
+        for role, filename in first_part.items():
+            if role == "logo":
+                continue
+            width, height = Image.open(io.BytesIO(archive.read(f"word/media/{filename}"))).size
+            border_color = (0, 180, 0, 255) if role == "bottom_right_border" else (0, 0, 200, 255)
+            border = Image.new("RGBA", (width, height), border_color)
+            suffix = "bottom_right" if role == "bottom_right_border" else "top_left"
+            border.save(folder / f"{institution}_{suffix}.png")
+    return logo
+
+
+def _generate_scl_package(template_key: str, folder: Path, logo, monkeypatch) -> Path:
+    folder.mkdir()
+    output = folder.parent / f"{folder.name}.docx"
+    monkeypatch.setattr(word_helper, "convert_docx_to_pdf", lambda docx, pdf: shutil.copyfile(docx, output))
+    if template_key == "scl/Report5.docx":
+        word_helper.generate_fifth_report_documents(folder, {}, [], [], "synthetic", [], [], logo_path=logo)
+    else:
+        tree_folder = folder / "template-source"
+        word_helper.unzip_word_file(TEMPLATES / template_key, tree_folder)
+        document = word_helper.load_xml_file(tree_folder / "word" / "document.xml")
+        parts = [
+            document,
+            *(word_helper.load_xml_file(path) for path in (tree_folder / "word").glob("footer*.xml")),
+            *(word_helper.load_xml_file(path) for path in (tree_folder / "word").glob("header*.xml")),
+        ]
+        tokens = {
+            token
+            for part in parts
+            for token in word_helper._report3_template_markers(part)
+        }
+        roadmap = folder / "roadmap.png"
+        Image.new("RGB", (800, 900), "white").save(roadmap)
+        word_helper.generate_third_report_documents(
+            folder,
+            dict.fromkeys(tokens, "نمونه"),
+            "synthetic",
+            [],
+            [],
+            {},
+            [],
+            [],
+            roadmap_images=dict.fromkeys(("surface", "psych", "root"), roadmap),
+            logo_path=logo,
+        )
+    return output
+
+
+def _package_media(docx: Path, media_name: str) -> bytes:
+    with zipfile.ZipFile(docx) as archive:
+        return archive.read(f"word/media/{media_name}")
 
 
 def _unpack(key: str, folder: Path) -> Path:
@@ -91,6 +153,106 @@ def test_only_the_logo_slot_changes(key, tmp_path):
     # No drawing, text, chart or other relationship part was touched, so position and size are unchanged.
     changed = {name for name in set(before) & set(after) if before[name] != after[name]}
     assert changed == {f"word/_rels/{part}.rels" for part in SLOT_PARTS[key]}
+
+
+@pytest.mark.private_docx
+@needs_templates
+@pytest.mark.parametrize("key", ["scl/Report3.docx", "scl/Report5.docx"])
+def test_scl_template_brand_relationships_keep_borders_separate_from_logo(key, tmp_path):
+    folder = _unpack(key, tmp_path / "docx")
+    validate_scl_template_brand_media(folder, key)
+    expected = SCL_TEMPLATE_BRAND_MEDIA[key]
+    before = {
+        (part, role): file_md5(folder / "word" / "media" / media)
+        for part, roles in expected.items()
+        for role, media in roles.items()
+    }
+    assert replace_organization_logo(folder, key, _logo(tmp_path / "logo.png"))
+    after = {
+        (part, role): file_md5(folder / "word" / "media" / media)
+        for part, roles in expected.items()
+        for role, media in roles.items()
+        if role != "logo"
+    }
+    assert after == {slot: digest for slot, digest in before.items() if slot[1] != "logo"}
+
+
+@pytest.mark.private_docx
+@needs_templates
+@pytest.mark.parametrize("key", ["scl/Report3.docx", "scl/Report5.docx"])
+def test_generated_scl_packages_apply_institution_border_and_logo_assets_without_leakage(
+        key, tmp_path, monkeypatch,
+):
+    media_roles = SCL_TEMPLATE_BRAND_MEDIA[key]
+    source_template = TEMPLATES / key
+    colors = {"one": RED, "two": BLUE}
+    expected_border_colors = {
+        "bottom_right_border": (0, 180, 0, 255),
+        "top_left_border": (0, 0, 200, 255),
+    }
+
+    with zipfile.ZipFile(source_template) as template_zip:
+        base_media = set(template_zip.namelist())
+        first_part_roles = next(iter(media_roles.values()))
+        border_names = {first_part_roles[role] for role in expected_border_colors}
+        logo_name = first_part_roles["logo"]
+        unrelated_name = next(
+            name.rsplit("/", 1)[-1]
+            for name in sorted(base_media)
+            if name.startswith("word/media/")
+            and name.endswith(".png")
+            and name.rsplit("/", 1)[-1] not in border_names | {logo_name}
+        )
+        unrelated_digest = hashlib.md5(template_zip.read(f"word/media/{unrelated_name}")).hexdigest()
+        border_sizes = {
+            role: Image.open(io.BytesIO(template_zip.read(f"word/media/{first_part_roles[role]}"))).size
+            for role in expected_border_colors
+        }
+
+    generated = {}
+    for institution, logo_color in colors.items():
+        assets_dir = tmp_path / f"assets-{institution}"
+        assets_dir.mkdir()
+        logo = _brand_assets(assets_dir, institution, key, logo_color)
+        generated[institution] = _generate_scl_package(
+            key, tmp_path / f"output-{institution}", logo, monkeypatch
+        )
+
+        with zipfile.ZipFile(generated[institution]) as archive:
+            for part_name, roles in media_roles.items():
+                rels_name = f"word/_rels/{part_name}.rels"
+                rels = etree.fromstring(archive.read(rels_name))
+                for role, expected_color in expected_border_colors.items():
+                    media_name = roles[role]
+                    image = Image.open(io.BytesIO(archive.read(f"word/media/{media_name}"))).convert("RGBA")
+                    assert image.size == border_sizes[role]
+                    assert image.getpixel((image.width // 2, image.height // 2)) == expected_color
+                logo_relation = next(
+                    rel for rel in rels
+                    if rel.get("Type", "").endswith("/image")
+                    and "organization_logo" in rel.get("Target", "")
+                )
+                logo_bytes = archive.read(f"word/{logo_relation.get('Target')}")
+                logo_image = Image.open(io.BytesIO(logo_bytes)).convert("RGBA")
+                r, g, b, alpha = logo_image.getpixel((logo_image.width // 2, logo_image.height // 2))
+                assert alpha and ((r > 150 and g < 80) if logo_color == RED else (b > 150 and r < 80))
+            assert hashlib.md5(archive.read(f"word/media/{unrelated_name}")).hexdigest() == unrelated_digest
+
+    assert generated["one"] != generated["two"]
+
+
+@pytest.mark.private_docx
+@needs_templates
+@pytest.mark.parametrize("key", ["scl/Report3.docx", "scl/Report5.docx"])
+def test_generated_scl_package_keeps_default_branding_without_custom_assets(key, tmp_path, monkeypatch):
+    output = _generate_scl_package(key, tmp_path / "default-output", None, monkeypatch)
+    template = TEMPLATES / key
+    roles = SCL_TEMPLATE_BRAND_MEDIA[key]
+    with zipfile.ZipFile(output) as generated, zipfile.ZipFile(template) as original:
+        for part_roles in roles.values():
+            for media_name in part_roles.values():
+                assert generated.read(f"word/media/{media_name}") == original.read(f"word/media/{media_name}")
+        assert not any("organization_logo" in name for name in generated.namelist())
 
 
 @pytest.mark.private_docx
@@ -144,7 +306,7 @@ def test_transparent_jpeg_and_webp_logos(tmp_path):
     transparent = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
     transparent.paste(RED, (100, 100, 300, 300))
     transparent.save(tmp_path / "transparent.png")
-    for key, corner in (("ag/Report1.docx", (255, 255, 255, 255)), ("scl/Report3.docx", (255, 255, 255, 0))):
+    for key, corner in (("ag/Report1.docx", (255, 255, 255, 255)), ("scl/Report3.docx", (255, 255, 255, 255))):
         folder = _unpack(key, tmp_path / key.replace("/", "_"))
         replace_organization_logo(folder, key, tmp_path / "transparent.png")
         image = Image.open(folder / "word" / "media" / "organization_logo_1.png")

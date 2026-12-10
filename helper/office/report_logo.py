@@ -48,10 +48,26 @@ _SMALL_LOGO = "1aac072bee70505f3b8ac137fd91f97b"
 LOGO_SLOTS = {
     "ag/Report1.docx": LogoSlot("header*.xml", _VERTICAL_LOGO),
     "ag/Report2.docx": LogoSlot("header*.xml", _VERTICAL_LOGO),
-    "scl/Report3.docx": LogoSlot("document.xml", "c5dae0168b76b13120600eb2190f56a2"),
+    "scl/Report3.docx": LogoSlot("footer*.xml", "a3c5ef928232769a6db67e9867d93f70"),
     "scl/Report4.docx": LogoSlot("footer*.xml", _SMALL_LOGO),
-    "scl/Report5.docx": LogoSlot("footer*.xml", _SMALL_LOGO),
+    "scl/Report5.docx": LogoSlot("footer1.xml", _SMALL_LOGO),
     "scl/Report6.docx": LogoSlot("header*.xml", _SMALL_LOGO),
+}
+
+# The updated SCL templates keep their decorative borders as distinct footer
+# relationships. These mappings document and validate the approved template
+# media roles; organization-logo replacement must never touch these images.
+SCL_TEMPLATE_BRAND_MEDIA = {
+    "scl/Report3.docx": {
+        "footer1.xml": {"bottom_right_border": "image4.png", "top_left_border": "image5.png",
+                         "logo": "image6.png"},
+        "footer4.xml": {"bottom_right_border": "image4.png", "top_left_border": "image5.png",
+                         "logo": "image6.png"},
+    },
+    "scl/Report5.docx": {
+        "footer1.xml": {"bottom_right_border": "image18.png", "top_left_border": "image19.png",
+                         "logo": "image20.png"},
+    },
 }
 
 
@@ -87,7 +103,14 @@ def _read_logo(path: Path) -> Image.Image:
 def replace_organization_logo(
         docx_folder: Path | str, template_key: str, logo_path: Path | str | None,
 ) -> bool:
-    """Show the logo in the template's slot; return whether the slot was changed."""
+    """Apply available institution border sidecars and its logo to a DOCX copy.
+
+    Optional border assets sit beside the institution logo and use
+    ``<logo-stem>_bottom_right.png`` and ``<logo-stem>_top_left.png``. Missing
+    sidecars leave the template's own border artwork unchanged.
+    """
+    validate_scl_template_brand_media(docx_folder, template_key)
+    _replace_scl_border_sidecars(docx_folder, template_key, logo_path)
     logo = load_logo(logo_path)
     if logo is None:
         return False
@@ -129,6 +152,89 @@ def replace_organization_logo(
     _declare_png(Path(docx_folder))
     _drop_unreferenced(Path(docx_folder), old_media)
     return True
+
+
+def _replace_scl_border_sidecars(
+        docx_folder: Path | str, template_key: str, logo_path: Path | str | None,
+) -> None:
+    media_roles = SCL_TEMPLATE_BRAND_MEDIA.get(template_key)
+    if not media_roles or not logo_path:
+        return
+    logo_source = Path(logo_path)
+    sidecars = {
+        "bottom_right_border": logo_source.with_name(f"{logo_source.stem}_bottom_right.png"),
+        "top_left_border": logo_source.with_name(f"{logo_source.stem}_top_left.png"),
+    }
+    word = Path(docx_folder) / "word"
+    for role, source in sidecars.items():
+        if not source.is_file():
+            continue
+        targets = {
+            part_media[role]
+            for part_media in media_roles.values()
+            if role in part_media
+        }
+        for target_name in sorted(targets):
+            _replace_brand_image(word / "media" / target_name, source)
+
+
+def _replace_brand_image(target: Path, source: Path) -> None:
+    """Fit a custom border into the exact template canvas without distorting it."""
+    with Image.open(target) as opened_target:
+        target_size = opened_target.size
+        target_format = opened_target.format or target.suffix.lstrip(".").upper()
+        target_mode = opened_target.mode
+    with Image.open(source) as opened_source:
+        border = ImageOps.exif_transpose(opened_source).convert("RGBA")
+    border.thumbnail(target_size, Image.Resampling.LANCZOS)
+    if target_mode == "RGBA":
+        canvas = Image.new("RGBA", target_size, (255, 255, 255, 0))
+        canvas.alpha_composite(border, ((target_size[0] - border.width) // 2,
+                                       (target_size[1] - border.height) // 2))
+    else:
+        canvas = Image.new("RGB", target_size, "white")
+        canvas.paste(border, ((target_size[0] - border.width) // 2,
+                              (target_size[1] - border.height) // 2), border.getchannel("A"))
+    canvas.save(target, format=target_format)
+
+
+def validate_scl_template_brand_media(docx_folder: Path | str, template_key: str) -> None:
+    """Verify footer border/logo relationships before any SCL media is replaced."""
+    expected_parts = SCL_TEMPLATE_BRAND_MEDIA.get(template_key)
+    if expected_parts is None:
+        return
+
+    word = Path(docx_folder) / "word"
+    for part_name, media_roles in expected_parts.items():
+        part = word / part_name
+        rels_path = word / "_rels" / f"{part_name}.rels"
+        if not part.is_file() or not rels_path.is_file():
+            raise ValueError(f"{template_key} is missing branded footer part {part_name}")
+        part_tree = etree.parse(str(part))
+        rels_tree = etree.parse(str(rels_path))
+        rels_by_target = {}
+        for relation in rels_tree.getroot().findall(f"{{{_PKG_REL}}}Relationship"):
+            if relation.get("TargetMode") == "External" or not relation.get("Type", "").endswith("/image"):
+                continue
+            target = relation.get("Target", "")
+            target = target.replace("\\", "/")
+            resolved_target = target.lstrip("/") if target.startswith("/") else posixpath.normpath(
+                f"word/{target}"
+            )
+            for role, expected_media in media_roles.items():
+                if resolved_target == f"word/media/{expected_media}":
+                    rels_by_target[expected_media] = relation.get("Id")
+
+        for role, media_name in media_roles.items():
+            relation_id = rels_by_target.get(media_name)
+            media_path = word / "media" / media_name
+            if relation_id is None or not media_path.is_file():
+                raise ValueError(f"{template_key} {part_name} has no {role} relationship to {media_name}")
+            if not any(
+                blip.get(f"{{{_REL}}}embed") == relation_id
+                for blip in part_tree.iter(f"{{{_A}}}blip")
+            ):
+                raise ValueError(f"{template_key} {part_name} does not use {media_name} for {role}")
 
 
 def _target_path(docx_folder: Path | str, target: str) -> Path:

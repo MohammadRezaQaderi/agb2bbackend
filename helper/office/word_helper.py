@@ -1840,6 +1840,68 @@ def _thin_spacer_paragraph() -> etree._Element:
     return paragraph
 
 
+_REPORT5_ADVICE_PREFIXES = (
+    "addictionadvice", "bodyadvice", "Sleepadvice", "Wagefutureadvice", "Mobileadvice",
+    "Depadvice", "Anxadvice", "Ocdadvice", "Motadvice", "Confadvice", "Trumaadvice",
+    "Adhdadvice", "Familyadvice", "Interadvice", "Idealadvice",
+)
+_REPORT5_ADVICE_MARKER_RE = re.compile(
+    r"(?i)^(?:" + "|".join(re.escape(prefix) for prefix in _REPORT5_ADVICE_PREFIXES) + r")[1-4]$"
+)
+
+
+def _apply_report5_advice_selection(
+        tree: etree._ElementTree,
+        selected_advice: Mapping[str, str],
+) -> etree._ElementTree:
+    """Keep selected Report5 advice contents between matching marker paragraphs."""
+    expected_labels = {
+        f"{prefix}{level}" for prefix in _REPORT5_ADVICE_PREFIXES for level in range(1, 5)
+    }
+    selected_labels = {str(label) for label in selected_advice.values()}
+    if len(selected_labels) != len(_REPORT5_ADVICE_PREFIXES) or not selected_labels <= expected_labels:
+        raise ValueError("Report5 advice selection must choose one valid level for each of 15 factors")
+    selected_by_casefold = {label.casefold() for label in selected_labels}
+
+    occurrences: dict[str, list[tuple[etree._Element, etree._Element]]] = {}
+    for paragraph in (node for node in tree.iter() if get_xml_tag_without_ns(node.tag) == "p"):
+        text = "".join(
+            item.text or "" for item in paragraph.iter() if get_xml_tag_without_ns(item.tag) == "t"
+        ).strip()
+        if _REPORT5_ADVICE_MARKER_RE.fullmatch(text):
+            occurrences.setdefault(text, []).append((paragraph.getparent(), paragraph))
+
+    if set(occurrences) != expected_labels or any(len(items) != 2 for items in occurrences.values()):
+        missing = sorted(expected_labels - set(occurrences))
+        malformed = sorted(label for label, items in occurrences.items() if len(items) != 2)
+        raise ValueError(
+            "Report5 advice delimiters differ from the approved template inventory; "
+            f"missing={missing[:5]}, malformed={malformed[:5]}"
+        )
+
+    operations: dict[etree._Element, list[tuple[int, int, bool]]] = {}
+    for label, items in occurrences.items():
+        parent_a, opening = items[0]
+        parent_b, closing = items[1]
+        if parent_a is not parent_b:
+            raise ValueError(f"Report5 advice delimiters for {label} cross Word containers")
+        start, end = parent_a.index(opening), parent_a.index(closing)
+        if end <= start:
+            raise ValueError(f"Report5 advice delimiters for {label} are out of order")
+        keep_content = label.casefold() in selected_by_casefold
+        operations.setdefault(parent_a, []).append((start, end, keep_content))
+
+    for parent, spans in operations.items():
+        for start, end, keep_content in sorted(spans, reverse=True):
+            if keep_content:
+                parent.remove(parent[end])
+                parent.remove(parent[start])
+            else:
+                for child in list(parent)[start:end + 1]:
+                    parent.remove(child)
+    return tree
+
+
 def _generate_scl_level_report_documents(
         template: Path,
         report_name: str,
@@ -1850,6 +1912,7 @@ def _generate_scl_level_report_documents(
         unneeded: list[str],
         image_replacements: Sequence[Tuple[str, Path | str]] = (),
         logo_path: Path | str | None = None,
+        selected_advice: Mapping[str, str] | None = None,
 ) -> None:
     """Fill an SCL level-based template (Report5/Report6): names, level blocks, images."""
     folder_word = Path(user_directory) / f"Tree{report_name}"
@@ -1873,8 +1936,16 @@ def _generate_scl_level_report_documents(
         [user_report_info.get(key, "") for key in ("studentname", "instname", "conname")],
     )
     # Keep only the block for the student's level in each factor (<prefix>fast1..4).
-    tree = remove_labeled_texts(tree, unneeded, needed)
+    advice_labels = {
+        label for label in (*needed, *unneeded)
+        if _REPORT5_ADVICE_MARKER_RE.fullmatch(str(label))
+    } if report_name == "Report5" else set()
+    fast_needed = [label for label in needed if label not in advice_labels]
+    fast_unneeded = [label for label in unneeded if label not in advice_labels]
+    tree = remove_labeled_texts(tree, fast_unneeded, fast_needed)
     if report_name == "Report5":
+        if selected_advice is not None:
+            tree = _apply_report5_advice_selection(tree, selected_advice)
         tree = repair_level_callouts(tree)
         tree = _paginate_report5_safety_sections(tree)
         tree = _keep_report5_factor_headers_together(tree)
@@ -1910,6 +1981,7 @@ def generate_fifth_report_documents(
         unneeded: list[str],
         image_replacements: Sequence[Tuple[str, Path | str]] = (),
         logo_path: Path | str | None = None,
+        selected_advice: Mapping[str, str] | None = None,
 ) -> None:
     """Generate the SCL counselor summary (Report5) with its score chart."""
     try:
@@ -1923,6 +1995,7 @@ def generate_fifth_report_documents(
             unneeded,
             [*zip(image_names, user_report_pictures), *image_replacements],
             logo_path=logo_path,
+            selected_advice=selected_advice,
         )
     except Exception as exc:
         raise RuntimeError(f"Failed to generate fifth report documents: {exc}") from exc

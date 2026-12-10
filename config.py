@@ -1,7 +1,17 @@
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 PROJECT_DIR = Path(__file__).resolve().parent
+
+# Load the repository-local environment before evaluating any settings. Explicit
+# process/service environment always wins over values in the local .env file.
+def load_local_environment(project_dir: Path = PROJECT_DIR) -> bool:
+    return load_dotenv(dotenv_path=project_dir / ".env", override=False)
+
+
+load_local_environment()
 
 """
 Central configuration for paths and tokens used across the backend.
