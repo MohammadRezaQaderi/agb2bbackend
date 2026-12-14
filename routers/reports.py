@@ -1,10 +1,10 @@
 import os
 
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 import helper.file_helper as file_helper
-from helper.report_output import phone_directory, resolve_report_file
+from helper.report_output import open_report_file, phone_directory
 from helper.ag_report_plan import REPORT2_OTHER
 from helper.api_responses import api_error
 from helper.db.sqlalchemy import session_scope
@@ -14,6 +14,21 @@ from helper.service_errors import exception_error_logging
 
 
 router = APIRouter()
+
+
+def _pdf_response(handle, filename: str) -> StreamingResponse:
+    size = os.fstat(handle.fileno()).st_size
+
+    def chunks():
+        with handle:
+            while chunk := handle.read(64 * 1024):
+                yield chunk
+
+    return StreamingResponse(
+        chunks(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Content-Length": str(size)},
+    )
 
 
 def _report_error(status_code: int, message: str) -> JSONResponse:
@@ -64,10 +79,11 @@ async def _get_report_pdf(
         except file_helper.FileValidationError:
             return _report_error(404, "File not found")
 
-        # The published set of this report kind, or the historical flat copy.
-        file_path = resolve_report_file(phone, kind, report_filename)
-        if file_path is not None:
-            return FileResponse(file_path, filename=report_filename)
+        # The published set of this report kind, or the historical flat copy, opened
+        # outside any publication so the bytes always belong to one complete set.
+        opened = open_report_file(phone, kind, report_filename)
+        if opened is not None:
+            return _pdf_response(opened[0], report_filename)
         if os.path.isdir(folder_check):
             return _report_error(322, "کارنامه‌ها درحال آماده سازی می‌باشد.")
         return _report_error(404, "File not found")

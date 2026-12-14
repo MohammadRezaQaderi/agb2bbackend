@@ -11,8 +11,10 @@ folder; they are never moved, deleted or regenerated, and remain downloadable.
 
 A job renders everything into its own staging folder below
 ``Reports/<phone>/.jobs/``, then publishes the complete, validated PDF set into
-its kind folder in one step, rolling back to the previous set if any move
-fails. Only that kind's folder is touched, so one PSY package never affects
+its kind folder, rolling back to the previous set if any move fails. The file
+swap happens under a short publication lock that readers also take while they
+open a report (``open_report_file``), so no reader ever opens a file from a
+half-published set; it then streams from that open file. Only that kind's folder is touched, so one PSY package never affects
 another. Concurrent jobs for the same student and kind are serialised by an
 operating-system file lock, which is released when its holder exits or dies.
 """
@@ -24,8 +26,10 @@ import os
 import re
 import shutil
 import sys
+import time
 import uuid
 from collections.abc import Iterable, Iterator
+from typing import BinaryIO
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -86,6 +90,37 @@ def _has_published_set(folder: Path) -> bool:
     return folder.is_dir() and any(path.suffix.lower() == ".pdf" and path.is_file() for path in folder.iterdir())
 
 
+def open_report_file(phone: str, kind: str, file_name: str) -> tuple[BinaryIO, Path] | None:
+    """Open the resolved report outside any publication; the caller closes the handle."""
+    try:
+        root = phone_directory(phone)
+        scope = "-".join(report_scope(kind))
+    except (file_helper.FileValidationError, ValueError):
+        return None
+    if not root.is_dir():
+        return None
+    with publication_lock(root, scope):
+        path = resolve_report_file(phone, kind, file_name)
+        return (open(path, "rb"), path) if path is not None else None
+
+
+@contextlib.contextmanager
+def scope_lock(phone: str, kind: str) -> Iterator[None]:
+    """The job lock of one student's report kind, for tools that change its files."""
+    root = phone_directory(phone)
+    (root / _LOCKS).mkdir(parents=True, exist_ok=True)
+    with _exclusive_lock(root / _LOCKS / f"{'-'.join(report_scope(kind))}.lock"):
+        yield
+
+
+@contextlib.contextmanager
+def publication_lock(root: Path, scope: str) -> Iterator[None]:
+    """Held while a report set is swapped in, and by readers while they open a report."""
+    (root / _LOCKS).mkdir(parents=True, exist_ok=True)
+    with _exclusive_lock(root / _LOCKS / f"{scope}.publish.lock"):
+        yield
+
+
 @dataclass(frozen=True)
 class ReportJob:
     phone: str
@@ -122,6 +157,11 @@ def publish_report_set(job: ReportJob, expected: Iterable[str]) -> tuple[Path, .
         _validate_pdf(job.staging / name)
 
     job.target.mkdir(parents=True, exist_ok=True)
+    with publication_lock(phone_directory(job.phone), "-".join(report_scope(job.kind))):
+        return _swap_report_set(job, names)
+
+
+def _swap_report_set(job: ReportJob, names: list[str]) -> tuple[Path, ...]:
     backup = job.staging / ".previous"
     backup.mkdir()
     previous = sorted(path.name for path in job.target.iterdir() if path.is_file())
@@ -134,7 +174,7 @@ def publish_report_set(job: ReportJob, expected: Iterable[str]) -> tuple[Path, .
     removed: list[str] = []
     try:
         for name in names:
-            os.replace(job.staging / name, job.target / name)
+            _replace(job.staging / name, job.target / name)
             replaced.append(name)
         for name in previous:
             if name not in names:
@@ -145,7 +185,7 @@ def publish_report_set(job: ReportJob, expected: Iterable[str]) -> tuple[Path, .
         for name in reversed(replaced + removed):
             try:
                 if name in previous:
-                    os.replace(backup / name, job.target / name)
+                    _replace(backup / name, job.target / name)
                 else:
                     (job.target / name).unlink()
             except OSError:
@@ -160,6 +200,18 @@ def publish_report_set(job: ReportJob, expected: Iterable[str]) -> tuple[Path, .
             ) from sys.exc_info()[1]
         raise
     return tuple(job.target / name for name in names)
+
+
+def _replace(source: Path, destination: Path, attempts: int = 40) -> None:
+    """os.replace, retried while Windows reports the target as open by a finishing download."""
+    for attempt in range(attempts):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == attempts - 1:
+                raise
+            time.sleep(0.25)
 
 
 def _keep_copy(source: Path, destination: Path) -> None:

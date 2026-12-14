@@ -281,6 +281,7 @@ def test_scl_render_publishes_pdfs_only(reports_root, tmp_path, monkeypatch):
     assert _listing(reports_root / "0912") == [
         ".locks",
         ".locks/scl.lock",
+        ".locks/scl.publish.lock",
         "scl",
         *(f"scl/{name}" for name in SCL_REPORT_OUTPUTS),
     ]
@@ -321,22 +322,68 @@ def _download(endpoint, kind="AG", *args, status="ready", monkeypatch=None):
     return asyncio.run(getattr(reports, endpoint)(request, "0912", kind, *args))
 
 
+def _body(response):
+    async def read():
+        return b"".join([chunk async for chunk in response.body_iterator])
+
+    assert response.media_type == "application/pdf"
+    body = asyncio.run(read())
+    assert int(response.headers["content-length"]) == len(body)
+    return body
+
+
 def test_download_endpoints_serve_new_and_historical_reports(reports_root, monkeypatch):
     flat = reports_root / "0912"
     flat.mkdir()
     (flat / "Report1.pdf").write_bytes(b"%PDF-historical")
     (flat / "PSY_ANX_Report.pdf").write_bytes(b"%PDF-historical")
-    assert Path(_download("get_ag_first_pdf", monkeypatch=monkeypatch).path) == flat / "Report1.pdf"
-    assert Path(_download("get_psy_pdf", "PSY_ANX", "report", monkeypatch=monkeypatch).path) == (
-        flat / "PSY_ANX_Report.pdf"
-    )
+    response = _download("get_ag_first_pdf", monkeypatch=monkeypatch)
+    assert 'filename="Report1.pdf"' in response.headers["content-disposition"]
+    assert _body(response) == b"%PDF-historical"
+    assert _body(_download("get_psy_pdf", "PSY_ANX", "report", monkeypatch=monkeypatch)) == b"%PDF-historical"
     assert _download("get_ag_third_pdf", monkeypatch=monkeypatch).status_code == 322  # being prepared
 
-    _generate("0912", "AG", ("Report1.pdf", "Report2.pdf", "Report2Other.pdf"))
-    _generate("0912", "PSY_ANX", tuple(REPORT_FILES["PSY_ANX"].values()))
-    assert Path(_download("get_ag_third_pdf", monkeypatch=monkeypatch).path) == flat / "ag" / "Report2Other.pdf"
-    assert Path(_download("get_ag_first_pdf", monkeypatch=monkeypatch).path) == flat / "ag" / "Report1.pdf"
-    assert Path(_download("get_psy_pdf", "PSY_ANX", "report", monkeypatch=monkeypatch).path) == (
-        flat / "psy" / "PSY_ANX" / "PSY_ANX_Report.pdf"
-    )
+    _generate("0912", "AG", ("Report1.pdf", "Report2.pdf", "Report2Other.pdf"), content=b"%PDF-ag")
+    _generate("0912", "PSY_ANX", tuple(REPORT_FILES["PSY_ANX"].values()), content=b"%PDF-anx")
+    assert _body(_download("get_ag_third_pdf", monkeypatch=monkeypatch)) == b"%PDF-ag"
+    assert _body(_download("get_ag_first_pdf", monkeypatch=monkeypatch)) == b"%PDF-ag"
+    assert _body(_download("get_psy_pdf", "PSY_ANX", "report", monkeypatch=monkeypatch)) == b"%PDF-anx"
     assert _download("get_ag_third_pdf", status="generating", monkeypatch=monkeypatch).status_code == 323
+
+
+def test_a_reader_never_opens_a_file_of_a_half_published_set(reports_root, monkeypatch):
+    _generate("0912", "AG", ("Report1.pdf", "Report2.pdf"), content=b"%PDF-gen1")
+    real_replace = os.replace
+    reads = []
+
+    def read_both():
+        for name in ("Report1.pdf", "Report2.pdf"):
+            handle, _ = report_output.open_report_file("0912", "AG", name)
+            with handle:
+                reads.append(handle.read())
+
+    def replace_and_race(source, target):
+        real_replace(source, target)
+        if Path(target).name == "Report1.pdf" and ".jobs" in str(source):
+            # Report1 is new, Report2 still old: a reader now must wait for the whole swap.
+            reader = threading.Thread(target=read_both)
+            reader.start()
+            reader.join(timeout=0.5)
+            assert reader.is_alive(), "reader must be blocked while the set is half published"
+            replace_and_race.reader = reader
+
+    monkeypatch.setattr(report_output.os, "replace", replace_and_race)
+    _generate("0912", "AG", ("Report1.pdf", "Report2.pdf"), content=b"%PDF-gen2")
+    replace_and_race.reader.join(timeout=5)
+    assert reads == [b"%PDF-gen2", b"%PDF-gen2"]
+
+
+def test_an_open_download_keeps_its_bytes_while_a_new_set_is_published(reports_root):
+    _generate("0912", "AG", ("Report1.pdf", "Report2.pdf"), content=b"%PDF-gen1")
+    handle, _ = report_output.open_report_file("0912", "AG", "Report1.pdf")
+    if os.name == "nt":
+        handle.close()
+        pytest.skip("Windows keeps an open file in place until the download finishes")
+    _generate("0912", "AG", ("Report1.pdf", "Report2.pdf"), content=b"%PDF-gen2")
+    with handle:
+        assert handle.read() == b"%PDF-gen1"
