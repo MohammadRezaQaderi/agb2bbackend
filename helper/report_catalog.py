@@ -74,6 +74,27 @@ CORE_REPORT_PRODUCTS = {
     },
 }
 
+# Second-cycle students get Report2 for their registered track and the full
+# guidance report as a third AG report; first-cycle and legacy students do not.
+SECOND_CYCLE_AG_REPORTS = [
+    {
+        "id": "ag-second-report",
+        "title": "هدایت تحصیلی رشته فعلی",
+        "icon": "school",
+        "download_action": "get_ag_second_pdf",
+        "file_name": "Report2.pdf",
+        "download_name": "هدایت‌تحصیلی-رشته-فعلی.pdf",
+    },
+    {
+        "id": "ag-third-report",
+        "title": "هدایت تحصیلی جامع",
+        "icon": "school",
+        "download_action": "get_ag_third_pdf",
+        "file_name": "Report2Other.pdf",
+        "download_name": "هدایت‌تحصیلی-جامع.pdf",
+    },
+]
+
 PSY_REPORT_KINDS = {
     "report": {"title": "کارنامه {title}", "download": "کارنامه {title}", "icon": "psychology", "advisor": False},
     "summary": {"title": "خلاصه {title} (ویژه مشاور)", "download": "خلاصه {title}", "icon": "advisor", "advisor": True},
@@ -174,6 +195,7 @@ def build_student_report_catalog(
     include_advisor_reports: bool = False,
     product_filter: str | None = None,
     require_report_permission: bool = True,
+    education_level: str | None = None,
 ) -> dict[str, Any]:
     products = []
     requested_product = str(product_filter or "").strip().upper()
@@ -198,6 +220,8 @@ def build_student_report_catalog(
         )
         reports = []
         report_definitions = list(definition["reports"])
+        if package_name == "AG" and education_level == "second":
+            report_definitions = [report_definitions[0], *SECOND_CYCLE_AG_REPORTS]
         if include_advisor_reports:
             report_definitions.extend(ADVISOR_REPORTS.get(package_name, []))
 

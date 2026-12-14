@@ -26,6 +26,7 @@ from helper.db.sqlalchemy.models import (
     User,
 )
 from helper.db.sqlalchemy.pagination import Page, paginate_mappings
+from helper.student_education import validate_registration_education
 
 StudentScope = Literal["owner", "consultant"]
 
@@ -768,6 +769,8 @@ def create_student_profile(
     education_level: str | None = None,
     education_field: str | None = None,
 ) -> None:
+    # Every creation path is a registration; education is fixed from here on.
+    education_level, education_field = validate_registration_education(education_level, education_field)
     session.add(
         Student(
             user_id=user_id,
@@ -780,10 +783,17 @@ def create_student_profile(
             city=city,
             birth_date=birth_date,
             education_level=education_level,
-            education_field=education_field if education_level == "second" else None,
+            education_field=education_field,
         )
     )
     session.flush()
+
+
+def get_student_education(session: Session, student_user_id: int) -> tuple[str | None, str | None] | None:
+    row = session.execute(
+        select(Student.education_level, Student.education_field).where(Student.user_id == student_user_id)
+    ).first()
+    return (row[0], row[1]) if row else None
 
 
 def update_student_profile_for_owner(
@@ -796,9 +806,8 @@ def update_student_profile_for_owner(
     city: str,
     consultant_user_id: int,
     birth_date: str,
-    education_level: str | None = None,
-    education_field: str | None = None,
 ) -> int:
+    """Edit a student's details; education level and field are fixed at registration."""
     student = session.get(Student, student_user_id)
     if not student:
         return 0
@@ -809,8 +818,6 @@ def update_student_profile_for_owner(
     student.city = city
     student.consultant_user_id = consultant_user_id
     student.birth_date = birth_date
-    student.education_level = education_level
-    student.education_field = education_field if education_level == "second" else None
     student.editor_id = editor_id
     student.edited_time = datetime.now()
     session.flush()

@@ -9,11 +9,12 @@ below. The older `copy_agb2b.py` and `copy_db.sql` workflows are outside this
 procedure; `copy_db.sql` contains destructive replacement SQL. Do not use
 `--migrate-password-hash` or `--drop-legacy-old-tables` for a normal upgrade.
 
-The student education migration assigns students with Persian birth year
-`1390` or earlier to the second period, and later birth years to the first
-period. Set `AG_STUDENT_SECOND_PERIOD_MAX_BIRTH_YEAR` before migration when the
-school-year boundary differs. Existing `education_field` values remain NULL
-because birth year does not identify a student's رشته.
+The student education migration classifies every student imported from the
+legacy system as first cycle (`education_level = first`, `education_field =
+NULL`). Nothing is inferred from birth date or age. Second cycle is only ever set
+at registration, always together with a valid `education_field`. A database on
+which the earlier birth-year version of this migration already ran is corrected
+by the reviewed, manually run `correct_legacy_student_education.sql`.
 
 ## Reproducible legacy rebuild
 

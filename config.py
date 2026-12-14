@@ -75,6 +75,10 @@ DEFAULT_REPORT_LOGO_PATH = Path(_env("AG_DEFAULT_REPORT_LOGO_PATH", "")) if _env
 REPORT2_TEMPLATE_PATH = Path(
     _env("AG_REPORT2_TEMPLATE_PATH", str(PROJECT_DIR / "report_templates" / "ag" / "Report2.docx"))
 )
+# Second-cycle AG Report2 templates, one <track>/Report2.docx per academic track.
+AG_HIGH_SCHOOL_TEMPLATE_DIR = Path(
+    _env("AG_HIGH_SCHOOL_TEMPLATE_DIR", str(PROJECT_DIR / "report_templates" / "ag" / "high_school"))
+)
 SCL_TEMPLATE_DIR = Path(_env("AG_SCL_TEMPLATE_DIR", str(PROJECT_DIR / "report_templates" / "scl")))
 SCL_REPORT3_TEMPLATE_PATH = Path(
     _env("AG_REPORT3_TEMPLATE_PATH", str(SCL_TEMPLATE_DIR / "Report3.docx"))

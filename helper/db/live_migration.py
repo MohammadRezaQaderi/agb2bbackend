@@ -124,30 +124,20 @@ def migration_student_education(conn: pyodbc.Connection, cursor: pyodbc.Cursor, 
         else:
             cursor.execute(sql)
 
-    # Historical rows are assigned by the birth year cutoff. The field cannot
-    # be inferred from birth_date and intentionally remains NULL for existing rows.
-    cutoff = int(os.getenv("AG_STUDENT_SECOND_PERIOD_MAX_BIRTH_YEAR", "1390"))
+    # Every student imported from the legacy system is first cycle without a
+    # field. Nothing (birth date, age, earlier data, recommendations) is used to
+    # infer a level; only registration sets second cycle, always with a field.
+    sql = (
+        f"UPDATE {table_ref} SET [education_level] = N'first', [education_field] = NULL "
+        "WHERE [education_level] IS NULL"
+    )
     if dry_run:
-        print(f"DRY RUN: backfill dbo.stu.education_level using birth_date cutoff {cutoff}")
+        print(f"DRY RUN: {sql}")
         return
-
-    cursor.execute(f"SELECT [user_id], [birth_date] FROM {table_ref} WHERE [education_level] IS NULL")
-    persian_digits = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-    updates = []
-    for row in cursor.fetchall():
-        try:
-            birth_year = int(str(row.birth_date).translate(persian_digits))
-        except (TypeError, ValueError):
-            continue
-        if 1000 <= birth_year <= 9999:
-            updates.append(("second" if birth_year <= cutoff else "first", row.user_id))
-    if updates:
-        cursor.executemany(
-            f"UPDATE {table_ref} SET [education_level] = ? WHERE [user_id] = ? AND [education_level] IS NULL",
-            updates,
-        )
+    cursor.execute(sql)
+    updated = cursor.rowcount
     conn.commit()
-    print(f"APPLIED: added education columns and backfilled {len(updates)} student rows")
+    print(f"APPLIED: added education columns and classified {updated} legacy student rows as first cycle")
 
 
 def migration_student_archiving(conn: pyodbc.Connection, cursor: pyodbc.Cursor, dry_run: bool) -> None:

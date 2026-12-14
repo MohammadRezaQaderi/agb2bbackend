@@ -429,40 +429,12 @@ def _validate_pdf(path: Path) -> None:
             raise RuntimeError(f"SCL report renderer produced an invalid PDF: {path.name}")
 
 
-def _publish_reports_atomically(
-    staged: list[tuple[Path, Path]],
-    backup_dir: Path,
-    obsolete_targets: tuple[Path, ...] = (),
-) -> None:
-    moved: list[tuple[Path, Path | None, bool]] = []
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        for index, (source, target) in enumerate(staged):
-            backup = None
-            if target.exists():
-                backup = backup_dir / f"{index}-{target.name}"
-                os.replace(target, backup)
-            moved.append((target, backup, False))
-            os.replace(source, target)
-            moved[-1] = (target, backup, True)
-        staged_targets = {target.resolve() for _, target in staged}
-        for index, target in enumerate(obsolete_targets):
-            if target.resolve() in staged_targets or not target.exists():
-                continue
-            backup = backup_dir / f"obsolete-{index}-{target.name}"
-            os.replace(target, backup)
-            moved.append((target, backup, False))
-    except Exception:
-        for target, backup, published in reversed(moved):
-            if published and target.exists():
-                target.unlink()
-            if backup is not None and backup.exists():
-                os.replace(backup, target)
-        raise
-
-
 def render_scl_report_set(context: SCLReportContext, output_dir: Path | str) -> tuple[str, ...]:
-    """Render selected legacy outputs to staging, then publish verified PDFs."""
+    """Render the SCL PDFs into ``output_dir`` (a job staging folder) and return their names.
+
+    Each report renders in its own sub-folder; only its validated PDF is moved up,
+    so DOCX files and other intermediates never reach the published folder.
+    """
     import config
 
     output_dir = Path(output_dir)
@@ -479,8 +451,8 @@ def render_scl_report_set(context: SCLReportContext, output_dir: Path | str) -> 
         active_specs.append(SCL_REPORT_REGISTRY["report5"])
         active_specs.append(SCL_REPORT_REGISTRY["report6"])
 
-    staged_outputs = []
-    with tempfile.TemporaryDirectory(prefix="scl-report-job-", dir=output_dir) as temporary:
+    rendered = []
+    with tempfile.TemporaryDirectory(prefix="scl-render-", dir=output_dir) as temporary:
         stage_root = Path(temporary)
         assets_dir = stage_root / "assets"
         assets_dir.mkdir()
@@ -493,20 +465,6 @@ def render_scl_report_set(context: SCLReportContext, output_dir: Path | str) -> 
             report_dir.mkdir()
             rendered_pdf = spec.renderer(context, report_dir, assets_dir)
             _validate_pdf(rendered_pdf)
-            staged_outputs.append((rendered_pdf, output_dir / spec.output_filename))
-            if spec.key == "report4":
-                report4_docx = report_dir / f"Report4{context.student.phone}.docx"
-                if not report4_docx.is_file() or report4_docx.stat().st_size == 0:
-                    raise RuntimeError("SCL Report4 renderer did not produce its required DOCX")
-                staged_outputs.append((report4_docx, output_dir / report4_docx.name))
-
-        obsolete_psshi_outputs = (
-            output_dir / "StudySkillsReport.pdf",
-            output_dir / f"StudySkillsReport{context.student.phone}.docx",
-        )
-        _publish_reports_atomically(
-            staged_outputs,
-            stage_root / "backups",
-            obsolete_targets=obsolete_psshi_outputs,
-        )
-    return tuple(target.name for _, target in staged_outputs)
+            os.replace(rendered_pdf, output_dir / spec.output_filename)
+            rendered.append(spec.output_filename)
+    return tuple(rendered)

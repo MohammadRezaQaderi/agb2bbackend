@@ -1,3 +1,4 @@
+import contextlib
 import os
 import time
 import redis
@@ -37,6 +38,8 @@ from helper.db.sqlalchemy.queries.scheduler_reports import (
 )
 from helper.quiz.runtime_provider import resolve_attempt_runtime
 from helper.office.excel_helper import compute_brain_info
+from helper.ag_report_plan import REPORT2, REPORT2_OTHER, TRACK_REPORT2_ABSENT_MEDIA, plan_ag_reports
+from helper.report_output import publish_report_set, report_job
 from quiz_packages.ag.legacy_v1.reports import *
 from quiz_packages.scl.legacy_v1.report_bookmarks import CALC_DATA, COLOR_TAGS, USER_TAGS_INFO
 from quiz_packages.scl.legacy_v1.reports import get_interfast_value, get_report_text
@@ -57,7 +60,6 @@ from helper.office.scl_reports import (
 from helper.diagram.scl_report3.report import order_r3_layer_factor_ids
 from config import (
     DEFAULT_REPORT_LOGO_PATH,
-    REPORTS_DIR,
     INS_PIC_DIR,
     REDIS_QUEUE_NAME,
     REDIS_HOST,
@@ -78,6 +80,7 @@ logging.basicConfig(
 )
 
 # Constants
+SCL_REPORT_OUTPUTS = ("Report3.pdf", "Report4.pdf", "Report5.pdf", "Report6.pdf")
 FIRST_REPORT_IMAGES = [
     'image9.png', 'image12.png', 'image14.jpg', 'image16.jpg', 'image19.jpg', 'image22.jpg',
     'image26.jpg', 'image29.jpg', 'image32.jpg', 'image35.jpg', 'image39.png', 'image40.png',
@@ -280,17 +283,6 @@ class AGReportScheduler:
         except Exception as e:
             logging.error(f"Error validating quiz data: {str(e)}")
             self._log_error(user_id, report_kind, str(e))
-            raise
-
-    def _create_report_directory(self, phone: str) -> str:
-        """Create directory for report files."""
-        user_directory = os.path.join(REPORTS_DIR, phone)
-        try:
-            os.makedirs(user_directory, exist_ok=True)
-            logging.info(f"Directory '{user_directory}' created/exists")
-            return user_directory
-        except Exception as e:
-            logging.error(f"Failed to create directory: {str(e)}")
             raise
 
     @staticmethod
@@ -900,273 +892,276 @@ class AGReportScheduler:
 
     def _handle_scl_report(self, user_id: str, runtime_provider=None) -> None:
         """Handle SCL kind: compute labels and store result in redis_logs."""
-        try:
-            start_time = time.time()
-            report_kind = "SCL"
+        with contextlib.ExitStack() as job_stack:
+            try:
+                start_time = time.time()
+                report_kind = "SCL"
 
-            # Validate quiz data
-            runtime_provider = runtime_provider or self._validate_quiz_data(
-                user_id,
-                report_kind,
-            )
-
-            # Get student information
-            student, student_name, phone, institute_name, consultant_name, logo_path = self._get_student_info(user_id)
-            # Build user_info object from USER_TAGS_INFO keys mapped to student info
-            user_info = {}
-            for tag_key in USER_TAGS_INFO.keys():
-                if tag_key == "studentname":
-                    user_info[tag_key] = student_name
-                elif tag_key == "instname":
-                    user_info[tag_key] = institute_name
-                elif tag_key == "conname":
-                    user_info[tag_key] = consultant_name
-                else:
-                    user_info[tag_key] = ""  # Default empty for unknown keys
-            user_info["Studentname"] = student_name
-            # Create report directory
-            user_directory = self._create_report_directory(phone)
-
-            with session_scope() as session:
-                update_redis_log_status(
-                    session=session,
-                    user_id=user_id,
-                    kind="SCL",
-                    result="SCL computation started in scheduler",
-                    status=1,
+                # Validate quiz data
+                runtime_provider = runtime_provider or self._validate_quiz_data(
+                    user_id,
+                    report_kind,
                 )
 
-            labels, missing_questions = self._compute_scl_scores(
-                user_id,
-                runtime_provider,
-            )
-            scl_calc_data = self._calculate_scl_calc_data(labels)
-            with session_scope() as session:
-                upsert_quiz_labels(
-                    session=session,
-                    user_id=user_id,
-                    quiz_kind=runtime_provider.package_name,
+                # Get student information
+                student, student_name, phone, institute_name, consultant_name, logo_path = self._get_student_info(user_id)
+                # Build user_info object from USER_TAGS_INFO keys mapped to student info
+                user_info = {}
+                for tag_key in USER_TAGS_INFO.keys():
+                    if tag_key == "studentname":
+                        user_info[tag_key] = student_name
+                    elif tag_key == "instname":
+                        user_info[tag_key] = institute_name
+                    elif tag_key == "conname":
+                        user_info[tag_key] = consultant_name
+                    else:
+                        user_info[tag_key] = ""  # Default empty for unknown keys
+                user_info["Studentname"] = student_name
+                # Everything is rendered in a job staging folder and published at the end.
+                job = job_stack.enter_context(report_job(phone, "SCL"))
+                user_directory = str(job.staging)
+
+                with session_scope() as session:
+                    update_redis_log_status(
+                        session=session,
+                        user_id=user_id,
+                        kind="SCL",
+                        result="SCL computation started in scheduler",
+                        status=1,
+                    )
+
+                labels, missing_questions = self._compute_scl_scores(
+                    user_id,
+                    runtime_provider,
+                )
+                scl_calc_data = self._calculate_scl_calc_data(labels)
+                with session_scope() as session:
+                    upsert_quiz_labels(
+                        session=session,
+                        user_id=user_id,
+                        quiz_kind=runtime_provider.package_name,
+                        labels=labels,
+                        metadata={"missing_questions": missing_questions},
+                        definition_version=runtime_provider.definition_versions[0],
+                        scoring_version=runtime_provider.scoring_version,
+                    )
+
+                # Prepare one shared presentation context for the complete SCL report set.
+                calc_key_to_prefix = {
+                    "drug_addicion": "addict",
+                    "body_problem": "body",
+                    "sleep_problem": "sleep",
+                    "wage_future": "future",
+                    "game_addiction": "game",
+                    "study_problem": "study",
+                    "anxiety": "anx",
+                    "depression": "dep",
+                    "ocd": "ocd",
+                    "motivation": "motive",
+                    "self_confident": "conf",
+                    "truma": "ptsd",
+                    "adhd": "adhd",
+                    "family_problem": "family",
+                    "interpersonal": "interp",
+                    "ideal": "ideal",
+                }
+                gray_color = "CCCCCC"
+                colors_tag = []
+                colors_color = []
+
+                def calculate_color_from_value(value: float) -> str:
+                    if value < 0:
+                        value = 0.0
+                    if value < 1.0:
+                        return "33CC33"
+                    if value < 2.0:
+                        return "FFFF66"
+                    if value < 3.0:
+                        return "FF9900"
+                    return "FF0000"
+
+                for color_tag_key, color_tag_info in COLOR_TAGS.items():
+                    calc_data_key = color_tag_key.replace("_so", "")
+                    if calc_data_key not in scl_calc_data:
+                        continue
+                    value = scl_calc_data[calc_data_key]
+                    if value < 2.0:
+                        colors_tag.append(color_tag_info["tag_triangle"])
+                        colors_color.append(gray_color)
+                    colors_tag.append(color_tag_info["tag_circle"])
+                    colors_color.append(calculate_color_from_value(value))
+
+                def round_to_quarter(value: float) -> float:
+                    return round(value * 4) / 4
+
+                skill_tags = ["vav", "vaav", "vaaav", "vaaaav", "vaaaaav", "vaaaaaav"]
+                skill_keys = ["body_problem", "game_addiction", "wage_future", "drug_addicion",
+                              "sleep_problem", "study_problem"]
+                psycho_tags = ["waw", "waaw", "waaaw", "waaaaw", "waaaaaw"]
+                psycho_keys = ["ocd", "depression", "motivation", "self_confident", "anxiety"]
+                real_tags = ["zaz", "zaaz", "zaaaz", "zaaaaz", "zaaaaaz"]
+                real_keys = ["family_problem", "truma", "adhd", "interpersonal", "ideal"]
+
+                report3_text_replacements = {}
+                report3_needed = []
+                report3_unneeded = []
+                severity_states = {}
+                priorities = {}
+                selected_advice = select_report5_advice(scl_calc_data)
+                for key in CALC_DATA:
+                    if key not in scl_calc_data:
+                        continue
+                    prefix = calc_key_to_prefix.get(key)
+                    if not prefix:
+                        continue
+                    value = scl_calc_data[key]
+                    state = scl_level_name(value)
+                    priority = get_interfast_value(value)
+                    severity_states[key] = state
+                    priorities[key] = priority
+                    report3_text_replacements[f"{prefix}statefast"] = state
+                    report3_text_replacements[f"{prefix}interfast"] = priority
+                    report3_text_replacements[f"{prefix}scorefast"] = str(round_to_quarter(value * 2.5))
+                    report3_text_replacements[f"{prefix}fast"] = get_report_text(f"{prefix}fast", value)
+
+                def process_layer(keys, tags):
+                    ordered_keys = order_r3_layer_factor_ids(keys, scl_calc_data)[:len(tags)]
+                    for index, key in enumerate(ordered_keys):
+                        report3_text_replacements[tags[index]] = CALC_DATA.get(key, {}).get("name", "")
+                    return ordered_keys
+
+                report3_layer_order = {
+                    "surface": process_layer(skill_keys, skill_tags),
+                    "psych": process_layer(psycho_keys, psycho_tags),
+                    "root": process_layer(real_keys, real_tags),
+                }
+
+                report3_text_replacements.update(SCL_REPORT3_HIDDEN_MARKER_REPLACEMENTS)
+
+                report5_text_replacements = {}
+                report5_needed = []
+                report5_unneeded = []
+                for key in CALC_DATA:
+                    if key not in scl_calc_data:
+                        continue
+                    prefix = calc_key_to_prefix.get(key)
+                    if not prefix:
+                        continue
+                    value = scl_calc_data[key]
+                    report5_text_replacements[f"{prefix}statefast"] = scl_level_name(value)
+                    report5_text_replacements[f"{prefix}interfast"] = get_interfast_value(value)
+                    report5_text_replacements[f"{prefix}scorefast"] = str(round_to_quarter(value * 2.5))
+                    fast_labels = [f"{prefix}fast{index}" for index in range(1, 5)]
+                    if 0 <= value < 1:
+                        keep_index = 0
+                    elif 1 <= value < 2:
+                        keep_index = 1
+                    elif 2 <= value < 3:
+                        keep_index = 2
+                    else:
+                        keep_index = 3
+                    for index, label in enumerate(fast_labels):
+                        (report5_needed if index == keep_index else report5_unneeded).append(label)
+
+                report5_categories = []
+                report5_values = []
+                report5_colors = []
+                for key in CALC_DATA:
+                    if key in scl_calc_data:
+                        report5_categories.append(CALC_DATA[key]["chart_name"])
+                        report5_values.append(round(scl_calc_data[key] / 4 * 100, 2))
+                        report5_colors.append(CALC_DATA[key]["color"])
+
+                report3_user_info = {
+                    **user_info,
+                    "#name": student_name,
+                    "#con_name": consultant_name,
+                    "#inst_name": institute_name,
+                    **report3_text_replacements,
+                }
+                other_report_text_replacements = {
+                    key: value for key, value in report3_text_replacements.items()
+                    if key not in SCL_REPORT3_HIDDEN_MARKER_REPLACEMENTS
+                }
+                image_selections, active_ocd_subtypes, active_ocd_count_asset = select_scl_report3_media(
+                    scl_calc_data, labels
+                )
+                report5_user_info = {
+                    **user_info,
+                    "#name": student_name,
+                    "#con_name": consultant_name,
+                    "#inst_name": institute_name,
+                    **other_report_text_replacements,
+                    **report5_text_replacements,
+                }
+
+                with open(os.path.join(user_directory, "labels.json"), "w", encoding="utf-8") as f:
+                    json.dump(labels, f, ensure_ascii=False, indent=2)
+                with open(os.path.join(user_directory, "user_info.json"), "w", encoding="utf-8") as f:
+                    json.dump(report3_user_info, f, ensure_ascii=False, indent=2)
+                with open(os.path.join(user_directory, "report_text_replacements.json"), "w", encoding="utf-8") as f:
+                    json.dump(report3_text_replacements, f, ensure_ascii=False, indent=2)
+                with open(os.path.join(user_directory, "scl_calc_data.json"), "w", encoding="utf-8") as f:
+                    json.dump(scl_calc_data, f, ensure_ascii=False, indent=2)
+
+                context = make_scl_report_context(
+                    student={
+                        "user_id": str(user_id),
+                        "name": student_name,
+                        "phone": phone,
+                        "institute_name": institute_name,
+                        "consultant_name": consultant_name,
+                        "logo_path": str(logo_path) if logo_path else None,
+                    },
                     labels=labels,
-                    metadata={"missing_questions": missing_questions},
-                    definition_version=runtime_provider.definition_versions[0],
-                    scoring_version=runtime_provider.scoring_version,
+                    factor_scores=scl_calc_data,
+                    severity_states=severity_states,
+                    priorities=priorities,
+                    selected_advice=selected_advice,
+                    report3_user_info=report3_user_info,
+                    report3_text_replacements=report3_text_replacements,
+                    report3_layer_order=report3_layer_order,
+                    report3_needed=report3_needed,
+                    report3_unneeded=report3_unneeded,
+                    report3_color_targets=colors_tag,
+                    report3_color_values=colors_color,
+                    report5_user_info=report5_user_info,
+                    report5_needed=report5_needed,
+                    report5_unneeded=report5_unneeded,
+                    report5_categories=report5_categories,
+                    report5_values=report5_values,
+                    report5_colors=report5_colors,
+                    image_selections=image_selections,
+                    active_ocd_subtypes=active_ocd_subtypes,
+                    active_ocd_count_asset=active_ocd_count_asset,
                 )
+                render_scl_report_set(context, user_directory)
+                published_reports = publish_report_set(job, SCL_REPORT_OUTPUTS)
+                logging.info("Published SCL reports for user %s: %s", user_id, ", ".join(p.name for p in published_reports))
 
-            # Prepare one shared presentation context for the complete SCL report set.
-            calc_key_to_prefix = {
-                "drug_addicion": "addict",
-                "body_problem": "body",
-                "sleep_problem": "sleep",
-                "wage_future": "future",
-                "game_addiction": "game",
-                "study_problem": "study",
-                "anxiety": "anx",
-                "depression": "dep",
-                "ocd": "ocd",
-                "motivation": "motive",
-                "self_confident": "conf",
-                "truma": "ptsd",
-                "adhd": "adhd",
-                "family_problem": "family",
-                "interpersonal": "interp",
-                "ideal": "ideal",
-            }
-            gray_color = "CCCCCC"
-            colors_tag = []
-            colors_color = []
+                # Update or insert scl_scores record
+                self._update_scl_scores(user_id, context)
 
-            def calculate_color_from_value(value: float) -> str:
-                if value < 0:
-                    value = 0.0
-                if value < 1.0:
-                    return "33CC33"
-                if value < 2.0:
-                    return "FFFF66"
-                if value < 3.0:
-                    return "FF9900"
-                return "FF0000"
+                with session_scope() as session:
+                    update_redis_log_status(
+                        session=session,
+                        user_id=user_id,
+                        kind="SCL",
+                        result="user info checked in scheduler",
+                        status=2,
+                    )
 
-            for color_tag_key, color_tag_info in COLOR_TAGS.items():
-                calc_data_key = color_tag_key.replace("_so", "")
-                if calc_data_key not in scl_calc_data:
-                    continue
-                value = scl_calc_data[calc_data_key]
-                if value < 2.0:
-                    colors_tag.append(color_tag_info["tag_triangle"])
-                    colors_color.append(gray_color)
-                colors_tag.append(color_tag_info["tag_circle"])
-                colors_color.append(calculate_color_from_value(value))
-
-            def round_to_quarter(value: float) -> float:
-                return round(value * 4) / 4
-
-            skill_tags = ["vav", "vaav", "vaaav", "vaaaav", "vaaaaav", "vaaaaaav"]
-            skill_keys = ["body_problem", "game_addiction", "wage_future", "drug_addicion",
-                          "sleep_problem", "study_problem"]
-            psycho_tags = ["waw", "waaw", "waaaw", "waaaaw", "waaaaaw"]
-            psycho_keys = ["ocd", "depression", "motivation", "self_confident", "anxiety"]
-            real_tags = ["zaz", "zaaz", "zaaaz", "zaaaaz", "zaaaaaz"]
-            real_keys = ["family_problem", "truma", "adhd", "interpersonal", "ideal"]
-
-            report3_text_replacements = {}
-            report3_needed = []
-            report3_unneeded = []
-            severity_states = {}
-            priorities = {}
-            selected_advice = select_report5_advice(scl_calc_data)
-            for key in CALC_DATA:
-                if key not in scl_calc_data:
-                    continue
-                prefix = calc_key_to_prefix.get(key)
-                if not prefix:
-                    continue
-                value = scl_calc_data[key]
-                state = scl_level_name(value)
-                priority = get_interfast_value(value)
-                severity_states[key] = state
-                priorities[key] = priority
-                report3_text_replacements[f"{prefix}statefast"] = state
-                report3_text_replacements[f"{prefix}interfast"] = priority
-                report3_text_replacements[f"{prefix}scorefast"] = str(round_to_quarter(value * 2.5))
-                report3_text_replacements[f"{prefix}fast"] = get_report_text(f"{prefix}fast", value)
-
-            def process_layer(keys, tags):
-                ordered_keys = order_r3_layer_factor_ids(keys, scl_calc_data)[:len(tags)]
-                for index, key in enumerate(ordered_keys):
-                    report3_text_replacements[tags[index]] = CALC_DATA.get(key, {}).get("name", "")
-                return ordered_keys
-
-            report3_layer_order = {
-                "surface": process_layer(skill_keys, skill_tags),
-                "psych": process_layer(psycho_keys, psycho_tags),
-                "root": process_layer(real_keys, real_tags),
-            }
-
-            report3_text_replacements.update(SCL_REPORT3_HIDDEN_MARKER_REPLACEMENTS)
-
-            report5_text_replacements = {}
-            report5_needed = []
-            report5_unneeded = []
-            for key in CALC_DATA:
-                if key not in scl_calc_data:
-                    continue
-                prefix = calc_key_to_prefix.get(key)
-                if not prefix:
-                    continue
-                value = scl_calc_data[key]
-                report5_text_replacements[f"{prefix}statefast"] = scl_level_name(value)
-                report5_text_replacements[f"{prefix}interfast"] = get_interfast_value(value)
-                report5_text_replacements[f"{prefix}scorefast"] = str(round_to_quarter(value * 2.5))
-                fast_labels = [f"{prefix}fast{index}" for index in range(1, 5)]
-                if 0 <= value < 1:
-                    keep_index = 0
-                elif 1 <= value < 2:
-                    keep_index = 1
-                elif 2 <= value < 3:
-                    keep_index = 2
-                else:
-                    keep_index = 3
-                for index, label in enumerate(fast_labels):
-                    (report5_needed if index == keep_index else report5_unneeded).append(label)
-
-            report5_categories = []
-            report5_values = []
-            report5_colors = []
-            for key in CALC_DATA:
-                if key in scl_calc_data:
-                    report5_categories.append(CALC_DATA[key]["chart_name"])
-                    report5_values.append(round(scl_calc_data[key] / 4 * 100, 2))
-                    report5_colors.append(CALC_DATA[key]["color"])
-
-            report3_user_info = {
-                **user_info,
-                "#name": student_name,
-                "#con_name": consultant_name,
-                "#inst_name": institute_name,
-                **report3_text_replacements,
-            }
-            other_report_text_replacements = {
-                key: value for key, value in report3_text_replacements.items()
-                if key not in SCL_REPORT3_HIDDEN_MARKER_REPLACEMENTS
-            }
-            image_selections, active_ocd_subtypes, active_ocd_count_asset = select_scl_report3_media(
-                scl_calc_data, labels
-            )
-            report5_user_info = {
-                **user_info,
-                "#name": student_name,
-                "#con_name": consultant_name,
-                "#inst_name": institute_name,
-                **other_report_text_replacements,
-                **report5_text_replacements,
-            }
-
-            with open(os.path.join(user_directory, "labels.json"), "w", encoding="utf-8") as f:
-                json.dump(labels, f, ensure_ascii=False, indent=2)
-            with open(os.path.join(user_directory, "user_info.json"), "w", encoding="utf-8") as f:
-                json.dump(report3_user_info, f, ensure_ascii=False, indent=2)
-            with open(os.path.join(user_directory, "report_text_replacements.json"), "w", encoding="utf-8") as f:
-                json.dump(report3_text_replacements, f, ensure_ascii=False, indent=2)
-            with open(os.path.join(user_directory, "scl_calc_data.json"), "w", encoding="utf-8") as f:
-                json.dump(scl_calc_data, f, ensure_ascii=False, indent=2)
-
-            context = make_scl_report_context(
-                student={
-                    "user_id": str(user_id),
-                    "name": student_name,
-                    "phone": phone,
-                    "institute_name": institute_name,
-                    "consultant_name": consultant_name,
-                    "logo_path": str(logo_path) if logo_path else None,
-                },
-                labels=labels,
-                factor_scores=scl_calc_data,
-                severity_states=severity_states,
-                priorities=priorities,
-                selected_advice=selected_advice,
-                report3_user_info=report3_user_info,
-                report3_text_replacements=report3_text_replacements,
-                report3_layer_order=report3_layer_order,
-                report3_needed=report3_needed,
-                report3_unneeded=report3_unneeded,
-                report3_color_targets=colors_tag,
-                report3_color_values=colors_color,
-                report5_user_info=report5_user_info,
-                report5_needed=report5_needed,
-                report5_unneeded=report5_unneeded,
-                report5_categories=report5_categories,
-                report5_values=report5_values,
-                report5_colors=report5_colors,
-                image_selections=image_selections,
-                active_ocd_subtypes=active_ocd_subtypes,
-                active_ocd_count_asset=active_ocd_count_asset,
-            )
-            published_reports = render_scl_report_set(context, user_directory)
-            logging.info("Generated SCL reports for user %s: %s", user_id, ", ".join(published_reports))
-
-            # Update or insert scl_scores record
-            self._update_scl_scores(user_id, context)
-
-            with session_scope() as session:
-                update_redis_log_status(
-                    session=session,
-                    user_id=user_id,
-                    kind="SCL",
-                    result="user info checked in scheduler",
-                    status=2,
+                logging.info(
+                    "Successfully computed SCL labels for user %s in %.2f seconds",
+                    user_id,
+                    time.time() - start_time,
                 )
-
-            logging.info(
-                "Successfully computed SCL labels for user %s in %.2f seconds",
-                user_id,
-                time.time() - start_time,
-            )
-        except Exception as e:
-            logging.exception(
-                "Failed to compute SCL report data for user %s: %s", user_id, e
-            )
-            self._log_error(user_id, "SCL", str(e))
-            raise
+            except Exception as e:
+                logging.exception(
+                    "Failed to compute SCL report data for user %s: %s", user_id, e
+                )
+                self._log_error(user_id, "SCL", str(e))
+                raise
 
     def _handle_psy_labels(self, user_id: str, runtime_provider=None) -> None:
         """Compute and persist PSY labels, then render the package reports if it has any."""
@@ -1179,271 +1174,292 @@ class AGReportScheduler:
             has_reports,
             history_attempts,
             render_psy_reports,
+            REPORT_FILES,
         )
 
         if runtime_provider is None:
             raise ValueError("PSY runtime provider is required")
         report_kind = runtime_provider.package_name
-        try:
-            with session_scope() as session:
-                update_redis_log_status(
-                    session=session,
-                    user_id=user_id,
-                    kind=report_kind,
-                    result="PSY label computation started in scheduler",
-                    status=1,
-                )
+        with contextlib.ExitStack() as job_stack:
+            try:
+                with session_scope() as session:
+                    update_redis_log_status(
+                        session=session,
+                        user_id=user_id,
+                        kind=report_kind,
+                        result="PSY label computation started in scheduler",
+                        status=1,
+                    )
 
-            labels, missing_questions = runtime_provider.score_user(int(user_id))
-            answers = answer_store.get_answers_for_user_kind(int(user_id), report_kind)
-            with session_scope() as session:
-                previous = get_quiz_labels(session=session, user_id=user_id, quiz_kind=report_kind)
-                finished = [
-                    attempt["edited_time"]
-                    for attempt in list_attempts_for_user_kind(session, int(user_id), report_kind)
-                    if int(attempt.get("state") or 0) == 2 and attempt.get("edited_time")
-                ]
-                attempt_marker = max(finished) if finished else None
-                metadata = build_history_metadata(
-                    previous,
-                    labels,
-                    attempt_marker,
-                    extra={"missing_questions": missing_questions},
-                    answers=answers,
-                )
-                upsert_quiz_labels(
-                    session=session,
-                    user_id=user_id,
-                    quiz_kind=report_kind,
-                    labels=labels,
-                    metadata=metadata,
-                    definition_version=runtime_provider.definition_versions[0],
-                    scoring_version=runtime_provider.scoring_version,
-                )
-                update_redis_log_status(
-                    session=session,
-                    user_id=user_id,
-                    kind=report_kind,
-                    result="PSY labels stored successfully",
-                    status=2 if not has_reports(report_kind) else 1,
-                )
+                labels, missing_questions = runtime_provider.score_user(int(user_id))
+                answers = answer_store.get_answers_for_user_kind(int(user_id), report_kind)
+                with session_scope() as session:
+                    previous = get_quiz_labels(session=session, user_id=user_id, quiz_kind=report_kind)
+                    finished = [
+                        attempt["edited_time"]
+                        for attempt in list_attempts_for_user_kind(session, int(user_id), report_kind)
+                        if int(attempt.get("state") or 0) == 2 and attempt.get("edited_time")
+                    ]
+                    attempt_marker = max(finished) if finished else None
+                    metadata = build_history_metadata(
+                        previous,
+                        labels,
+                        attempt_marker,
+                        extra={"missing_questions": missing_questions},
+                        answers=answers,
+                    )
+                    upsert_quiz_labels(
+                        session=session,
+                        user_id=user_id,
+                        quiz_kind=report_kind,
+                        labels=labels,
+                        metadata=metadata,
+                        definition_version=runtime_provider.definition_versions[0],
+                        scoring_version=runtime_provider.scoring_version,
+                    )
+                    update_redis_log_status(
+                        session=session,
+                        user_id=user_id,
+                        kind=report_kind,
+                        result="PSY labels stored successfully",
+                        status=2 if not has_reports(report_kind) else 1,
+                    )
 
-            if not has_reports(report_kind):
-                return
+                if not has_reports(report_kind):
+                    return
 
-            student, student_name, phone, institute_name, consultant_name, _ = self._get_student_info(user_id)
-            grade = " - ".join(
-                part for part in (student.get("education_level"), student.get("education_field")) if part
-            )
-            context = PsyReportContext(
-                package_name=report_kind,
-                student=PsyStudent(student_name, grade, institute_name, consultant_name),
-                current=PsyAttempt(
-                    raw=dict(labels),
-                    date=attempt_marker,
-                    answers=answers,
-                ),
-                history=tuple(history_attempts(metadata)),
-            )
-            render_psy_reports(context, self._create_report_directory(phone))
-            with session_scope() as session:
-                update_redis_log_status(
-                    session=session,
-                    user_id=user_id,
-                    kind=report_kind,
-                    result="PSY reports generated successfully",
-                    status=2,
+                student, student_name, phone, institute_name, consultant_name, _ = self._get_student_info(user_id)
+                grade = " - ".join(
+                    part for part in (student.get("education_level"), student.get("education_field")) if part
                 )
-        except Exception as exc:
-            logging.exception(
-                "Failed to compute PSY labels for user %s and package %s: %s",
-                user_id,
-                report_kind,
-                exc,
-            )
-            self._log_error(user_id, report_kind, str(exc))
-            raise
+                context = PsyReportContext(
+                    package_name=report_kind,
+                    student=PsyStudent(student_name, grade, institute_name, consultant_name),
+                    current=PsyAttempt(
+                        raw=dict(labels),
+                        date=attempt_marker,
+                        answers=answers,
+                    ),
+                    history=tuple(history_attempts(metadata)),
+                )
+                job = job_stack.enter_context(report_job(phone, report_kind))
+                render_psy_reports(context, job.staging)
+                publish_report_set(job, REPORT_FILES[report_kind].values())
+                with session_scope() as session:
+                    update_redis_log_status(
+                        session=session,
+                        user_id=user_id,
+                        kind=report_kind,
+                        result="PSY reports generated successfully",
+                        status=2,
+                    )
+            except Exception as exc:
+                logging.exception(
+                    "Failed to compute PSY labels for user %s and package %s: %s",
+                    user_id,
+                    report_kind,
+                    exc,
+                )
+                self._log_error(user_id, report_kind, str(exc))
+                raise
 
     def _handle_ag_report(self, user_id: str, runtime_provider=None) -> None:
         """Main method to generate complete report for a user."""
-        try:
-            start_time = time.time()
-            report_kind = "AG"
-
-            # Validate quiz data
-            runtime_provider = runtime_provider or self._validate_quiz_data(
-                user_id,
-                report_kind,
-            )
-
-            # Get student information
-            student, student_name, phone, institute_name, consultant_name, logo_path = self._get_student_info(user_id)
-
-            # Create report directory
-            user_directory = self._create_report_directory(phone)
-
-            # Update log status for AG job
-            with session_scope() as session:
-                update_redis_log_status(
-                    session=session,
-                    user_id=user_id,
-                    kind="AG",
-                    result="user info check in scheduler",
-                    status=1,
-                )
-
-            # Compute brain info
-            data, fields, categories, branches, correct, wrong, unanswered = compute_brain_info(
-                user_id,
-                phone=phone,
-                scorer=runtime_provider.score_user,
-                calculator=runtime_provider.calculate_report_data,
-            )
-
-            quiz_score_json = json.dumps(
-                {"correct": correct, "wrong": wrong, "unanswered": unanswered},
-                ensure_ascii=False,
-            )
-            brain_fields_json = json.dumps(fields, ensure_ascii=False)
-            brain_categories_json = json.dumps(categories, ensure_ascii=False)
-            brain_branches_json = json.dumps(branches, ensure_ascii=False)
-
-            with session_scope() as session:
-                stored_ag_labels = upsert_quiz_labels(
-                    session=session,
-                    user_id=user_id,
-                    quiz_kind=runtime_provider.package_name,
-                    labels=data,
-                    metadata={
-                        "correct": correct,
-                        "wrong": wrong,
-                        "unanswered": unanswered,
-                    },
-                    definition_version=runtime_provider.definition_versions[0],
-                    scoring_version=runtime_provider.scoring_version,
-                )
-                upsert_score(
-                    session=session,
-                    user_id=user_id,
-                    quiz_score=quiz_score_json,
-                    brain_fields=brain_fields_json,
-                    brain_categories=brain_categories_json,
-                    brain_branches=brain_branches_json,
-                )
-
-            # Persist raw fields to JSON for debugging/inspection
+        with contextlib.ExitStack() as job_stack:
             try:
-                with open(os.path.join(user_directory, f"fields_{phone}.json"), "w", encoding="utf-8") as f:
-                    json.dump(fields, f, ensure_ascii=False, indent=2)
-            except Exception as exc:
-                logging.warning("Could not save fields debug file: %s", exc)
+                start_time = time.time()
+                report_kind = "AG"
 
-            # Process and update hedayat_fields
-            suggested_names, other_names = self._process_hedayat_fields(fields)
-            self._update_hedayat_fields(user_id, suggested_names, other_names)
-
-            # Add student info to data
-            data["student_name"] = student_name
-            data["user_id"] = int(user_id)
-            data["phone"] = phone
-            data["correct"] = correct
-            data["wrong"] = wrong
-            data["unanswered"] = unanswered
-
-            # Generate AG Report 1 from the persisted, versioned label payload.
-            chart_data = build_chart_data(stored_ag_labels["labels"])
-            first_report_info = self._build_first_report_text(
-                data,
-                institute_name,
-                consultant_name,
-                chart_data,
-            )
-            with TemporaryDirectory(prefix="ag-report1-charts-", dir=user_directory) as chart_directory:
-                report_media = render_report_media(chart_data, chart_directory)
-                effective_logo = Path(logo_path) if logo_path and Path(logo_path).is_file() else DEFAULT_REPORT_LOGO_PATH
-                if effective_logo and effective_logo.is_file():
-                    report_media["image14.jpeg"] = effective_logo
-
-                generate_first_report_documents(
-                    list(first_report_info.keys()),
-                    list(first_report_info.values()),
-                    list(report_media.keys()),
-                    list(report_media.values()),
-                    user_directory,
-                    [],
-                    [],
-                    [],
-                    phone,
+                # Validate quiz data
+                runtime_provider = runtime_provider or self._validate_quiz_data(
+                    user_id,
+                    report_kind,
                 )
 
-            report1_pdf = Path(user_directory) / "Report1.pdf"
-            if not report1_pdf.is_file() or report1_pdf.stat().st_size == 0:
-                raise RuntimeError("AG Report 1 generation did not produce a non-empty PDF")
+                # Get student information
+                student, student_name, phone, institute_name, consultant_name, logo_path = self._get_student_info(user_id)
 
-            # Generate second report
-            suggested_other = self._get_sorted_suggested_fields(fields)
-            with TemporaryDirectory(prefix="ag-report2-charts-", dir=user_directory) as chart_directory:
-                report2_media, second_report_info, fields_matched, colors_tag, colors_color = \
-                    self._generate_second_report_charts(
-                        data, categories, branches, suggested_other, user_directory,
-                        institute_name, consultant_name, user_id, phone, chart_directory,
+                # The registered education alone decides the report set (2 or 3 PDFs).
+                plan = plan_ag_reports(student.get("education_level"), student.get("education_field"))
+                job = job_stack.enter_context(report_job(phone, "AG"))
+                user_directory = str(job.staging)
+
+                # Update log status for AG job
+                with session_scope() as session:
+                    update_redis_log_status(
+                        session=session,
+                        user_id=user_id,
+                        kind="AG",
+                        result="user info check in scheduler",
+                        status=1,
                     )
-                logo = Path(logo_path) if logo_path and Path(logo_path).is_file() else DEFAULT_REPORT_LOGO_PATH
-                if logo and logo.is_file():
-                    report2_media["image15.jpeg"] = logo
-                second_report_images = tuple(
-                    target for target in SECOND_REPORT_IMAGES if target in report2_media
+
+                # Compute brain info
+                data, fields, categories, branches, correct, wrong, unanswered = compute_brain_info(
+                    user_id,
+                    phone=phone,
+                    scorer=runtime_provider.score_user,
+                    calculator=runtime_provider.calculate_report_data,
                 )
-                second_report_pictures = [str(report2_media[target]) for target in second_report_images]
-                # Persist matched fields and benchmark names for debugging/traceability.
+
+                quiz_score_json = json.dumps(
+                    {"correct": correct, "wrong": wrong, "unanswered": unanswered},
+                    ensure_ascii=False,
+                )
+                brain_fields_json = json.dumps(fields, ensure_ascii=False)
+                brain_categories_json = json.dumps(categories, ensure_ascii=False)
+                brain_branches_json = json.dumps(branches, ensure_ascii=False)
+
+                with session_scope() as session:
+                    stored_ag_labels = upsert_quiz_labels(
+                        session=session,
+                        user_id=user_id,
+                        quiz_kind=runtime_provider.package_name,
+                        labels=data,
+                        metadata={
+                            "correct": correct,
+                            "wrong": wrong,
+                            "unanswered": unanswered,
+                        },
+                        definition_version=runtime_provider.definition_versions[0],
+                        scoring_version=runtime_provider.scoring_version,
+                    )
+                    upsert_score(
+                        session=session,
+                        user_id=user_id,
+                        quiz_score=quiz_score_json,
+                        brain_fields=brain_fields_json,
+                        brain_categories=brain_categories_json,
+                        brain_branches=brain_branches_json,
+                    )
+
+                # Persist raw fields to JSON for debugging/inspection
                 try:
-                    with open(os.path.join(user_directory, f"fields_matched_{phone}.json"), "w", encoding="utf-8") as f:
-                        json.dump(
-                            {
-                                "fields_matched": fields_matched,
-                                "fields_benchmark_name": FIELDS_BENCHMARK_NAME,
-                            },
-                            f,
-                            ensure_ascii=False,
-                            indent=2,
-                        )
+                    with open(os.path.join(user_directory, f"fields_{phone}.json"), "w", encoding="utf-8") as f:
+                        json.dump(fields, f, ensure_ascii=False, indent=2)
                 except Exception as exc:
-                    logging.warning("Could not save fields_matched debug file: %s", exc)
+                    logging.warning("Could not save fields debug file: %s", exc)
 
-                generate_second_report_documents(
-                    user_directory,
-                    fields_matched,
-                    FIELDS_BENCHMARK_NAME,
-                    second_report_images,
-                    second_report_pictures,
-                    list(second_report_info.keys()),
-                    list(second_report_info.values()),
-                    colors_tag,
-                    colors_color,
-                    phone
+                # Process and update hedayat_fields
+                suggested_names, other_names = self._process_hedayat_fields(fields)
+                self._update_hedayat_fields(user_id, suggested_names, other_names)
+
+                # Add student info to data
+                data["student_name"] = student_name
+                data["user_id"] = int(user_id)
+                data["phone"] = phone
+                data["correct"] = correct
+                data["wrong"] = wrong
+                data["unanswered"] = unanswered
+
+                # Generate AG Report 1 from the persisted, versioned label payload.
+                chart_data = build_chart_data(stored_ag_labels["labels"])
+                first_report_info = self._build_first_report_text(
+                    data,
+                    institute_name,
+                    consultant_name,
+                    chart_data,
+                )
+                with TemporaryDirectory(prefix="ag-report1-charts-", dir=user_directory) as chart_directory:
+                    report_media = render_report_media(chart_data, chart_directory)
+                    effective_logo = Path(logo_path) if logo_path and Path(logo_path).is_file() else DEFAULT_REPORT_LOGO_PATH
+                    if effective_logo and effective_logo.is_file():
+                        report_media["image14.jpeg"] = effective_logo
+
+                    generate_first_report_documents(
+                        list(first_report_info.keys()),
+                        list(first_report_info.values()),
+                        list(report_media.keys()),
+                        list(report_media.values()),
+                        user_directory,
+                        [],
+                        [],
+                        [],
+                        phone,
+                    )
+
+                report1_pdf = Path(user_directory) / "Report1.pdf"
+                if not report1_pdf.is_file() or report1_pdf.stat().st_size == 0:
+                    raise RuntimeError("AG Report 1 generation did not produce a non-empty PDF")
+
+                # Generate second report
+                suggested_other = self._get_sorted_suggested_fields(fields)
+                with TemporaryDirectory(prefix="ag-report2-charts-", dir=user_directory) as chart_directory:
+                    report2_media, second_report_info, fields_matched, colors_tag, colors_color = \
+                        self._generate_second_report_charts(
+                            data, categories, branches, suggested_other, user_directory,
+                            institute_name, consultant_name, user_id, phone, chart_directory,
+                        )
+                    logo = Path(logo_path) if logo_path and Path(logo_path).is_file() else DEFAULT_REPORT_LOGO_PATH
+                    if logo and logo.is_file():
+                        report2_media["image15.jpeg"] = logo
+                    second_report_images = tuple(
+                        target for target in SECOND_REPORT_IMAGES if target in report2_media
+                    )
+                    second_report_pictures = [str(report2_media[target]) for target in second_report_images]
+                    # Persist matched fields and benchmark names for debugging/traceability.
+                    try:
+                        with open(os.path.join(user_directory, f"fields_matched_{phone}.json"), "w", encoding="utf-8") as f:
+                            json.dump(
+                                {
+                                    "fields_matched": fields_matched,
+                                    "fields_benchmark_name": FIELDS_BENCHMARK_NAME,
+                                },
+                                f,
+                                ensure_ascii=False,
+                                indent=2,
+                            )
+                    except Exception as exc:
+                        logging.warning("Could not save fields_matched debug file: %s", exc)
+
+                    second_report_arguments = (
+                        user_directory,
+                        fields_matched,
+                        FIELDS_BENCHMARK_NAME,
+                        second_report_images,
+                        second_report_pictures,
+                        list(second_report_info.keys()),
+                        list(second_report_info.values()),
+                        colors_tag,
+                        colors_color,
+                        phone,
+                    )
+                    if plan.track is None:
+                        generate_second_report_documents(*second_report_arguments)
+                    else:
+                        # Report2: the registered track only; Report2Other: the full guidance report.
+                        generate_second_report_documents(
+                            *second_report_arguments,
+                            template=plan.track_template,
+                            branch_ids=plan.track.branch_ids,
+                            absent_media=TRACK_REPORT2_ABSENT_MEDIA,
+                            output_pdf_name=REPORT2,
+                        )
+                        generate_second_report_documents(*second_report_arguments, output_pdf_name=REPORT2_OTHER)
+
+                publish_report_set(job, plan.outputs)
+
+                # Update completion status
+                with session_scope() as session:
+                    update_redis_log_status(
+                        session=session,
+                        user_id=user_id,
+                        kind="AG",
+                        result="user info checked in scheduler",
+                        status=2,
+                    )
+
+                logging.info(
+                    f"Successfully generated complete report for user {user_id}. "
+                    f"Time taken: {time.time() - start_time:.2f} seconds"
                 )
 
-            # Update completion status
-            with session_scope() as session:
-                update_redis_log_status(
-                    session=session,
-                    user_id=user_id,
-                    kind="AG",
-                    result="user info checked in scheduler",
-                    status=2,
+            except Exception as e:
+                logging.exception(
+                    f"Failed to generate report for user {user_id}: {str(e)}"
                 )
-
-            logging.info(
-                f"Successfully generated complete report for user {user_id}. "
-                f"Time taken: {time.time() - start_time:.2f} seconds"
-            )
-
-        except Exception as e:
-            logging.exception(
-                f"Failed to generate report for user {user_id}: {str(e)}"
-            )
-            self._log_error(user_id, "AG", str(e))
-            raise
+                self._log_error(user_id, "AG", str(e))
+                raise
 
     def run(self) -> None:
         """Main scheduler loop."""

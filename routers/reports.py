@@ -4,7 +4,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 import helper.file_helper as file_helper
-from config import REPORTS_DIR
+from helper.report_output import phone_directory, resolve_report_file
+from helper.ag_report_plan import REPORT2_OTHER
 from helper.api_responses import api_error
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.report_downloads import get_report_download_status
@@ -59,12 +60,13 @@ async def _get_report_pdf(
             return _report_error(324, "کارنامه در صف تولید است.")
 
         try:
-            folder_check = os.path.join(REPORTS_DIR, file_helper.normalize_storage_filename(phone))
-            file_path = file_helper.safe_storage_path(folder_check, report_filename)
+            folder_check = phone_directory(phone)
         except file_helper.FileValidationError:
             return _report_error(404, "File not found")
 
-        if os.path.isfile(file_path):
+        # The published set of this report kind, or the historical flat copy.
+        file_path = resolve_report_file(phone, kind, report_filename)
+        if file_path is not None:
             return FileResponse(file_path, filename=report_filename)
         if os.path.isdir(folder_check):
             return _report_error(322, "کارنامه‌ها درحال آماده سازی می‌باشد.")
@@ -101,6 +103,22 @@ async def get_ag_second_pdf(request: Request, phone: str, kind: str):
         "Report2.pdf",
         "ag_api/get_report2",
         "get_report2",
+    )
+
+
+@router.get("/ags_api/get_ag_third_pdf/{phone}/{kind}")
+@router.get("/ag_api/get_ag_third_pdf/{phone}/{kind}")
+async def get_ag_third_pdf(request: Request, phone: str, kind: str):
+    """Comprehensive guidance report; generated for second-cycle students only."""
+    return await _get_report_pdf(
+        request,
+        phone,
+        kind,
+        "AG",
+        get_package_quiz_counts(["AG"])["AG"],
+        REPORT2_OTHER,
+        "ag_api/get_report2_other",
+        "get_report2_other",
     )
 
 

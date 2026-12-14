@@ -5,7 +5,9 @@ from helper.psy_catalog import build_psy_catalog
 from helper.service_errors import not_method_access_return
 from helper.student_access import update_student_accesses_and_capacity
 from helper.validators import password_format_check
-from helper.student_education import EDUCATION_FIELD_IDS, EDUCATION_LEVEL_IDS
+from helper.db.sqlalchemy import session_scope
+from helper.db.sqlalchemy.queries.students import get_student_education
+from helper.student_education import EducationValidationError, reject_education_change
 import services.consultant.consultant_service as consultant_service
 import services.institute.institute_service as institute_service
 import services.owner_consultant.owner_consultant_service as owner_consultant_service
@@ -384,14 +386,17 @@ def change_student(request_data, user_info):
     if not is_valid:
         return validation_error
 
-    education_level = request_data.get("education_level")
-    education_field = request_data.get("education_field")
-    if education_level not in EDUCATION_LEVEL_IDS:
-        return error_response(method_type, "دوره تحصیلی انتخاب‌شده معتبر نیست.")
-    if education_level == "second" and education_field not in EDUCATION_FIELD_IDS:
-        return error_response(method_type, "رشته تحصیلی انتخاب‌شده معتبر نیست.")
-    if education_level == "first":
-        education_field = None
+    # Education is fixed at registration: an edit may repeat the stored values or omit them.
+    try:
+        with session_scope() as session:
+            stored = get_student_education(session, int(request_data["student_id"]))
+        if stored is None:
+            return error_response(method_type, "دانش‌آموز یافت نشد.")
+        reject_education_change(*stored, request_data.get("education_level"), request_data.get("education_field"))
+    except EducationValidationError as exc:
+        return error_response(method_type, str(exc))
+    except (TypeError, ValueError):
+        return error_response(method_type, "دانش‌آموز یافت نشد.")
 
     result = role_handler(user_info, {
         "ins": lambda: institute_service.change_student(request_data=request_data, user_info=user_info),

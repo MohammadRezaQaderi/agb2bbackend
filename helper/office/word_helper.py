@@ -32,9 +32,6 @@ REPORT2_TEMPLATE = Path(REPORT2_TEMPLATE_PATH)
 REPORT3_TEMPLATE = Path(REPORT3_TEMPLATE_PATH)
 REPORT5_TEMPLATE = Path(REPORT5_TEMPLATE_PATH)
 REPORT6_TEMPLATE = Path(REPORT6_TEMPLATE_PATH)
-DONT_REMOVE = ["Report1.pdf", "Report2.pdf", "Report3.pdf", "Report4.pdf", "Report5.pdf", "Report6.pdf",
-               "labels.json",
-               "user_info.json", "report_text_replacements.json", "scl_calc_data.json"]
 FIRST_REPORT_GRAPHIC_EFFECTS = (
     '<effectLst><outerShdw blurRad="107950" dist="12700" dir="5400000" algn="ctr"><srgbClr val="000000"/></outerShdw></effectLst>',
     '<scene3d><camera prst="orthographicFront"><rot lat="0" lon="0" rev="0"/></camera><lightRig rig="soft" dir="t"><rot lat="0" lon="0" rev="0"/></lightRig></scene3d>',
@@ -905,18 +902,6 @@ def replace_texts_in_footers(source_folder: Path | str, old_texts: Sequence[str]
         save_xml_to_file(xml, footer)
 
 
-def remove_unneeded_files(user_directory: Path | str, files_to_keep: Iterable[str]) -> None:
-    """Remove every file in the directory except the ones we need to keep."""
-    base_dir = Path(user_directory)
-    for file_path in base_dir.iterdir():
-        # PSY package reports are published by helper.psy_reports and must survive
-        # AG/SCL report regeneration in the same student directory.
-        if file_path.is_file() and file_path.name not in files_to_keep and not file_path.name.startswith("PSY_"):
-            file_path.unlink()
-        else:
-            continue
-
-
 def generate_first_report_documents(
         tag_names: Sequence[str],
         user_report_info: Sequence[str],
@@ -962,9 +947,9 @@ def generate_first_report_documents(
             destination_pdf = Path(user_directory) / "Report1.pdf"
             zip_word_folder(folder_word, destination_docx, remove_folder=False)
             convert_docx_to_pdf(destination_docx, destination_pdf)
+            destination_docx.unlink(missing_ok=True)
             if not destination_pdf.is_file() or destination_pdf.stat().st_size == 0:
                 raise RuntimeError("AG Report 1 PDF was not created or is empty")
-        remove_unneeded_files(user_directory, [*DONT_REMOVE, destination_docx.name])
     except Exception as exc:
         raise RuntimeError("Failed to generate first report documents") from exc
 
@@ -980,18 +965,36 @@ def generate_second_report_documents(
         colors_tag: Sequence[str],
         colors_color: Sequence[str],
         phone: str,
+        *,
+        template: Path | str | None = None,
+        branch_ids: Sequence[int] | None = None,
+        absent_media: Iterable[str] = (),
+        output_pdf_name: str = "Report2.pdf",
 ) -> None:
-    """Generate second report docx/pdf with provided data and assets."""
+    """Generate second report docx/pdf with provided data and assets.
+
+    By default this is the full guidance report for all seven branches. A
+    second-cycle track template is passed with its ``branch_ids`` and the charts
+    its contract leaves out (``absent_media``); every other chart, the logo and
+    the field tables of those branches must still be filled.
+    """
     try:
-        destination_docx = Path(user_directory) / f"Report2{phone}.docx"
-        destination_pdf = Path(user_directory) / "Report2.pdf"
+        destination_pdf = Path(user_directory) / output_pdf_name
+        destination_docx = destination_pdf.with_name(f"{destination_pdf.stem}{phone}.docx")
+        absent_media = frozenset(absent_media)
+        if branch_ids is not None:
+            fields_matched = {branch: fields_matched[branch] for branch in branch_ids}
+            fields_benchmark_name = {branch: fields_benchmark_name[branch] for branch in branch_ids}
         with tempfile.TemporaryDirectory(prefix="ag-report2-", dir=user_directory) as temporary:
             folder_word = Path(temporary) / "docx"
-            unzip_word_file(REPORT2_TEMPLATE, folder_word)
+            unzip_word_file(template or REPORT2_TEMPLATE, folder_word)
             tree_path = folder_word / "word"
+            # Track templates hold the same pictures as the full report, so its fingerprints apply.
             media = TemplateMedia(folder_word, "ag/Report2.docx")
             images, logo_path = _split_logo("image15.jpeg", image_names, user_report_pictures)
             for image_name, image_path in images:
+                if image_name in absent_media:
+                    continue
                 for actual in media.resolve(image_name):
                     replace_image_in_word_folder(folder_word, actual, image_path)
             replace_organization_logo(folder_word, "ag/Report2.docx", logo_path)
@@ -1009,7 +1012,7 @@ def generate_second_report_documents(
                 )
             if tuple(REPORT2_TEMPLATE_DISPLAY_ORDER) != (2, 1, 3, 4, 6, 5, 7):
                 raise ValueError("Report2 DOCX branch display order changed unexpectedly")
-            for branch_id in REPORT2_TEMPLATE_DISPLAY_ORDER:
+            for branch_id in (b for b in REPORT2_TEMPLATE_DISPLAY_ORDER if branch_ids is None or b in branch_ids):
                 if branch_id not in fields_benchmark_name:
                     raise ValueError(f"Report2 template mapping is missing BranchId {branch_id}")
                 benchmark = fields_benchmark_name[branch_id]
@@ -1049,7 +1052,7 @@ def generate_second_report_documents(
 
             zip_word_folder(folder_word, destination_docx, remove_folder=False)
             convert_docx_to_pdf(destination_docx, destination_pdf)
-        remove_unneeded_files(user_directory, DONT_REMOVE)
+            destination_docx.unlink(missing_ok=True)
     except Exception as exc:
         raise RuntimeError(f"Failed to generate second report documents: {exc}") from exc
 
@@ -1538,7 +1541,7 @@ def generate_third_report_documents(
         destination_pdf = Path(user_directory) / "Report3.pdf"
         zip_word_folder(folder_word, destination_docx)
         convert_docx_to_pdf(destination_docx, destination_pdf)
-        remove_unneeded_files(user_directory, DONT_REMOVE)
+        destination_docx.unlink(missing_ok=True)
         return destination_pdf
     except Exception as exc:
         raise RuntimeError(f"Failed to generate third report documents: {exc}") from exc
@@ -1968,7 +1971,7 @@ def _generate_scl_level_report_documents(
     convert_docx_to_pdf(destination_docx, destination_pdf)
     if report_name == "Report5":
         _preserve_report5_diagnostic_pdf(destination_pdf, diagnostic_docx)
-    remove_unneeded_files(user_directory, DONT_REMOVE)
+    destination_docx.unlink(missing_ok=True)
 
 
 def generate_fifth_report_documents(
@@ -2043,6 +2046,5 @@ ChangeGraphicBackColor = change_graphic_background_color
 ChangeGraphicEffect = change_graphic_effect
 ReplaceTextsInHeaders = replace_texts_in_headers
 ReplaceTextsInFooters = replace_texts_in_footers
-remove_all_files = remove_unneeded_files
 generate_word_with_info = generate_first_report_documents
 generate_word_second_info = generate_second_report_documents

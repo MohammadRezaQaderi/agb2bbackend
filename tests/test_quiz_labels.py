@@ -108,7 +108,10 @@ def test_quiz_labels_require_json_objects():
             )
 
 
-def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
+def test_psy_scheduler_handler_persists_computed_labels(monkeypatch, tmp_path):
+    from helper.psy_reports import REPORT_FILES
+
+    monkeypatch.setattr("config.REPORTS_DIR", str(tmp_path))
     session = Mock()
     stored_labels = Mock()
     update_status = Mock()
@@ -121,7 +124,12 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
     monkeypatch.setattr(scheduler_module, "update_redis_log_status", update_status)
     monkeypatch.setattr(scheduler_module, "get_quiz_labels", Mock(return_value=None))
     monkeypatch.setattr(scheduler_module, "list_attempts_for_user_kind", Mock(return_value=[]))
-    render = Mock()
+
+    def write_pdfs(_context, directory):
+        for name in REPORT_FILES["PSY_ANX"].values():
+            (directory / name).write_bytes(b"%PDF-1.4 sample")
+
+    render = Mock(side_effect=write_pdfs)
     monkeypatch.setattr("helper.psy_reports.render_psy_reports", render)
     monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={"1": 2}))
 
@@ -143,7 +151,6 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
             None,
         )
     )
-    report_scheduler._create_report_directory = Mock(return_value="/tmp/reports/0912")
 
     report_scheduler._handle_psy_labels("10", runtime)
 
@@ -157,7 +164,10 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch):
         scoring_version="v1",
     )
     context, directory = render.call_args.args
-    assert directory == "/tmp/reports/0912"
+    assert directory.parent == tmp_path / "0912" / ".jobs"  # rendered in a job staging folder
+    published = sorted(path.name for path in (tmp_path / "0912" / "psy" / "PSY_ANX").iterdir())
+    assert published == sorted(REPORT_FILES["PSY_ANX"].values())
+    assert not (tmp_path / "0912" / ".jobs").exists()
     assert context.student.grade == "دهم - ریاضی"
     assert context.current.raw == {"pen.worry": 10}
     assert context.current.answers == {"1": 2}

@@ -200,7 +200,7 @@ def test_png_logo_is_converted_to_jpeg_without_changing_docx_target(tmp_path):
 
 
 @pytest.mark.private_docx
-def test_first_report_generation_keeps_docx_and_requires_nonempty_pdf(tmp_path, monkeypatch):
+def test_first_report_generation_publishes_pdf_only_and_fills_every_token(tmp_path, monkeypatch):
     chart_dir = tmp_path / "charts"
     rendered = render_report_media(build_chart_data(representative_labels()), chart_dir)
     replacements = {
@@ -228,7 +228,10 @@ def test_first_report_generation_keeps_docx_and_requires_nonempty_pdf(tmp_path, 
     for length in range(2, 27):
         replacements["سل" + "ا" * length + "م"] = f"توضیح نمونه {length}"
 
-    def fake_convert(_source, destination):
+    converted = tmp_path / "converted.docx"
+
+    def fake_convert(source, destination):
+        converted.write_bytes(Path(source).read_bytes())  # the DOCX as it was converted
         Path(destination).write_bytes(b"%PDF-1.4 sample")
 
     monkeypatch.setattr(word_helper, "convert_docx_to_pdf", fake_convert)
@@ -244,10 +247,9 @@ def test_first_report_generation_keeps_docx_and_requires_nonempty_pdf(tmp_path, 
         "09120000000",
     )
 
-    docx = tmp_path / "Report109120000000.docx"
-    assert docx.stat().st_size > 0
+    assert not (tmp_path / "Report109120000000.docx").exists()  # PDF-only deliverable
     assert (tmp_path / "Report1.pdf").stat().st_size > 0
-    with zipfile.ZipFile(docx) as archive:
+    with zipfile.ZipFile(converted) as archive:
         assert archive.testzip() is None
         document = archive.read("word/document.xml").decode("utf-8")
         # The source template uses a valid VML shape type such as

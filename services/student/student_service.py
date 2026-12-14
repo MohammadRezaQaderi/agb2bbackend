@@ -1,15 +1,14 @@
 import json
 import logging
-import os
 
 import redis
 
-import helper.file_helper as file_helper
-from config import REDIS_DB, REDIS_HOST, REDIS_PASSWORD, REDIS_PORT, REDIS_QUEUE_NAME, REPORTS_DIR
+from config import REDIS_DB, REDIS_HOST, REDIS_PASSWORD, REDIS_PORT, REDIS_QUEUE_NAME
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.report_downloads import get_latest_report_queue_status
 from helper.db.sqlalchemy.queries.reports import list_quiz_attempts_for_users
 from helper.db.sqlalchemy.queries.students import (
+    get_student_education,
     create_redis_log,
     get_latest_ag_score_summary,
     get_latest_scl_score_summary,
@@ -36,6 +35,7 @@ from helper.quiz.quiz_data_extractor import (
 from helper.quiz_metadata import get_quiz_name
 from helper.psy_catalog import build_psy_catalog
 from helper.report_catalog import build_student_report_catalog
+from helper.report_output import resolve_report_file
 from helper.service_errors import service_exception_error_logging
 from helper.tracking import get_tracking_code
 
@@ -713,20 +713,12 @@ def select_student_report_catalog(request_data, info):
                 session=session,
                 user_id=info["user_id"],
             )
+            education = get_student_education(session, info["user_id"]) or (None, None)
 
-        phone = file_helper.normalize_storage_filename(info.get("phone") or "")
-        report_directory = file_helper.safe_storage_path(REPORTS_DIR, phone)
+        phone = info.get("phone") or ""
 
-        def _file_available(_package_name, file_name):
-            try:
-                return os.path.isfile(
-                    file_helper.safe_storage_path(
-                        report_directory,
-                        file_name,
-                    )
-                )
-            except file_helper.FileValidationError:
-                return False
+        def _file_available(package_name, file_name):
+            return resolve_report_file(phone, package_name, file_name) is not None
 
         catalog = build_student_report_catalog(
             access=access,
@@ -734,6 +726,7 @@ def select_student_report_catalog(request_data, info):
             attempts_by_package=attempts_by_package,
             queue_statuses=queue_statuses,
             file_available=_file_available,
+            education_level=education[0],
         )
         catalog["comment"] = comment_row.get("comment") if comment_row else None
         return get_tracking_code(), catalog, ""

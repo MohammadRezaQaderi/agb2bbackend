@@ -4,7 +4,6 @@ from datetime import date, datetime
 
 import pytest
 
-from helper.office.word_helper import remove_unneeded_files
 from helper.psy_reports import TEMPLATE_DIR, PsyAttempt, PsyReportContext, PsyStudent, anx
 from helper.psy_reports.context import subscale_ranges
 from helper.psy_reports.formatting import fa_delta, jalali_date
@@ -115,10 +114,3 @@ def test_persian_formatting():
     assert fa_delta(None) == "—"
     assert fa_delta(-6.6) == "▼ ۷"
     assert fa_delta(0.2) == "■"
-
-
-def test_cleanup_keeps_psy_reports(tmp_path):
-    for name in ("PSY_ANX_Report.pdf", "Report1.pdf", "stale.docx"):
-        (tmp_path / name).write_bytes(b"x")
-    remove_unneeded_files(tmp_path, ["Report1.pdf"])
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["PSY_ANX_Report.pdf", "Report1.pdf"]
