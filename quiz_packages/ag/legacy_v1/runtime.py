@@ -4,10 +4,11 @@ from helper.quiz_engine.runtime_provider import StaticQuizRuntimeProvider
 from quiz_packages.ag.legacy_v1 import DEFINITION_VERSION, PACKAGE_NAME, SCORING_VERSION
 
 
-def score_user(user_id: int):
+def score_user(user_id: int, record_missing_answer=None):
+    """record_missing_answer(user_id, question_id): by default a quiz_missing_answers row."""
     from helper.quiz.check_score import ag_score_computation
 
-    return ag_score_computation(user_id, user_age=14)
+    return ag_score_computation(user_id, user_age=14, record_missing_answer=record_missing_answer)
 
 
 def calculate_report_data(scores):

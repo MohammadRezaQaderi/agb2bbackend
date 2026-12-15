@@ -9,6 +9,8 @@ The result is <output-root>/<phone>/<track>/Report1.pdf, Report2.pdf and Report2
 Read-only by construction:
 * every database write the handler makes (report status, labels, scores, result
   states, guidance fields, error log) is replaced by an in-memory no-op;
+* the AG scorer notes unanswered questions in memory instead of as
+  quiz_missing_answers rows (write-only audit rows that scoring never reads);
 * all SQL sent during the run passes a guard that aborts on anything but SELECT;
 * nothing is queued, no capacity is used, and Redis is never opened;
 * the production report root is never written: the handler publishes into a
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import json
 import logging
 import shutil
@@ -86,6 +89,21 @@ def _no_writes(scheduler_module):
     ]
 
 
+def read_only_runtime(provider, missing_answers: list):
+    """The same AG runtime, with unanswered questions noted in memory instead of in the database."""
+    from quiz_packages.ag.legacy_v1 import runtime as ag_runtime
+
+    if provider.scorer is not ag_runtime.score_user:
+        raise RuntimeError("the student's AG answers use a scoring version this utility does not support")
+
+    def score_user(user_id):
+        return ag_runtime.score_user(
+            user_id, record_missing_answer=lambda uid, question_id: missing_answers.append(question_id)
+        )
+
+    return dataclasses.replace(provider, scorer=score_user)
+
+
 def _inside(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -104,6 +122,10 @@ def generate(phone: str, output_root: Path, replace: bool = False) -> dict[str, 
     if _inside(output_root, reports_root) or _inside(reports_root, output_root):
         raise SystemExit("The output root must be outside the report root and must not contain it.")
     student_folder = output_root / phone
+    # Staging left by an interrupted earlier run; only this utility's own names.
+    for stale in [*output_root.glob(".acceptance-*"), *student_folder.glob(".partial-*")]:
+        if stale.is_dir() and not stale.is_symlink():
+            shutil.rmtree(stale)
     targets = {field: student_folder / folder for field, folder in TRACKS.items()}
     taken = [t.name for t in targets.values() if t.exists() and any(t.iterdir())]
     if taken and not replace:
@@ -119,6 +141,7 @@ def generate(phone: str, output_root: Path, replace: bool = False) -> dict[str, 
         worker = object.__new__(scheduler_module.AGReportScheduler)  # no Redis connection is opened
         worker._log_error = lambda user_id, kind, error: logging.error("acceptance run failed: %s", error)
         real_student_info = scheduler_module.AGReportScheduler._get_student_info
+        runtime = read_only_runtime(worker._validate_quiz_data(str(user_id), "AG"), missing := [])
 
         for field, target in targets.items():
             staging = output_root / f".acceptance-{uuid.uuid4().hex}"
@@ -134,20 +157,25 @@ def generate(phone: str, output_root: Path, replace: bool = False) -> dict[str, 
                 patches.enter_context(mock.patch.object(config, "REPORTS_DIR", str(staging)))
                 patches.enter_context(mock.patch.object(worker, "_get_student_info", student_info.__get__(worker)))
                 try:
-                    worker._handle_ag_report(str(user_id))
+                    worker._handle_ag_report(str(user_id), runtime)
                     published = staging / phone / "ag"
                     names = sorted(p.name for p in published.iterdir() if p.is_file())
                     if names != sorted(EXPECTED_PDFS):
                         raise RuntimeError(f"{target.name}: expected {list(EXPECTED_PDFS)}, got {names}")
+                    # The track folder appears only once it holds all three PDFs.
+                    partial = student_folder / f".partial-{target.name}-{uuid.uuid4().hex}"
+                    partial.mkdir(parents=True)
+                    for name in EXPECTED_PDFS:
+                        shutil.move(str(published / name), str(partial / name))
                     if target.exists():
                         shutil.rmtree(target)
-                    target.mkdir(parents=True)
-                    for name in EXPECTED_PDFS:
-                        shutil.move(str(published / name), str(target / name))
+                    partial.rename(target)
                 finally:
                     shutil.rmtree(staging, ignore_errors=True)
             results[target.name] = sorted(p.name for p in target.iterdir())
             print(f"{target.name}: {', '.join(results[target.name])}")
+        if missing:
+            print(f"unanswered AG questions (scored as unanswered, not stored): {len(set(missing))}")
     return results
 
 

@@ -169,7 +169,15 @@ def _insert_missing_answer(user_id, question_id) -> None:
         create_missing_answer(session=session, user_id=user_id, question_id=question_id)
 
 
-def ag_score_computation(user_id, user_age=9):
+def ag_score_computation(user_id, user_age=9, record_missing_answer=None):
+    """Score a student's AG answers.
+
+    A question without an answer adds nothing to any label; it is only noted.
+    Normally that note is a quiz_missing_answers row. Nothing reads those rows
+    back, so a caller that must not write (the track acceptance utility) can
+    pass record_missing_answer to keep the notes in memory with identical scores.
+    """
+    record_missing_answer = record_missing_answer or _insert_missing_answer
     start = time.time()
     with session_scope() as session:
         birth_date = get_student_birth_date(session=session, user_id=user_id)
@@ -186,7 +194,7 @@ def ag_score_computation(user_id, user_age=9):
             qid = str(question['question_id'])
 
             if qid not in user_answers:
-                _insert_missing_answer(user_id, question['question_id'])
+                record_missing_answer(user_id, question['question_id'])
                 continue
 
             question_answers = user_answers[qid]
