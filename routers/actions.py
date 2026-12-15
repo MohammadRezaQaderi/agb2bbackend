@@ -99,11 +99,13 @@ STUDENT_SELECT_ACTIONS = {
     "ags_get_psy_catalog": student_gateway.student_get_psy_catalog,
     "ags_get_report_catalog": student_gateway.student_get_report_catalog,
     "ags_nama_get_entitlements": nama_service.student_get_entitlements,
+    "ags_nama_get_history": nama_service.student_get_history,
     "ags_get_quiz_table_info": student_gateway.student_get_quiz_table_info,
     "ags_get_quiz_info": student_gateway.student_get_quiz_info,
 }
 
 STUDENT_INSERT_ACTIONS = {
+    "ags_nama_start_attempt": nama_service.student_start_attempt,
     "ags_mark_notification_read": other_gateway.mark_notification_read,
 }
 
@@ -132,6 +134,7 @@ MANAGEMENT_SELECT_ACTIONS = {
     "ag_nama_get_balance": nama_service.get_balance,
     "ag_nama_get_capacity_history": nama_service.get_history,
     "ag_nama_get_student": nama_service.get_student,
+    "ag_nama_get_student_history": nama_service.get_student_history,
     "ag_get_assessment_price_catalog": other_gateway.get_assessment_price_catalog,
     "ag_get_purchase_order": purchase_gateway.get_purchase_order_action,
     "ag_quote_assessment_price": other_gateway.quote_assessment_price,

@@ -266,14 +266,17 @@ class AGReportScheduler:
             self._log_error(user_id, "AG", str(e))
             raise
 
-    def _validate_quiz_data(self, user_id: str, report_kind: str):
-        """Resolve and validate the runtime recorded on completed attempts."""
+    def _validate_quiz_data(self, user_id: str, report_kind: str, storage_kind: str | None = None):
+        """Resolve and validate the runtime recorded on completed attempts.
+
+        ``storage_kind`` selects a later NAMA attempt's questionnaires (PSY_X@n).
+        """
         try:
             with session_scope() as session:
                 attempt_versions = list_completed_attempt_versions(
                     session=session,
                     user_id=user_id,
-                    report_kind=report_kind,
+                    report_kind=storage_kind or report_kind,
                 )
 
             return resolve_attempt_runtime(
@@ -1163,6 +1166,107 @@ class AGReportScheduler:
                 self._log_error(user_id, "SCL", str(e))
                 raise
 
+    def process_queue_item(self, queue_item) -> None:
+        """Generate the reports of one queued job (JSON payload, or a legacy plain user id)."""
+        attempt_id = None
+        try:
+            payload = json.loads(queue_item)
+            user_id = str(payload.get("user_id"))
+            kind = (payload.get("kind") or "AG").upper()
+            attempt_id = payload.get("attempt_id")
+        except Exception:
+            # Legacy format: queue_item is just user_id, assume AG
+            user_id = str(queue_item)
+            kind = "AG"
+
+        logging.info(f"Processing user ID: {user_id} with kind: {kind}")
+
+        runtime_provider, attempt = self._runtime_for_job(user_id, kind, attempt_id)
+        try:
+            runtime_provider.generate_report(self, user_id)
+        except Exception:
+            self._set_attempt_report_status(attempt, "failed")
+            raise
+        self._finish_core_attempt(user_id, kind, attempt)
+
+    def _runtime_for_job(self, user_id: str, kind: str, attempt_id=None):
+        """Runtime for a queued job, bound to its NAMA attempt when NAMA is on.
+
+        A payload without ``attempt_id`` is attempt 1 (the plain package key), so jobs queued
+        before NAMA keep working and can never touch a later attempt.
+        """
+        import config as app_config
+
+        attempt = None
+        if app_config.NAMA_ENABLED:
+            from helper import nama_attempts
+
+            with session_scope() as session:
+                if attempt_id is not None:
+                    attempt = nama_attempts.job_attempt(session, user_id, kind, attempt_id)
+                else:
+                    attempt = nama_attempts.legacy_job_attempt(session, user_id, kind)
+                if attempt is not None:
+                    nama_attempts.set_report_status(session, attempt.id, "generating")
+            runtime_provider = self._validate_quiz_data(
+                user_id, kind, storage_kind=attempt.storage_kind if attempt is not None else None
+            )
+            return nama_attempts.bind_runtime(runtime_provider, attempt), attempt
+        return self._validate_quiz_data(user_id, kind), None
+
+    def _finish_core_attempt(self, user_id: str, kind: str, attempt) -> None:
+        """AG/SCL handlers report through redis_logs; mirror the outcome on the attempt."""
+        if attempt is None or kind not in {"AG", "SCL"}:
+            return
+        from helper.db.sqlalchemy.queries.report_downloads import get_latest_report_queue_status
+
+        with session_scope() as session:
+            latest = get_latest_report_queue_status(session=session, user_id=int(user_id), kind=kind)
+        self._set_attempt_report_status(attempt, "ready" if latest and latest.get("status") == 2 else "failed")
+
+    _last_requeue = 0.0
+
+    def _requeue_pending_reports(self) -> None:
+        """At most once a minute: publish NAMA report jobs a crash or Redis outage left pending."""
+        import config as app_config
+
+        if not app_config.NAMA_ENABLED or time.time() - self._last_requeue < 60:
+            return
+        self._last_requeue = time.time()
+        try:
+            from helper import nama_attempts
+
+            requeued = nama_attempts.requeue_pending(session_scope, lambda: self.redis)
+            if requeued:
+                logging.info("Requeued %s pending NAMA report jobs", requeued)
+        except Exception:
+            logging.exception("Requeueing pending NAMA report jobs failed")
+
+    @staticmethod
+    def _set_attempt_report_status(attempt, status: str) -> None:
+        if attempt is None:
+            return
+        from helper import nama_attempts
+
+        with session_scope() as session:
+            nama_attempts.set_report_status(session, attempt.id, status)
+
+    @staticmethod
+    def _psy_history(attempt, metadata, history_attempts, psy_attempt):
+        """Earlier results shown in a PSY report: never a later attempt's."""
+        if attempt is None or attempt.attempt_no == 1:
+            return tuple(history_attempts(metadata))
+        from helper import nama_attempts
+        from helper.psy_reports.history import MAX_HISTORY
+
+        with session_scope() as session:
+            earlier = nama_attempts.earlier_results(session, attempt)
+        items = []
+        for result in earlier:
+            items.extend(history_attempts({"history": result["legacy_history"]}))
+            items.append(psy_attempt(raw=result["labels"], date=result["date"], answers=result["answers"]))
+        return tuple(items[-MAX_HISTORY:])
+
     def _handle_psy_labels(self, user_id: str, runtime_provider=None) -> None:
         """Compute and persist PSY labels, then render the package reports if it has any."""
         from helper.quiz import answer_store
@@ -1180,6 +1284,10 @@ class AGReportScheduler:
         if runtime_provider is None:
             raise ValueError("PSY runtime provider is required")
         report_kind = runtime_provider.package_name
+        # NAMA: the attempt this job belongs to. Its answers, labels and report folder use
+        # its own key; attempt 1 (and every pre-NAMA job) uses the plain package name.
+        attempt = getattr(runtime_provider, "attempt", None)
+        attempt_kind = attempt.storage_kind if attempt is not None else report_kind
         with contextlib.ExitStack() as job_stack:
             try:
                 with session_scope() as session:
@@ -1192,13 +1300,13 @@ class AGReportScheduler:
                     )
 
                 labels, missing_questions = runtime_provider.score_user(int(user_id))
-                answers = answer_store.get_answers_for_user_kind(int(user_id), report_kind)
+                answers = answer_store.get_answers_for_user_kind(int(user_id), attempt_kind)
                 with session_scope() as session:
-                    previous = get_quiz_labels(session=session, user_id=user_id, quiz_kind=report_kind)
+                    previous = get_quiz_labels(session=session, user_id=user_id, quiz_kind=attempt_kind)
                     finished = [
-                        attempt["edited_time"]
-                        for attempt in list_attempts_for_user_kind(session, int(user_id), report_kind)
-                        if int(attempt.get("state") or 0) == 2 and attempt.get("edited_time")
+                        quiz["edited_time"]
+                        for quiz in list_attempts_for_user_kind(session, int(user_id), attempt_kind)
+                        if int(quiz.get("state") or 0) == 2 and quiz.get("edited_time")
                     ]
                     attempt_marker = max(finished) if finished else None
                     metadata = build_history_metadata(
@@ -1211,7 +1319,7 @@ class AGReportScheduler:
                     upsert_quiz_labels(
                         session=session,
                         user_id=user_id,
-                        quiz_kind=report_kind,
+                        quiz_kind=attempt_kind,
                         labels=labels,
                         metadata=metadata,
                         definition_version=runtime_provider.definition_versions[0],
@@ -1226,6 +1334,7 @@ class AGReportScheduler:
                     )
 
                 if not has_reports(report_kind):
+                    self._set_attempt_report_status(attempt, "ready")
                     return
 
                 student, student_name, phone, institute_name, consultant_name, _ = self._get_student_info(user_id)
@@ -1240,9 +1349,9 @@ class AGReportScheduler:
                         date=attempt_marker,
                         answers=answers,
                     ),
-                    history=tuple(history_attempts(metadata)),
+                    history=self._psy_history(attempt, metadata, history_attempts, PsyAttempt),
                 )
-                job = job_stack.enter_context(report_job(phone, report_kind))
+                job = job_stack.enter_context(report_job(phone, attempt_kind))
                 render_psy_reports(context, job.staging)
                 publish_report_set(job, REPORT_FILES[report_kind].values())
                 with session_scope() as session:
@@ -1253,7 +1362,9 @@ class AGReportScheduler:
                         result="PSY reports generated successfully",
                         status=2,
                     )
+                self._set_attempt_report_status(attempt, "ready")
             except Exception as exc:
+                self._set_attempt_report_status(attempt, "failed")
                 logging.exception(
                     "Failed to compute PSY labels for user %s and package %s: %s",
                     user_id,
@@ -1465,32 +1576,18 @@ class AGReportScheduler:
 
         try:
             while True:
+                self._requeue_pending_reports()
                 queue_item = self.redis.lpop(REDIS_QUEUE_NAME)
                 if queue_item is None:
                     logging.debug("No users in queue, sleeping...")
                     time.sleep(10)
                     continue
 
-                # Support both legacy plain user_id and new JSON payloads
                 try:
-                    try:
-                        payload = json.loads(queue_item)
-                        user_id = str(payload.get("user_id"))
-                        kind = (payload.get("kind") or "AG").upper()
-                    except Exception:
-                        # Legacy format: queue_item is just user_id, assume AG
-                        user_id = str(queue_item)
-                        kind = "AG"
-
-                    logging.info(f"Processing user ID: {user_id} with kind: {kind}")
-
-                    runtime_provider = self._validate_quiz_data(user_id, kind)
-                    runtime_provider.generate_report(self, user_id)
-
+                    self.process_queue_item(queue_item)
                     time.sleep(10)
-
                 except Exception as e:
-                    logging.exception(f"Error processing user {user_id}: {str(e)}")
+                    logging.exception(f"Error processing queue item {queue_item!r}: {str(e)}")
                     continue
 
         except KeyboardInterrupt:

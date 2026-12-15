@@ -39,6 +39,8 @@ def _ok(method_type: str, data: Any, message: str = "") -> dict:
 def _guarded(method_type: str, work: Callable[[], Any], message: str = "") -> dict:
     if not config.NAMA_ENABLED:
         return _error(method_type, nama.NamaError("disabled"))
+    if not _schema_ready():
+        return _error(method_type, nama.NamaError("schema_missing"))
     try:
         return _ok(method_type, work(), message)
     except nama.NamaError as exc:
@@ -46,6 +48,13 @@ def _guarded(method_type: str, work: Callable[[], Any], message: str = "") -> di
     except OperationalError:
         logger.exception("NAMA operation hit a lock or connection error")
         return _error(method_type, nama.NamaError("busy"))
+
+
+def _schema_ready() -> bool:
+    from helper import nama_attempts
+    from helper.db.sqlalchemy import session as db_session
+
+    return nama_attempts.schema_ready(db_session.get_engine())
 
 
 def run_idempotent(
@@ -282,5 +291,83 @@ def student_get_entitlements(request_data: dict, user_info: dict) -> dict:
             raise nama.NamaError("forbidden")
         with session_scope() as session:
             return nama.student_view(session, int(user_info["user_id"]))
+
+    return _guarded("SELECT", work)
+
+
+# --------------------------------------------------------------------------- attempts and history
+
+
+def _report_file_exists(phone: str):
+    from helper.report_output import resolve_report_file
+
+    return lambda storage_kind, file_name, _phone: resolve_report_file(phone, storage_kind, file_name) is not None
+
+
+def student_start_attempt(request_data: dict, user_info: dict) -> dict:
+    """Resume the student's unfinished attempt of a package, or start the next one."""
+
+    def work():
+        from helper import nama_attempts
+
+        if user_info.get("role") != "stu":
+            raise nama.NamaError("forbidden")
+        for _ in range(3):
+            try:
+                with session_scope() as session:
+                    return nama_attempts.start_attempt(
+                        session, int(user_info["user_id"]), request_data.get("package")
+                    )
+            except IntegrityError:
+                # A concurrent start created the attempt first; its reservation was rolled
+                # back with this transaction, so the next try resumes that attempt.
+                continue
+        raise nama.NamaError("busy")
+
+    return _guarded("INSERT", work)
+
+
+def student_get_history(request_data: dict, user_info: dict) -> dict:
+    """The student's attempts per package; report files only where their report flag is on."""
+
+    def work():
+        from helper import nama_attempts
+
+        if user_info.get("role") != "stu":
+            raise nama.NamaError("forbidden")
+        phone = str(user_info.get("phone") or "")
+        with session_scope() as session:
+            return nama_attempts.history(
+                session,
+                int(user_info["user_id"]),
+                package_name=request_data.get("package"),
+                phone=phone,
+                include_reports=True,
+                file_exists=_report_file_exists(phone),
+                student_api=True,
+            )
+
+    return _guarded("SELECT", work)
+
+
+def get_student_history(request_data: dict, user_info: dict) -> dict:
+    """An authorised manager's view of a student's attempts and reports (any report flag)."""
+
+    def work():
+        from helper import nama_attempts
+        from helper.db.sqlalchemy.models import User
+
+        with session_scope() as session:
+            student = nama.authorize_manager(session, _user(user_info), request_data.get("stu_id"))
+            phone = str(session.get(User, student.user_id).phone or "")
+            return nama_attempts.history(
+                session,
+                student.user_id,
+                package_name=request_data.get("package"),
+                phone=phone,
+                include_reports=True,
+                file_exists=_report_file_exists(phone),
+                student_api=False,
+            )
 
     return _guarded("SELECT", work)

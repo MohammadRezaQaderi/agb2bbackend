@@ -4,6 +4,7 @@ import re
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+import config
 import helper.auth_context as auth_context
 import helper.file_helper as file_helper
 from helper.ag_report_plan import REPORT2_OTHER
@@ -23,6 +24,7 @@ PRIVATE_HEADERS = {
     "Pragma": "no-cache",
     "X-Content-Type-Options": "nosniff",
 }
+_ATTEMPT_STATUS = {"pending": "queued", "queued": "queued", "generating": "generating"}
 PHONE_PATTERN = re.compile(r"[0-9]{1,20}")  # digits only: no separators, dots or traversal
 MANAGEMENT_ROLES = {"ins", "sch", "con", "ocon"}
 
@@ -63,7 +65,7 @@ async def _credentials(request: Request) -> dict:
     if not isinstance(body, dict):
         return {}
     data = body.get("request_data") if isinstance(body.get("request_data"), dict) else body
-    return {"token": data.get("token"), "user_id": data.get("user_id")}
+    return {"token": data.get("token"), "user_id": data.get("user_id"), "attempt_no": data.get("attempt_no")}
 
 
 def _may_download(user_info: dict, phone: str, student_api: bool) -> bool:
@@ -87,9 +89,13 @@ async def _get_report_pdf(
     report_filename: str,
     log_endpoint: str,
     log_func_name: str,
+    attempt_aware: bool = False,
 ):
     try:
-        authenticated, _, user_info = await auth_context.authorizer(request_data=await _credentials(request))
+        credentials = await _credentials(request)
+        authenticated, _, user_info = await auth_context.authorizer(
+            request_data={"token": credentials.get("token"), "user_id": credentials.get("user_id")}
+        )
         if not authenticated:
             return _report_error(401, "نشست شما به پایان رسیده لطفا یکبار خروج کرده و سپس ورود شوید.")
         student_api = request.url.path.startswith("/ags_api/")
@@ -111,6 +117,22 @@ async def _get_report_pdf(
             )
 
         status = report_status["status"]
+        storage_kind = kind
+        if attempt_aware and config.NAMA_ENABLED and status not in ("student_not_found", "access_denied"):
+            # The attempt is resolved on the server from the authorised student; the client's
+            # number only selects among that student's own completed attempts.
+            from helper import nama, nama_attempts
+
+            try:
+                with session_scope() as session:
+                    attempt = nama_attempts.download_attempt(
+                        session, report_status["user_id"], kind, credentials.get("attempt_no")
+                    )
+                    if attempt is not None:
+                        storage_kind = attempt.storage_kind
+                        status = _ATTEMPT_STATUS.get(attempt.report_status, "ready")
+            except nama.NamaError:
+                return _report_error(404, "نوبت آزمون موردنظر یافت نشد.")
         if status == "student_not_found":
             return _report_error(404, "دانش‌آموزی با این شماره تلفن یافت نشد.")
         if status == "access_denied":
@@ -129,7 +151,7 @@ async def _get_report_pdf(
 
         # The published set of this report kind, or the historical flat copy, opened
         # outside any publication so the bytes always belong to one complete set.
-        opened = open_report_file(phone, kind, report_filename)
+        opened = open_report_file(phone, storage_kind, report_filename)
         if opened is not None:
             return _pdf_response(opened[0], report_filename)
         if os.path.isdir(folder_check):
@@ -269,4 +291,5 @@ async def get_psy_pdf(request: Request, phone: str, kind: str, report: str):
         report_filename,
         "ag_api/get_psy_pdf",
         "get_psy_pdf",
+        attempt_aware=True,
     )

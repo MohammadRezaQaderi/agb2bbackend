@@ -125,8 +125,48 @@ TABLES = {
                 CHECK ([attempts_allowed] >= 0 AND [attempts_used] >= 0 AND [attempts_used] <= [attempts_allowed])
         )
     """,
+    "nama_package_attempt": """
+        CREATE TABLE {schema}.[nama_package_attempt] (
+            [id] INT IDENTITY(1, 1) PRIMARY KEY,
+            [stu_user_id] INT NOT NULL,
+            [package_name] NVARCHAR(50) NOT NULL,
+            [attempt_no] INT NOT NULL,
+            [storage_kind] VARCHAR(25) NOT NULL,
+            [entitlement_id] INT NOT NULL,
+            [origin] VARCHAR(20) NOT NULL DEFAULT 'nama',
+            [state] VARCHAR(12) NOT NULL DEFAULT 'in_progress',
+            [started_at] DATETIME NULL,
+            [completed_at] DATETIME NULL,
+            [report_status] VARCHAR(12) NOT NULL DEFAULT 'none',
+            [report_requested_at] DATETIME NULL,
+            [report_enqueued_at] DATETIME NULL,
+            [report_updated_at] DATETIME NULL,
+            [created_time] DATETIME NULL DEFAULT GETDATE(),
+            [edited_time] DATETIME NULL DEFAULT GETDATE(),
+            CONSTRAINT [uq_nama_package_attempt_no] UNIQUE ([stu_user_id], [package_name], [attempt_no]),
+            CONSTRAINT [uq_nama_package_attempt_storage] UNIQUE ([stu_user_id], [storage_kind]),
+            CONSTRAINT [fk_nama_package_attempt_student] FOREIGN KEY ([stu_user_id]) REFERENCES {schema}.[stu]([user_id]),
+            CONSTRAINT [fk_nama_package_attempt_entitlement]
+                FOREIGN KEY ([entitlement_id]) REFERENCES {schema}.[nama_entitlement]([id]),
+            CONSTRAINT [ck_nama_package_attempt_no] CHECK ([attempt_no] >= 1),
+            CONSTRAINT [ck_nama_package_attempt_state] CHECK ([state] IN ('in_progress', 'completed')),
+            CONSTRAINT [ck_nama_package_attempt_report]
+                CHECK ([report_status] IN ('none', 'pending', 'queued', 'generating', 'ready', 'failed'))
+        );
+        CREATE UNIQUE INDEX [uq_nama_package_attempt_open]
+            ON {schema}.[nama_package_attempt] ([stu_user_id], [package_name])
+            WHERE [state] = 'in_progress'
+    """,
 }
-TABLE_ORDER = ("nama_account_policy", "nama_legacy_credit", "nama_request", "nama_assignment", "nama_entitlement")
+TABLE_ORDER = (
+    "nama_account_policy",
+    "nama_legacy_credit",
+    "nama_request",
+    "nama_assignment",
+    "nama_entitlement",
+    "nama_package_attempt",
+)
+REQUIRED_TABLES = frozenset(TABLE_ORDER)
 
 
 def table_exists(cursor, table_name: str) -> bool:
@@ -171,9 +211,32 @@ def migration_nama_default_policies(conn, cursor, dry_run: bool) -> None:
     conn.commit()
 
 
+def migration_widen_redis_log_kind(conn, cursor, dry_run: bool) -> None:
+    """redis_logs.kind NVARCHAR(20) is shorter than PSY_COPING_STRATEGIES (21); widen it."""
+    schema = get_table_schema(cursor, "redis_logs")
+    cursor.execute(
+        "SELECT CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'redis_logs' AND COLUMN_NAME = 'kind'",
+        schema,
+    )
+    row = cursor.fetchone()
+    if row is not None and row[0] is not None and (row[0] == -1 or row[0] >= 50):
+        print("SKIP: redis_logs.kind is already wide enough")
+        return
+    sql = f"ALTER TABLE {quote_identifier(schema)}.[redis_logs] ALTER COLUMN [kind] NVARCHAR(50) NULL"
+    if dry_run:
+        print(f"DRY RUN: {sql}")
+        return
+    cursor.execute(sql)
+    conn.commit()
+    print("APPLIED: widened redis_logs.kind to NVARCHAR(50)")
+
+
 NAMA_MIGRATIONS: tuple[Migration, ...] = (
     Migration("2027_01_10_create_nama_tables", migration_nama_tables),
     Migration("2027_01_10_seed_nama_default_policies", migration_nama_default_policies),
+    Migration("2027_01_20_create_nama_package_attempts", migration_nama_tables),
+    Migration("2027_01_20_widen_redis_log_kind", migration_widen_redis_log_kind),
 )
 
 

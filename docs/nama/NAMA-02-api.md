@@ -160,3 +160,5 @@ They don't prove SQL Server locking. On an isolated SQL Server test database
 5. **Deadlocks:** watch `sys.dm_tran_locks` and the deadlock graph (extended events). The
    lock order is policy → capacity/credit → student rows, so no cycle is expected.
 6. **Reconciliation:** run `nama.ledger_totals` against `capacity_package` for every account.
+
+NAMA-03 adds steps 7–13 for package attempts: see `docs/nama/NAMA-03-attempts.md` §7.

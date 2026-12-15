@@ -405,7 +405,9 @@ def select_stu_quiz_table_info(request_data, info):
 
         # Use quiz_kind column (per-pack quizzes start from id 1)
         # Support legacy rows where quiz_kind might be NULL.
-        all_attempts = answer_store.get_attempts(info["user_id"], kind)
+        # Under NAMA the questionnaires of the selected (or current) attempt are shown.
+        storage_kind = _nama_storage_kind(info["user_id"], kind, request_data.get("attempt_id"))
+        all_attempts = answer_store.get_attempts(info["user_id"], storage_kind)
         student_quiz_info = []
 
         def _build_quiz_item(q, status=0, can_start=0):
@@ -467,7 +469,8 @@ def select_stu_quiz_info(request_data, info):
         if not has_access:
             return None, None, "شما به این محصول دسترسی ندارید."
         # Limit answers to this user and this quiz kind (support legacy NULL quiz_kind)
-        all_attempts = answer_store.get_attempts(info["user_id"], quiz_kind)
+        storage_kind = _nama_storage_kind(info["user_id"], quiz_kind, request_data.get("attempt_id"))
+        all_attempts = answer_store.get_attempts(info["user_id"], storage_kind)
 
         with session_scope() as session:
             res_quiz_setting = get_quiz_setting(
@@ -569,8 +572,43 @@ def _enqueue_result_generation(user_id, phone, kind: str):
         )
 
 
+def _nama_storage_kind(user_id, kind, attempt_id=None):
+    """Key of the attempt a quiz page reads: the package itself before NAMA."""
+    if not config.NAMA_ENABLED:
+        return kind
+    from helper import nama_attempts
+
+    with session_scope() as session:
+        attempt = nama_attempts.attempt_for_read(session, int(user_id), str(kind).upper(), attempt_id)
+        return attempt.storage_kind if attempt is not None else kind
+
+
+def _nama_submit_quiz_answer(request_data, info):
+    """NAMA answer path: bound to one package attempt; completion queues its report once."""
+    from sqlalchemy.exc import IntegrityError
+
+    from helper import nama_attempts
+
+    try:
+        with session_scope() as session:
+            result = nama_attempts.submit_answer(session, info, request_data)
+    except nama.NamaError as exc:
+        return None, None, exc.message
+    except IntegrityError:
+        # A concurrent request created the same attempt or answer row; the client retries.
+        return None, None, nama.MESSAGES["busy"]
+    message = "آزمون شما به علت اتمام زمان به پایان رسید." if result["timed_out"] else ""
+    if result["completed_now"]:
+        # After commit; if Redis is down the attempt stays 'pending' and the scheduler requeues it.
+        nama_attempts.enqueue_report(result["attempt_id"], session_scope)
+        message = "کارنامه شما در حال تولید است ، لطفا کمی صبور باشید."
+    return get_tracking_code(), None, message
+
+
 def submit_quiz_answer(request_data, info):
     try:
+        if config.NAMA_ENABLED:
+            return _nama_submit_quiz_answer(request_data, info)
         token = get_tracking_code()
         # example request_data ==> {"quiz_id": 1, "quiz_kind": "AG", "user_id": 5,
         # "question_Answer": [5, null], "question_Number": 1, "last_question_id": 61,

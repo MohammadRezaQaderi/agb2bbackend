@@ -33,6 +33,11 @@ Read-only pass. No source, database, Redis or template changes were made.
 
 §17 is closed except the abandoned-attempt rule (§17.6), which NAMA-03 decides.
 
+> **NAMA-03 (implemented):** attempts are one row each in `nama_package_attempt`; attempt 1
+> keeps the plain package key and folder, attempt n ≥ 2 uses `PKG@n` and
+> `psy/PKG/attempt-<n>/`, so no existing table changes shape (instead of the `attempt_no`
+> columns proposed in §7 and §12). No reset. See `docs/nama/NAMA-03-attempts.md`.
+
 ## 1. Git state
 
 | Repository | Branch | HEAD | vs origin/develop | Worktree |

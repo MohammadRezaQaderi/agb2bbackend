@@ -592,7 +592,7 @@ class RedisLog(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    kind: Mapped[str | None] = mapped_column(Unicode(20), nullable=True)
+    kind: Mapped[str | None] = mapped_column(Unicode(50), nullable=True)  # widened by the NAMA migration
     result: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     phone: Mapped[str | None] = mapped_column(Unicode(12), nullable=True)
@@ -744,6 +744,50 @@ class NamaEntitlement(Base, TimestampMixin):
     origin: Mapped[str] = mapped_column(String(20), nullable=False, default="allocation")
 
 
+
+class NamaPackageAttempt(Base, TimestampMixin):
+    """One pass through every questionnaire of a package; owns the attempt identity.
+
+    ``storage_kind`` is the key used in the existing quiz/label tables (see
+    helper/quiz/attempt_kind.py). Report generation state is separate from completion.
+    """
+
+    __tablename__ = "nama_package_attempt"
+    __table_args__ = (
+        UniqueConstraint("stu_user_id", "package_name", "attempt_no", name="uq_nama_package_attempt_no"),
+        UniqueConstraint("stu_user_id", "storage_kind", name="uq_nama_package_attempt_storage"),
+        Index(
+            "uq_nama_package_attempt_open",
+            "stu_user_id",
+            "package_name",
+            unique=True,
+            mssql_where=text("state = 'in_progress'"),
+            sqlite_where=text("state = 'in_progress'"),
+        ),
+        CheckConstraint("attempt_no >= 1", name="ck_nama_package_attempt_no"),
+        CheckConstraint("state IN ('in_progress', 'completed')", name="ck_nama_package_attempt_state"),
+        CheckConstraint(
+            "report_status IN ('none', 'pending', 'queued', 'generating', 'ready', 'failed')",
+            name="ck_nama_package_attempt_report",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
+    package_name: Mapped[str] = mapped_column(Unicode(50), nullable=False)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_kind: Mapped[str] = mapped_column(String(25), nullable=False)
+    entitlement_id: Mapped[int] = mapped_column(ForeignKey("nama_entitlement.id"), nullable=False)
+    origin: Mapped[str] = mapped_column(String(20), nullable=False, default="nama")
+    state: Mapped[str] = mapped_column(String(12), nullable=False, default="in_progress")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    report_status: Mapped[str] = mapped_column(String(12), nullable=False, default="none")
+    report_requested_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    report_enqueued_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    report_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 __all__ = [
     "Admin",
     "AdminLog",
@@ -766,6 +810,7 @@ __all__ = [
     "NamaAssignment",
     "NamaEntitlement",
     "NamaLegacyCredit",
+    "NamaPackageAttempt",
     "NamaRequest",
     "OtpLog",
     "Product",

@@ -27,11 +27,12 @@ def create_provider_factories():
     return tuple(partial(create_provider, package_name) for package_name in PACKAGE_NAMES)
 
 
-def _score_user(package_name: str, user_id: int):
+def _score_user(package_name: str, user_id: int, storage_kind: str | None = None):
+    """Score one attempt; ``storage_kind`` selects a later attempt's answers (PSY_X@n)."""
     from helper.quiz import answer_store
     from quiz_packages.psy.scoring import score_answers
 
-    answers = answer_store.get_answers_for_user_kind(user_id, package_name)
+    answers = answer_store.get_answers_for_user_kind(user_id, storage_kind or package_name)
     return score_answers(package_name, answers)
 
 

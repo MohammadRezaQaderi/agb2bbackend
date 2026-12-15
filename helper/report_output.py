@@ -5,6 +5,7 @@ Final PDFs are grouped per report kind below the student's phone folder:
     Reports/<phone>/ag/            AG: Report1.pdf, Report2.pdf (+ Report2Other.pdf)
     Reports/<phone>/scl/           SCL: Report3.pdf ... Report6.pdf
     Reports/<phone>/psy/<PACKAGE>/ one folder per PSY package, its own PDFs
+    Reports/<phone>/psy/<PACKAGE>/attempt-<n>/  PSY attempt n >= 2 (kind "PSY_X@n")
 
 Reports generated before this layout stay in the flat ``Reports/<phone>/``
 folder; they are never moved, deleted or regenerated, and remain downloadable.
@@ -37,6 +38,7 @@ import config
 import helper.file_helper as file_helper
 
 _PSY_PACKAGE = re.compile(r"PSY_[A-Z0-9]+(?:_[A-Z0-9]+)*")
+_PSY_ATTEMPT = re.compile(r"(PSY_[A-Z0-9]+(?:_[A-Z0-9]+)*)@([2-9]|[1-9][0-9])")
 _CORE_KINDS = {"AG": "ag", "SCL": "scl"}
 _JOBS = ".jobs"
 _LOCKS = ".locks"
@@ -54,6 +56,11 @@ def report_scope(kind: str) -> tuple[str, ...]:
         return (_CORE_KINDS[kind],)
     if _PSY_PACKAGE.fullmatch(kind):
         return ("psy", kind)
+    attempt = _PSY_ATTEMPT.fullmatch(kind)
+    if attempt:
+        # A later attempt lives inside its package folder; publishing attempt 1 only
+        # replaces files there, so these sub-folders are never touched by it.
+        return ("psy", attempt[1], f"attempt-{attempt[2]}")
     raise file_helper.FileValidationError(f"Unknown report kind: {kind!r}")
 
 
@@ -81,6 +88,8 @@ def resolve_report_file(phone: str, kind: str, file_name: str) -> Path | None:
         return None
     if _has_published_set(folder):
         candidate = folder / name
+    elif "@" in str(kind):
+        return None  # later attempts never fall back to the historical flat folder
     else:
         candidate = Path(file_helper.safe_storage_path(str(phone_directory(phone)), name))
     return candidate if candidate.is_file() else None
