@@ -16,7 +16,16 @@ from sqlalchemy import select, true
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from helper.assessment_pricing import PRICE_CURRENCY, PRICE_SCHEDULE_VERSION, PURCHASER_ROLES, quote_purchase_cart
+import config
+from helper.assessment_pricing import (
+    NAMA_PRICE_SOURCE,
+    NAMA_PRODUCT,
+    PRICE_CURRENCY,
+    PRICE_SCHEDULE_VERSION,
+    PURCHASER_ROLES,
+    nama_price_schedule_version,
+    quote_purchase_cart,
+)
 from helper.db.sqlalchemy.models import (
     CapacityAllocation,
     CapacityLog,
@@ -171,10 +180,7 @@ def create_purchase_order(
     ).scalar_one_or_none()
     if type(purchaser_profile_id) is not int or purchaser_profile_id <= 0:
         raise ValueError("پروفایل خریدار یافت نشد.")
-    line_versions = {
-        PRICE_SCHEDULE_VERSION if line["price_source"] == "assessment_price_schedule" else "legacy-package-catalog"
-        for line in quote["items"]
-    }
+    line_versions = {_line_schedule_version(line) for line in quote["items"]}
     order = PurchaseOrder(
         order_id=str(uuid4()),
         purchaser_user_id=user_id,
@@ -204,11 +210,7 @@ def create_purchase_order(
                 line_total_toman=line["line_total_toman"],
                 currency=line["currency"],
                 price_source=line["price_source"],
-                price_schedule_version=(
-                    PRICE_SCHEDULE_VERSION
-                    if line["price_source"] == "assessment_price_schedule"
-                    else "legacy-package-catalog"
-                ),
+                price_schedule_version=_line_schedule_version(line),
                 created_time=timestamp,
                 edited_time=timestamp,
             )
@@ -279,6 +281,27 @@ def list_purchase_orders(
     )
 
 
+def _line_schedule_version(line: Mapping[str, Any]) -> str:
+    if line["price_source"] == "assessment_price_schedule":
+        return PRICE_SCHEDULE_VERSION
+    if line["price_source"] == NAMA_PRICE_SOURCE:
+        return nama_price_schedule_version()
+    return "legacy-package-catalog"
+
+
+def _require_current_products(session: Session, order_id: str) -> None:
+    """Products closed at the NAMA cutover can't be paid for or allocated, and NAMA
+    can't be sold before it. Guards payment start and every (replayed) callback."""
+    products = set(
+        session.execute(select(PurchaseOrderItem.product_id).where(PurchaseOrderItem.order_id == order_id)).scalars()
+    )
+    if config.NAMA_ENABLED:
+        if products - {NAMA_PRODUCT}:
+            raise OrderConflictError("این سفارش مربوط به بسته‌های قبلی است و پس از راه‌اندازی نما قابل پرداخت نیست.")
+    elif NAMA_PRODUCT in products:
+        raise OrderConflictError("نما پیش از راه‌اندازی قابل خرید نیست.")
+
+
 def create_payment_attempt(
     session: Session,
     order_id: str,
@@ -294,6 +317,7 @@ def create_payment_attempt(
         or user_info.get("role") not in PURCHASER_ROLES
     ):
         raise PermissionError("به این سفارش دسترسی ندارید.")
+    _require_current_products(session, order.order_id)
     timestamp = now or _utc_now()
     if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 100:
         raise ValueError("کلید تکرارپذیری پرداخت معتبر نیست.")
@@ -579,6 +603,7 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
         raise OrderConflictError("سفارش پرداخت‌شده فاقد ثبت تخصیص معتبر است.")
     if order.state != OrderState.PENDING.value:
         raise OrderConflictError("وضعیت سفارش برای نهایی‌سازی پرداخت معتبر نیست.")
+    _require_current_products(session, order.order_id)
     if (
         attempt.state not in {"created", "initialized"}
         or payment.amount_toman != order.total_amount_toman
@@ -628,6 +653,11 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
         ).scalar_one_or_none()
         if existing_allocation is not None:
             raise OrderConflictError("برای یکی از اقلام سفارش قبلاً ظرفیت تخصیص یافته است.")
+        if line.product_id == NAMA_PRODUCT:
+            # The ordinary NAMA row hangs off the account's capacity parent (as admin charges do).
+            from helper import nama
+
+            nama.nama_row(session, order.purchaser_user_id, create=True)
         capacity_package = _locked_capacity(session, order.purchaser_user_id, line.product_id)
         if capacity_package is None:
             capacity_package = CapacityPackage(

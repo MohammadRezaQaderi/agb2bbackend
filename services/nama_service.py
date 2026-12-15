@@ -39,8 +39,9 @@ def _ok(method_type: str, data: Any, message: str = "") -> dict:
 def _guarded(method_type: str, work: Callable[[], Any], message: str = "") -> dict:
     if not config.NAMA_ENABLED:
         return _error(method_type, nama.NamaError("disabled"))
-    if not _schema_ready():
-        return _error(method_type, nama.NamaError("schema_missing"))
+    reason = _readiness()
+    if reason is not None:
+        return _error(method_type, nama.NamaError(reason))
     try:
         return _ok(method_type, work(), message)
     except nama.NamaError as exc:
@@ -50,11 +51,11 @@ def _guarded(method_type: str, work: Callable[[], Any], message: str = "") -> di
         return _error(method_type, nama.NamaError("busy"))
 
 
-def _schema_ready() -> bool:
+def _readiness() -> str | None:
     from helper import nama_attempts
     from helper.db.sqlalchemy import session as db_session
 
-    return nama_attempts.schema_ready(db_session.get_engine())
+    return nama_attempts.readiness(db_session.get_engine())
 
 
 def run_idempotent(

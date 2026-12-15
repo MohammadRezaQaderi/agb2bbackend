@@ -199,6 +199,10 @@ def report2_suitability(value: float) -> Tuple[str, str]:
 
 class AGReportScheduler:
     def __init__(self):
+        from helper import nama_attempts
+        from helper.db.sqlalchemy import session as db_session
+
+        nama_attempts.require_ready(db_session.get_engine)  # NAMA-04 cutover gate
         libreoffice_path = require_libreoffice()
         logging.info("Using LibreOffice executable: %s", libreoffice_path)
         self.redis = redis.Redis(

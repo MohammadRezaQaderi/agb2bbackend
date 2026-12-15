@@ -788,6 +788,33 @@ class NamaPackageAttempt(Base, TimestampMixin):
     report_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+
+class NamaConversionRun(Base, TimestampMixin):
+    """The one legacy AG/SCL -> NAMA conversion of this database (NAMA-04).
+
+    ``state = 'verified'`` is the readiness marker NAMA requires before it can run.
+    """
+
+    __tablename__ = "nama_conversion_run"
+    __table_args__ = (
+        UniqueConstraint("singleton", name="uq_nama_conversion_run_singleton"),
+        UniqueConstraint("run_key", name="uq_nama_conversion_run_key"),
+        CheckConstraint("singleton = 1", name="ck_nama_conversion_run_singleton"),
+        CheckConstraint("state IN ('applied', 'verified')", name="ck_nama_conversion_run_state"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    singleton: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    run_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_database: Mapped[str] = mapped_column(Unicode(128), nullable=False)
+    target_database: Mapped[str] = mapped_column(Unicode(128), nullable=False)
+    source_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(12), nullable=False)
+    summary_json: Mapped[str] = mapped_column(UnicodeText, nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 __all__ = [
     "Admin",
     "AdminLog",
@@ -811,6 +838,7 @@ __all__ = [
     "NamaEntitlement",
     "NamaLegacyCredit",
     "NamaPackageAttempt",
+    "NamaConversionRun",
     "NamaRequest",
     "OtpLog",
     "Product",

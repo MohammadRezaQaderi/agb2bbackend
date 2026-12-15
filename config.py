@@ -200,3 +200,18 @@ MELLAT_RETURN_URL = _env(
 # signup, access changes, purchases and the NAMA actions keep the legacy behaviour until
 # AG_NAMA_ENABLED is set to 1 on every API and scheduler process at the same time.
 NAMA_ENABLED = _env("AG_NAMA_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}
+
+
+def _nama_unit_price(raw: str) -> int | None:
+    """Toman per NAMA unit; anything but a positive whole number keeps checkout closed."""
+    raw = (raw or "").strip()
+    if not raw.isdigit():
+        return None
+    value = int(raw)
+    return value if 0 < value <= 2_000_000_000 else None
+
+
+# Paid NAMA checkout opens only when the owner sets a valid price. Admin charges and the
+# signup grant never need a price. No price is assumed anywhere.
+NAMA_UNIT_PRICE_TOMAN = _nama_unit_price(_env("AG_NAMA_UNIT_PRICE_TOMAN", ""))
+NAMA_MAX_PURCHASE_QUANTITY = 1000

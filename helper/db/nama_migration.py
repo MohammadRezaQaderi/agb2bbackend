@@ -157,6 +157,26 @@ TABLES = {
             ON {schema}.[nama_package_attempt] ([stu_user_id], [package_name])
             WHERE [state] = 'in_progress'
     """,
+    "nama_conversion_run": """
+        CREATE TABLE {schema}.[nama_conversion_run] (
+            [id] INT IDENTITY(1, 1) PRIMARY KEY,
+            [singleton] INT NOT NULL DEFAULT 1,
+            [run_key] VARCHAR(64) NOT NULL,
+            [source_database] NVARCHAR(128) NOT NULL,
+            [target_database] NVARCHAR(128) NOT NULL,
+            [source_fingerprint] VARCHAR(64) NOT NULL,
+            [state] VARCHAR(12) NOT NULL,
+            [summary_json] NVARCHAR(MAX) NOT NULL,
+            [applied_at] DATETIME NULL,
+            [verified_at] DATETIME NULL,
+            [created_time] DATETIME NULL DEFAULT GETDATE(),
+            [edited_time] DATETIME NULL DEFAULT GETDATE(),
+            CONSTRAINT [uq_nama_conversion_run_singleton] UNIQUE ([singleton]),
+            CONSTRAINT [uq_nama_conversion_run_key] UNIQUE ([run_key]),
+            CONSTRAINT [ck_nama_conversion_run_singleton] CHECK ([singleton] = 1),
+            CONSTRAINT [ck_nama_conversion_run_state] CHECK ([state] IN ('applied', 'verified'))
+        )
+    """,
 }
 TABLE_ORDER = (
     "nama_account_policy",
@@ -165,6 +185,7 @@ TABLE_ORDER = (
     "nama_assignment",
     "nama_entitlement",
     "nama_package_attempt",
+    "nama_conversion_run",
 )
 REQUIRED_TABLES = frozenset(TABLE_ORDER)
 
@@ -232,11 +253,36 @@ def migration_widen_redis_log_kind(conn, cursor, dry_run: bool) -> None:
     print("APPLIED: widened redis_logs.kind to NVARCHAR(50)")
 
 
+def migration_allow_nama_order_items(conn, cursor, dry_run: bool) -> None:
+    """purchase_order_item.category accepts NAMA; the audit triggers stay untouched."""
+    schema = quote_identifier(get_table_schema(cursor, "purchase_order_item"))
+    cursor.execute(
+        "SELECT definition FROM sys.check_constraints WHERE name = 'ck_purchase_order_item_category'"
+    )
+    row = cursor.fetchone()
+    if row is not None and "NAMA" in str(row[0]):
+        print("SKIP: purchase_order_item already accepts NAMA")
+        return
+    sql = (
+        f"ALTER TABLE {schema}.[purchase_order_item] DROP CONSTRAINT [ck_purchase_order_item_category]; "
+        f"ALTER TABLE {schema}.[purchase_order_item] WITH CHECK ADD CONSTRAINT [ck_purchase_order_item_category] "
+        "CHECK ([category] IN ('AG','SCL','PSY','NAMA'))"
+    )
+    if dry_run:
+        print(f"DRY RUN: {sql}")
+        return
+    cursor.execute(sql)
+    conn.commit()
+    print("APPLIED: purchase_order_item.category accepts NAMA")
+
+
 NAMA_MIGRATIONS: tuple[Migration, ...] = (
     Migration("2027_01_10_create_nama_tables", migration_nama_tables),
     Migration("2027_01_10_seed_nama_default_policies", migration_nama_default_policies),
     Migration("2027_01_20_create_nama_package_attempts", migration_nama_tables),
     Migration("2027_01_20_widen_redis_log_kind", migration_widen_redis_log_kind),
+    Migration("2027_02_01_create_nama_conversion_run", migration_nama_tables),
+    Migration("2027_02_01_allow_nama_purchase_items", migration_allow_nama_order_items),
 )
 
 

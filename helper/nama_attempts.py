@@ -67,6 +67,7 @@ nama.MESSAGES.update(
         "invalid_question": "این سؤال متعلق به این آزمون نیست.",
         "quiz_completed": "این پرسشنامه قبلاً به پایان رسیده و قابل تغییر نیست.",
         "quiz_order": "ابتدا باید پرسشنامه قبلی را به پایان برسانید.",
+        "not_converted": "انتقال داده‌های قبلی به نما هنوز تأیید نشده است؛ با پشتیبانی تماس بگیرید.",
     }
 )
 
@@ -89,6 +90,44 @@ def schema_ready(engine) -> bool:
     inspector = inspect(engine)
     _schema_ok = all(inspector.has_table(name) for name in REQUIRED_TABLES)
     return _schema_ok
+
+
+_ready = False
+
+
+def readiness(engine) -> str | None:
+    """None when NAMA may run here, else the blocking reason.
+
+    Ready means: every NAMA table exists **and** the legacy conversion of this database was
+    applied and verified (``nama_conversion_run.state = 'verified'``, NAMA-04). Schema alone
+    is not enough, so NAMA can't start on a half-migrated database.
+    """
+    global _ready
+    if _ready:
+        return None
+    if not schema_ready(engine):
+        return "schema_missing"
+    from sqlalchemy.orm import Session as OrmSession
+
+    from helper.db.sqlalchemy.models import NamaConversionRun
+
+    with OrmSession(engine) as session:
+        verified = session.execute(
+            select(NamaConversionRun.id).where(NamaConversionRun.state == "verified")
+        ).first()
+    if verified is None:
+        return "not_converted"
+    _ready = True
+    return None
+
+
+def require_ready(engine_factory) -> None:
+    """Startup gate for the API and the scheduler: refuse to run NAMA on an unready database."""
+    if not config.NAMA_ENABLED:
+        return
+    reason = readiness(engine_factory())
+    if reason is not None:
+        raise RuntimeError(f"AG_NAMA_ENABLED is set but this database is not NAMA-ready: {reason}")
 
 
 # --------------------------------------------------------------------------- definitions

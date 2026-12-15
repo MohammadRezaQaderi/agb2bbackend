@@ -24,6 +24,7 @@ from helper.db.sqlalchemy.models import (
     Consultant,
     Institute,
     NamaAssignment,
+    NamaConversionRun,
     NamaEntitlement,
     NamaLegacyCredit,
     NamaRequest,
@@ -93,6 +94,17 @@ def db(tmp_path, monkeypatch):
                 consultant_user_id=consultant,
             )
         )
+    # NAMA-04 readiness marker: these databases count as converted and verified.
+    session.add(
+        NamaConversionRun(
+            run_key="0" * 64,
+            source_database="AGB2B",
+            target_database="AGB2B_COPY",
+            source_fingerprint="0" * 64,
+            state="verified",
+            summary_json="{}",
+        )
+    )
     session.commit()
     session.close()
     return engine
