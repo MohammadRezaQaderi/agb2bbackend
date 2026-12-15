@@ -14,6 +14,7 @@ import services.accounts_gateway as accounts_gateway
 import services.admin.admin_gateway as admin_gateway
 import services.auth.auth_gateway as auth_gateway
 import services.management_gateway as management_gateway
+import services.nama_service as nama_service
 import services.other.other_gateway as other_gateway
 import services.purchase_gateway as purchase_gateway
 import services.quiz.quiz_gateway as quiz_gateway
@@ -97,6 +98,7 @@ STUDENT_SELECT_ACTIONS = {
     "ags_get_access_product": student_gateway.student_get_access_product,
     "ags_get_psy_catalog": student_gateway.student_get_psy_catalog,
     "ags_get_report_catalog": student_gateway.student_get_report_catalog,
+    "ags_nama_get_entitlements": nama_service.student_get_entitlements,
     "ags_get_quiz_table_info": student_gateway.student_get_quiz_table_info,
     "ags_get_quiz_info": student_gateway.student_get_quiz_info,
 }
@@ -127,6 +129,9 @@ MANAGEMENT_INSERT_ACTIONS = {
 MANAGEMENT_SELECT_ACTIONS = {
     "ag_get_dashboard": management_gateway.get_dashboard,
     "ag_get_capacity": management_gateway.get_capacity,
+    "ag_nama_get_balance": nama_service.get_balance,
+    "ag_nama_get_capacity_history": nama_service.get_history,
+    "ag_nama_get_student": nama_service.get_student,
     "ag_get_assessment_price_catalog": other_gateway.get_assessment_price_catalog,
     "ag_get_purchase_order": purchase_gateway.get_purchase_order_action,
     "ag_quote_assessment_price": other_gateway.quote_assessment_price,
@@ -157,6 +162,8 @@ MANAGEMENT_UPDATE_ACTIONS = {
     "ag_change_user_quiz_setting": management_gateway.change_user_quiz_setting,
     "ag_change_student_access": management_gateway.change_student_access,
     "ag_change_student_access_batch": management_gateway.change_student_access_batch,
+    "ag_nama_allocate": nama_service.allocate,
+    "ag_nama_set_student_permissions": nama_service.set_permissions,
     "ag_archive_student": management_gateway.archive_student,
     "ag_restore_student": management_gateway.restore_student,
 }
@@ -178,6 +185,11 @@ MANAGEMENT_SELECT_PRE_AUTH_ACTIONS = {
 
 ADMIN_ACTIONS = {
     "ag_change_capacity": admin_gateway.admin_change_capacity,
+    "ag_nama_charge": admin_gateway.admin_nama_charge,
+    "ag_nama_get_balance": admin_gateway.admin_nama_get_balance,
+    "ag_nama_get_policy": admin_gateway.admin_nama_get_policy,
+    "ag_nama_set_policy": admin_gateway.admin_nama_set_policy,
+    "ag_nama_get_capacity_history": admin_gateway.admin_nama_get_history,
     "ag_get_user_info": admin_gateway.admin_get_user_info,
     "ag_check_student_quiz_answer": admin_gateway.admin_check_student_quiz_answer,
 }

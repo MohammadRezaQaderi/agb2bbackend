@@ -195,3 +195,8 @@ MELLAT_RETURN_URL = _env(
     "",
     required_in_prod=MELLAT_ENABLED,
 )
+
+# NAMA unified product. Off until the coordinated cutover: the NAMA tables may exist, but
+# signup, access changes, purchases and the NAMA actions keep the legacy behaviour until
+# AG_NAMA_ENABLED is set to 1 on every API and scheduler process at the same time.
+NAMA_ENABLED = _env("AG_NAMA_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}

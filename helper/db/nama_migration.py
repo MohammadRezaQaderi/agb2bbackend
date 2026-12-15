@@ -1,0 +1,212 @@
+"""Additive NAMA schema (NAMA-02). Not part of the regular live-migration list.
+
+Creates the five NAMA tables and a default policy row for every ins/sch/ocon account. It
+alters no existing table, so the running application is unaffected until AG_NAMA_ENABLED
+is switched on at the coordinated cutover. Each step is idempotent and recorded in
+``schema_migrations``; nothing here converts legacy capacity (that is NAMA-04).
+
+Usage (only against an authorised copy database, never production AGB2B):
+    python helper/db/nama_migration.py --dry-run
+    python helper/db/nama_migration.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from helper.db.live_migration import (  # noqa: E402
+    Migration,
+    ensure_migration_log_table,
+    get_table_schema,
+    is_migration_applied,
+    mark_migration_applied,
+    quote_identifier,
+)
+
+ALLOWED_TARGETS = frozenset({"AGB2B_REHEARSAL_COPY", "AGB2B_COPY"})
+
+TABLES = {
+    "nama_account_policy": """
+        CREATE TABLE {schema}.[nama_account_policy] (
+            [owner_user_id] INT NOT NULL PRIMARY KEY,
+            [ag_allowed] BIT NOT NULL DEFAULT 1,
+            [scl_allowed] BIT NOT NULL DEFAULT 1,
+            [psy_default_allowed] BIT NOT NULL DEFAULT 1,
+            [psy_rules_json] NVARCHAR(MAX) NOT NULL DEFAULT N'{{}}',
+            [version] INT NOT NULL DEFAULT 1,
+            [created_time] DATETIME NULL DEFAULT GETDATE(),
+            [edited_time] DATETIME NULL DEFAULT GETDATE(),
+            CONSTRAINT [fk_nama_account_policy_user] FOREIGN KEY ([owner_user_id]) REFERENCES {schema}.[users]([user_id]),
+            CONSTRAINT [ck_nama_account_policy_rules] CHECK (ISJSON([psy_rules_json]) = 1)
+        )
+    """,
+    "nama_legacy_credit": """
+        CREATE TABLE {schema}.[nama_legacy_credit] (
+            [id] INT IDENTITY(1, 1) PRIMARY KEY,
+            [owner_user_id] INT NOT NULL,
+            [scope] VARCHAR(10) NOT NULL,
+            [total_allowed] INT NOT NULL DEFAULT 0,
+            [allowed] INT NOT NULL DEFAULT 0,
+            [used] INT NOT NULL DEFAULT 0,
+            [conversion_run] VARCHAR(64) NULL,
+            [created_time] DATETIME NULL DEFAULT GETDATE(),
+            [edited_time] DATETIME NULL DEFAULT GETDATE(),
+            CONSTRAINT [fk_nama_legacy_credit_user] FOREIGN KEY ([owner_user_id]) REFERENCES {schema}.[users]([user_id]),
+            CONSTRAINT [uq_nama_legacy_credit_owner_scope] UNIQUE ([owner_user_id], [scope]),
+            CONSTRAINT [ck_nama_legacy_credit_scope] CHECK ([scope] IN ('AG+SCL', 'AG', 'SCL')),
+            CONSTRAINT [ck_nama_legacy_credit_counts]
+                CHECK ([allowed] >= 0 AND [used] >= 0 AND [total_allowed] = [allowed] + [used])
+        )
+    """,
+    "nama_request": """
+        CREATE TABLE {schema}.[nama_request] (
+            [id] INT IDENTITY(1, 1) PRIMARY KEY,
+            [actor_kind] VARCHAR(10) NOT NULL,
+            [actor_id] INT NOT NULL,
+            [request_key] VARCHAR(100) NOT NULL,
+            [action] VARCHAR(40) NOT NULL,
+            [target] VARCHAR(100) NOT NULL,
+            [owner_user_id] INT NULL,
+            [stu_user_id] INT NULL,
+            [capacity_log_id] INT NULL,
+            [result_json] NVARCHAR(MAX) NULL,
+            [created_time] DATETIME NULL DEFAULT GETDATE(),
+            [edited_time] DATETIME NULL DEFAULT GETDATE(),
+            CONSTRAINT [uq_nama_request_actor_key] UNIQUE ([actor_kind], [actor_id], [request_key]),
+            CONSTRAINT [ck_nama_request_actor_kind] CHECK ([actor_kind] IN ('admin', 'user', 'system')),
+            CONSTRAINT [ck_nama_request_result] CHECK ([result_json] IS NULL OR ISJSON([result_json]) = 1)
+        )
+    """,
+    "nama_assignment": """
+        CREATE TABLE {schema}.[nama_assignment] (
+            [id] INT IDENTITY(1, 1) PRIMARY KEY,
+            [stu_user_id] INT NOT NULL,
+            [owner_user_id] INT NOT NULL,
+            [source] VARCHAR(20) NOT NULL,
+            [legacy_credit_id] INT NULL,
+            [request_id] INT NULL,
+            [snapshot_json] NVARCHAR(MAX) NOT NULL,
+            [future_psy_attempts] INT NOT NULL DEFAULT 0,
+            [created_by] INT NULL,
+            [created_time] DATETIME NULL DEFAULT GETDATE(),
+            [edited_time] DATETIME NULL DEFAULT GETDATE(),
+            CONSTRAINT [uq_nama_assignment_student] UNIQUE ([stu_user_id]),
+            CONSTRAINT [fk_nama_assignment_student] FOREIGN KEY ([stu_user_id]) REFERENCES {schema}.[stu]([user_id]),
+            CONSTRAINT [fk_nama_assignment_owner] FOREIGN KEY ([owner_user_id]) REFERENCES {schema}.[users]([user_id]),
+            CONSTRAINT [fk_nama_assignment_credit]
+                FOREIGN KEY ([legacy_credit_id]) REFERENCES {schema}.[nama_legacy_credit]([id]),
+            CONSTRAINT [fk_nama_assignment_request] FOREIGN KEY ([request_id]) REFERENCES {schema}.[nama_request]([id]),
+            CONSTRAINT [ck_nama_assignment_source]
+                CHECK ([source] IN ('ordinary', 'legacy_credit', 'legacy_migrated')),
+            CONSTRAINT [ck_nama_assignment_future] CHECK ([future_psy_attempts] >= 0),
+            CONSTRAINT [ck_nama_assignment_snapshot] CHECK (ISJSON([snapshot_json]) = 1)
+        )
+    """,
+    "nama_entitlement": """
+        CREATE TABLE {schema}.[nama_entitlement] (
+            [id] INT IDENTITY(1, 1) PRIMARY KEY,
+            [assignment_id] INT NOT NULL,
+            [stu_user_id] INT NOT NULL,
+            [package_name] NVARCHAR(50) NOT NULL,
+            [attempts_allowed] INT NOT NULL,
+            [attempts_used] INT NOT NULL DEFAULT 0,
+            [origin] VARCHAR(20) NOT NULL DEFAULT 'allocation',
+            [created_time] DATETIME NULL DEFAULT GETDATE(),
+            [edited_time] DATETIME NULL DEFAULT GETDATE(),
+            CONSTRAINT [uq_nama_entitlement_student_package] UNIQUE ([stu_user_id], [package_name]),
+            CONSTRAINT [fk_nama_entitlement_assignment]
+                FOREIGN KEY ([assignment_id]) REFERENCES {schema}.[nama_assignment]([id]),
+            CONSTRAINT [fk_nama_entitlement_student] FOREIGN KEY ([stu_user_id]) REFERENCES {schema}.[stu]([user_id]),
+            CONSTRAINT [ck_nama_entitlement_attempts]
+                CHECK ([attempts_allowed] >= 0 AND [attempts_used] >= 0 AND [attempts_used] <= [attempts_allowed])
+        )
+    """,
+}
+TABLE_ORDER = ("nama_account_policy", "nama_legacy_credit", "nama_request", "nama_assignment", "nama_entitlement")
+
+
+def table_exists(cursor, table_name: str) -> bool:
+    try:
+        get_table_schema(cursor, table_name)
+    except RuntimeError:
+        return False
+    return True
+
+
+def migration_nama_tables(conn, cursor, dry_run: bool) -> None:
+    schema = quote_identifier(get_table_schema(cursor, "users"))
+    for table_name in TABLE_ORDER:
+        if table_exists(cursor, table_name):
+            print(f"SKIP: {table_name} already exists")
+            continue
+        sql = TABLES[table_name].format(schema=schema)
+        if dry_run:
+            print(f"DRY RUN: create {table_name}")
+            print(sql.strip())
+            continue
+        cursor.execute(sql)
+        print(f"APPLIED: created {table_name}")
+    if not dry_run:
+        conn.commit()
+
+
+def migration_nama_default_policies(conn, cursor, dry_run: bool) -> None:
+    """Default policy (everything allowed, future PSY allowed) for each capacity account."""
+    schema = quote_identifier(get_table_schema(cursor, "users"))
+    sql = f"""
+        INSERT INTO {schema}.[nama_account_policy] ([owner_user_id])
+        SELECT u.[user_id] FROM {schema}.[users] AS u
+        WHERE u.[role] IN ('ins', 'sch', 'ocon')
+          AND NOT EXISTS (SELECT 1 FROM {schema}.[nama_account_policy] AS p WHERE p.[owner_user_id] = u.[user_id])
+    """
+    if dry_run:
+        print("DRY RUN: insert default NAMA policy rows for ins/sch/ocon accounts without one")
+        return
+    cursor.execute(sql)
+    print(f"APPLIED: {cursor.rowcount} default NAMA policy rows")
+    conn.commit()
+
+
+NAMA_MIGRATIONS: tuple[Migration, ...] = (
+    Migration("2027_01_10_create_nama_tables", migration_nama_tables),
+    Migration("2027_01_10_seed_nama_default_policies", migration_nama_default_policies),
+)
+
+
+def run(dry_run: bool) -> None:
+    target = os.environ.get("AG_DB_DATABASE")
+    if target not in ALLOWED_TARGETS:
+        raise RuntimeError("NAMA schema migration requires AG_DB_DATABASE to be an authorised copy database.")
+    import pyodbc
+
+    from config import DB_CONN_STRING
+    from helper.db.rebuild_guards import verify_rebuild_connection
+
+    conn = pyodbc.connect(DB_CONN_STRING)
+    cursor = conn.cursor()
+    try:
+        verify_rebuild_connection(conn)
+        ensure_migration_log_table(conn, cursor, dry_run)
+        for migration in NAMA_MIGRATIONS:
+            if not dry_run and is_migration_applied(cursor, migration.name):
+                print(f"SKIP: migration '{migration.name}' already applied")
+                continue
+            print(f"RUN: {migration.name}")
+            migration.apply(conn, cursor, dry_run)
+            mark_migration_applied(conn, cursor, migration.name, dry_run)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Create the additive NAMA schema.")
+    parser.add_argument("--dry-run", action="store_true")
+    run(parser.parse_args().dry_run)

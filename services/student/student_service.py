@@ -1,4 +1,7 @@
 import json
+
+import config
+from helper import nama
 import logging
 
 import redis
@@ -683,6 +686,9 @@ def select_student_access_info(request_data, info):
 def select_student_report_catalog(request_data, info):
     try:
         access = _load_student_access(info["user_id"])
+        if config.NAMA_ENABLED:
+            with session_scope() as session:
+                access = nama.report_access(session, info["user_id"], access)
         package_names = ["AG", "SCL"] + [
             package_name
             for package_name, package_access in access.items()

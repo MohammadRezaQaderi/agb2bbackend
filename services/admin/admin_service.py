@@ -1,3 +1,4 @@
+import config
 import hashlib
 import json
 import logging
@@ -105,6 +106,9 @@ def change_capacity(request_data):
             return None, None, "نوع بسته الزامی است."
 
         kind = kind.upper()
+        if config.NAMA_ENABLED:
+            # After the NAMA cutover only ordinary NAMA is charged (ag_nama_charge).
+            return None, None, "پس از فعال شدن نما، ظرفیت فقط با عملیات ag_nama_charge افزوده می‌شود."
         if kind not in PACKAGES_DATA:
             valid_packages = "، ".join(f"{package} ({get_kind_name(package)})" for package in PACKAGES_DATA.keys())
             return None, None, f"نوع بسته معتبر نیست. بسته‌های معتبر: {valid_packages}"

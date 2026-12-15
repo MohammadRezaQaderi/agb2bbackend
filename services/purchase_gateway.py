@@ -38,6 +38,10 @@ MELLAT_REDIRECT_HOSTS = {"mellat": {"bpm.shaparak.ir"}}
 def create_purchase_order_action(request_data, user_info):
     if user_info.get("role") not in PURCHASER_ROLES:
         return error_response("INSERT", "خریدار مجاز نیست.")
+    if config.NAMA_ENABLED:
+        # Old AG/SCL/PSY products are closed at the NAMA cutover; NAMA checkout comes later.
+        # Orders created before the cutover still finalize through the unchanged payment flow.
+        return error_response("INSERT", "خرید بسته‌های قبلی متوقف شده است؛ خرید نما به‌زودی فعال می‌شود.")
     try:
         with session_scope() as session:
             order = create_purchase_order(

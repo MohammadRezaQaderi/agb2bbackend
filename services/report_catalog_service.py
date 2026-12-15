@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+
+import config
+from helper import nama
 from typing import Any
 
 from helper.db.sqlalchemy import session_scope
@@ -47,6 +50,8 @@ def load_student_report_catalog(
             user_ids=[user_id],
         ).get(user_id, {})
         access.update(normalized_access)
+        if config.NAMA_ENABLED:
+            access = nama.report_access(session, user_id, access)
 
         psy_package_names = [
             package_name

@@ -184,6 +184,7 @@ class CapacityLog(Base, TimestampMixin):
 
 class StudentPackageAccess(Base, TimestampMixin):
     __tablename__ = "student_package_access"
+    __table_args__ = (UniqueConstraint("stu_user_id", "package_name", name="uq_student_package_access"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
@@ -639,6 +640,110 @@ class HedayatField(Base, TimestampMixin):
     other: Mapped[str | None] = mapped_column(UnicodeText, nullable=True)
 
 
+# --- NAMA (unified product). Additive tables only; existing tables are not altered so the
+# current application keeps working until the coordinated cutover. See docs/nama/.
+
+NAMA_PACKAGE = "NAMA"
+
+
+class NamaAccountPolicy(Base, TimestampMixin):
+    """The single current access policy of an ins/sch/ocon account (admin-managed)."""
+
+    __tablename__ = "nama_account_policy"
+
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), primary_key=True)
+    ag_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    scl_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    psy_default_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Explicit per-package exceptions, e.g. {"PSY_ANX": false}. Unlisted packages use the default.
+    psy_rules_json: Mapped[str] = mapped_column(UnicodeText, nullable=False, default="{}")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+
+class NamaLegacyCredit(Base, TimestampMixin):
+    """Restricted NAMA units converted from legacy AG/SCL balances. Never receives new credit."""
+
+    __tablename__ = "nama_legacy_credit"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "scope", name="uq_nama_legacy_credit_owner_scope"),
+        CheckConstraint("scope IN ('AG+SCL', 'AG', 'SCL')", name="ck_nama_legacy_credit_scope"),
+        CheckConstraint("allowed >= 0 AND used >= 0 AND total_allowed = allowed + used", name="ck_nama_legacy_credit_counts"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), nullable=False)
+    scope: Mapped[str] = mapped_column(String(10), nullable=False)
+    total_allowed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    allowed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    conversion_run: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class NamaRequest(Base, TimestampMixin):
+    """Idempotency and audit record of every NAMA balance-changing request."""
+
+    __tablename__ = "nama_request"
+    __table_args__ = (
+        UniqueConstraint("actor_kind", "actor_id", "request_key", name="uq_nama_request_actor_key"),
+        CheckConstraint("actor_kind IN ('admin', 'user', 'system')", name="ck_nama_request_actor_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    actor_kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    actor_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    action: Mapped[str] = mapped_column(String(40), nullable=False)
+    target: Mapped[str] = mapped_column(String(100), nullable=False)
+    owner_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stu_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    capacity_log_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    result_json: Mapped[str | None] = mapped_column(UnicodeText, nullable=True)
+
+
+class NamaAssignment(Base, TimestampMixin):
+    """At most one per student (database-enforced); holds the immutable policy snapshot."""
+
+    __tablename__ = "nama_assignment"
+    __table_args__ = (
+        UniqueConstraint("stu_user_id", name="uq_nama_assignment_student"),
+        CheckConstraint(
+            "source IN ('ordinary', 'legacy_credit', 'legacy_migrated')", name="ck_nama_assignment_source"
+        ),
+        CheckConstraint("future_psy_attempts >= 0", name="ck_nama_assignment_future"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), nullable=False)
+    source: Mapped[str] = mapped_column(String(20), nullable=False)
+    legacy_credit_id: Mapped[int | None] = mapped_column(ForeignKey("nama_legacy_credit.id"), nullable=True)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("nama_request.id"), nullable=True)
+    snapshot_json: Mapped[str] = mapped_column(UnicodeText, nullable=False)
+    future_psy_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class NamaEntitlement(Base, TimestampMixin):
+    """Package quota of an assigned student. Start/report flags stay in student_package_access."""
+
+    __tablename__ = "nama_entitlement"
+    __table_args__ = (
+        UniqueConstraint("stu_user_id", "package_name", name="uq_nama_entitlement_student_package"),
+        CheckConstraint(
+            "attempts_allowed >= 0 AND attempts_used >= 0 AND attempts_used <= attempts_allowed",
+            name="ck_nama_entitlement_attempts",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    assignment_id: Mapped[int] = mapped_column(ForeignKey("nama_assignment.id"), nullable=False)
+    stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
+    package_name: Mapped[str] = mapped_column(Unicode(50), nullable=False)
+    attempts_allowed: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempts_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    origin: Mapped[str] = mapped_column(String(20), nullable=False, default="allocation")
+
+
 __all__ = [
     "Admin",
     "AdminLog",
@@ -657,6 +762,11 @@ __all__ = [
     "Discount",
     "HedayatField",
     "UsingDiscount",
+    "NamaAccountPolicy",
+    "NamaAssignment",
+    "NamaEntitlement",
+    "NamaLegacyCredit",
+    "NamaRequest",
     "OtpLog",
     "Product",
     "QuizAttempt",
