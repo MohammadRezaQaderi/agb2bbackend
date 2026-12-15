@@ -1,19 +1,30 @@
 import os
+import re
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+import helper.auth_context as auth_context
 import helper.file_helper as file_helper
-from helper.report_output import open_report_file, phone_directory
 from helper.ag_report_plan import REPORT2_OTHER
 from helper.api_responses import api_error
 from helper.db.sqlalchemy import session_scope
-from helper.db.sqlalchemy.queries.report_downloads import get_report_download_status
+from helper.db.sqlalchemy.queries.report_downloads import get_report_download_status, get_student_user_id_by_phone
 from helper.quiz.quiz_data_extractor import get_package_quiz_counts
+from helper.report_output import open_report_file, phone_directory
 from helper.service_errors import exception_error_logging
-
+from services.other.other_gateway import check_student_access
 
 router = APIRouter()
+
+# Private documents: never stored by browsers or shared caches.
+PRIVATE_HEADERS = {
+    "Cache-Control": "no-store, private, max-age=0",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+}
+PHONE_PATTERN = re.compile(r"[0-9]{1,20}")  # digits only: no separators, dots or traversal
+MANAGEMENT_ROLES = {"ins", "sch", "con", "ocon"}
 
 
 def _pdf_response(handle, filename: str) -> StreamingResponse:
@@ -27,7 +38,11 @@ def _pdf_response(handle, filename: str) -> StreamingResponse:
     return StreamingResponse(
         chunks(),
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Content-Length": str(size)},
+        headers={
+            **PRIVATE_HEADERS,
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Length": str(size),
+        },
     )
 
 
@@ -35,7 +50,32 @@ def _report_error(status_code: int, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
         content=api_error(status_code, "GET", message),
+        headers=PRIVATE_HEADERS,
     )
+
+
+async def _credentials(request: Request) -> dict:
+    """token and user_id from the JSON body, as every other API call sends them; never from the URL."""
+    try:
+        body = await request.json()
+    except Exception:
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    data = body.get("request_data") if isinstance(body.get("request_data"), dict) else body
+    return {"token": data.get("token"), "user_id": data.get("user_id")}
+
+
+def _may_download(user_info: dict, phone: str, student_api: bool) -> bool:
+    """Object-level check from the authenticated identity; the URL phone is only the thing asked for."""
+    if student_api:
+        return user_info.get("role") == "stu" and str(user_info.get("phone") or "") == phone
+    if user_info.get("role") not in MANAGEMENT_ROLES:
+        return False
+    with session_scope() as session:
+        student_user_id = get_student_user_id_by_phone(session=session, phone=phone)
+    # The same owner / consultant relation the report catalog enforces.
+    return student_user_id is not None and check_student_access(student_user_id=student_user_id, user_info=user_info)
 
 
 async def _get_report_pdf(
@@ -49,6 +89,14 @@ async def _get_report_pdf(
     log_func_name: str,
 ):
     try:
+        authenticated, _, user_info = await auth_context.authorizer(request_data=await _credentials(request))
+        if not authenticated:
+            return _report_error(401, "نشست شما به پایان رسیده لطفا یکبار خروج کرده و سپس ورود شوید.")
+        student_api = request.url.path.startswith("/ags_api/")
+        # Same answer for an unknown phone and someone else's student, before any status or file is looked at.
+        if not PHONE_PATTERN.fullmatch(phone) or not _may_download(user_info, phone, student_api):
+            return _report_error(403, "شما دسترسی لازم برای دریافت این کارنامه را ندارید.")
+
         kind = kind.upper()
         if kind != expected_kind:
             return _report_error(321, "درخواست برای دریافت کارنامه نامعتبر است.")
@@ -59,7 +107,7 @@ async def _get_report_pdf(
                 phone=phone,
                 kind=kind,
                 expected_quiz_count=expected_quiz_count,
-                require_report_permission=request.url.path.startswith("/ags_api/"),
+                require_report_permission=student_api,
             )
 
         status = report_status["status"]
@@ -92,8 +140,8 @@ async def _get_report_pdf(
         return _report_error(404, "File not found")
 
 
-@router.get("/ags_api/get_ag_first_pdf/{phone}/{kind}")
-@router.get("/ag_api/get_ag_first_pdf/{phone}/{kind}")
+@router.post("/ags_api/get_ag_first_pdf/{phone}/{kind}")
+@router.post("/ag_api/get_ag_first_pdf/{phone}/{kind}")
 async def get_ag_first_pdf(request: Request, phone: str, kind: str):
     return await _get_report_pdf(
         request,
@@ -107,8 +155,8 @@ async def get_ag_first_pdf(request: Request, phone: str, kind: str):
     )
 
 
-@router.get("/ags_api/get_ag_second_pdf/{phone}/{kind}")
-@router.get("/ag_api/get_ag_second_pdf/{phone}/{kind}")
+@router.post("/ags_api/get_ag_second_pdf/{phone}/{kind}")
+@router.post("/ag_api/get_ag_second_pdf/{phone}/{kind}")
 async def get_ag_second_pdf(request: Request, phone: str, kind: str):
     return await _get_report_pdf(
         request,
@@ -122,8 +170,8 @@ async def get_ag_second_pdf(request: Request, phone: str, kind: str):
     )
 
 
-@router.get("/ags_api/get_ag_third_pdf/{phone}/{kind}")
-@router.get("/ag_api/get_ag_third_pdf/{phone}/{kind}")
+@router.post("/ags_api/get_ag_third_pdf/{phone}/{kind}")
+@router.post("/ag_api/get_ag_third_pdf/{phone}/{kind}")
 async def get_ag_third_pdf(request: Request, phone: str, kind: str):
     """Comprehensive guidance report; generated for second-cycle students only."""
     return await _get_report_pdf(
@@ -138,8 +186,8 @@ async def get_ag_third_pdf(request: Request, phone: str, kind: str):
     )
 
 
-@router.get("/ags_api/get_scl_first_pdf/{phone}/{kind}")
-@router.get("/ag_api/get_scl_first_pdf/{phone}/{kind}")
+@router.post("/ags_api/get_scl_first_pdf/{phone}/{kind}")
+@router.post("/ag_api/get_scl_first_pdf/{phone}/{kind}")
 async def get_scl_first_pdf(request: Request, phone: str, kind: str):
     return await _get_report_pdf(
         request,
@@ -153,8 +201,8 @@ async def get_scl_first_pdf(request: Request, phone: str, kind: str):
     )
 
 
-@router.get("/ags_api/get_scl_second_pdf/{phone}/{kind}")
-@router.get("/ag_api/get_scl_second_pdf/{phone}/{kind}")
+@router.post("/ags_api/get_scl_second_pdf/{phone}/{kind}")
+@router.post("/ag_api/get_scl_second_pdf/{phone}/{kind}")
 async def get_scl_second_pdf(request: Request, phone: str, kind: str):
     return await _get_report_pdf(
         request,
@@ -168,8 +216,8 @@ async def get_scl_second_pdf(request: Request, phone: str, kind: str):
     )
 
 
-@router.get("/ags_api/get_scl_third_pdf/{phone}/{kind}")
-@router.get("/ag_api/get_scl_third_pdf/{phone}/{kind}")
+@router.post("/ags_api/get_scl_third_pdf/{phone}/{kind}")
+@router.post("/ag_api/get_scl_third_pdf/{phone}/{kind}")
 async def get_scl_third_pdf(request: Request, phone: str, kind: str):
     return await _get_report_pdf(
         request,
@@ -183,8 +231,8 @@ async def get_scl_third_pdf(request: Request, phone: str, kind: str):
     )
 
 
-@router.get("/ags_api/get_scl_fourth_pdf/{phone}/{kind}")
-@router.get("/ag_api/get_scl_fourth_pdf/{phone}/{kind}")
+@router.post("/ags_api/get_scl_fourth_pdf/{phone}/{kind}")
+@router.post("/ag_api/get_scl_fourth_pdf/{phone}/{kind}")
 async def get_scl_fourth_pdf(request: Request, phone: str, kind: str):
     return await _get_report_pdf(
         request,
@@ -198,22 +246,26 @@ async def get_scl_fourth_pdf(request: Request, phone: str, kind: str):
     )
 
 
-@router.get("/ags_api/get_psy_pdf/{phone}/{kind}/{report}")
-@router.get("/ag_api/get_psy_pdf/{phone}/{kind}/{report}")
+@router.post("/ags_api/get_psy_pdf/{phone}/{kind}/{report}")
+@router.post("/ag_api/get_psy_pdf/{phone}/{kind}/{report}")
 async def get_psy_pdf(request: Request, phone: str, kind: str, report: str):
     from helper.psy_reports import REPORT_FILES
     from quiz_packages.psy.provider import load_packages
 
     kind = kind.upper()
     report_filename = REPORT_FILES.get(kind, {}).get(report.lower())
-    if report_filename is None:
-        return _report_error(321, "درخواست برای دریافت کارنامه نامعتبر است.")
+    package = load_packages().PACKAGES.get(kind)
+    if report_filename is None or package is None:
+        # Unknown package or report: authentication still runs first, then this is refused as invalid.
+        report_filename, expected_kind, quiz_count = "", None, 0
+    else:
+        expected_kind, quiz_count = kind, len(package["quizzes"])
     return await _get_report_pdf(
         request,
         phone,
         kind,
-        kind,
-        len(load_packages().PACKAGES[kind]["quizzes"]),
+        expected_kind,
+        quiz_count,
         report_filename,
         "ag_api/get_psy_pdf",
         "get_psy_pdf",

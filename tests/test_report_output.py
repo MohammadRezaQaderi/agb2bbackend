@@ -6,7 +6,7 @@ import threading
 import time
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -317,7 +317,10 @@ def _download(endpoint, kind="AG", *args, status="ready", monkeypatch=None):
     monkeypatch.setattr(reports, "session_scope", lambda: nullcontext(Mock()))
     monkeypatch.setattr(reports, "get_report_download_status", lambda **kwargs: {"status": status})
     monkeypatch.setattr(reports, "get_package_quiz_counts", lambda kinds: {kinds[0]: 1})
+    monkeypatch.setattr(reports.auth_context, "authorizer", AsyncMock(return_value=(True, "", {"role": "ins"})))
+    monkeypatch.setattr(reports, "_may_download", lambda *args: True)
     request = Mock()
+    request.json = AsyncMock(return_value={})
     request.url.path = "/ag_api/x"
     return asyncio.run(getattr(reports, endpoint)(request, "0912", kind, *args))
 

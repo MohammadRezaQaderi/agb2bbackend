@@ -58,6 +58,13 @@ def get_latest_report_queue_status(
     return dict(row) if row else None
 
 
+def get_student_user_id_by_phone(session: Session, phone: str) -> int | None:
+    statement = (
+        select(Student.user_id).join(User, User.user_id == Student.user_id).where(User.phone == phone).limit(1)
+    )
+    return session.execute(statement).scalar_one_or_none()
+
+
 def get_report_download_status(
     session: Session,
     phone: str,

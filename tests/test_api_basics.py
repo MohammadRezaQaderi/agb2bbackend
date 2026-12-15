@@ -121,8 +121,19 @@ def test_readiness_reflects_database_state(monkeypatch, connected, expected):
         session.execute.assert_called_once()
 
 
+def _signed_in(monkeypatch):
+    """An authenticated caller allowed to see the student; the security checks have their own tests."""
+    identity = {"user_id": 1, "phone": "09123456789", "role": "stu"}
+    monkeypatch.setattr(reports.auth_context, "authorizer", AsyncMock(return_value=(True, "", identity)))
+    monkeypatch.setattr(reports, "_may_download", lambda *args: True)
+
+
+AUTH_BODY = {"request_data": {"token": "t", "user_id": 1}}
+
+
 @pytest.mark.parametrize("prefix", ["ag_api", "ags_api"])
 def test_report_permission_denied_before_file_lookup(monkeypatch, prefix):
+    _signed_in(monkeypatch)
     status_lookup = Mock(return_value={"status": "access_denied"})
     file_lookup = Mock(side_effect=AssertionError("report file was accessed"))
     monkeypatch.setattr(reports, "session_scope", lambda: nullcontext(Mock()))
@@ -131,7 +142,7 @@ def test_report_permission_denied_before_file_lookup(monkeypatch, prefix):
     client = TestClient(FastAPI())
     client.app.include_router(reports.router)
 
-    response = client.get(f"/{prefix}/get_ag_first_pdf/09123456789/AG")
+    response = client.post(f"/{prefix}/get_ag_first_pdf/09123456789/AG", json=AUTH_BODY)
 
     assert response.status_code == 403
     assert response.json()["status"] == 403
@@ -142,6 +153,7 @@ def test_report_permission_denied_before_file_lookup(monkeypatch, prefix):
 
 @pytest.mark.parametrize("report_name", ["get_ag_first_pdf", "get_scl_first_pdf"])
 def test_incomplete_report_is_rejected_before_file_lookup(monkeypatch, report_name):
+    _signed_in(monkeypatch)
     status_lookup = Mock(return_value={"status": "quiz_incomplete"})
     file_lookup = Mock(side_effect=AssertionError("unfinished report file was accessed"))
     monkeypatch.setattr(reports, "session_scope", lambda: nullcontext(Mock()))
@@ -150,10 +162,11 @@ def test_incomplete_report_is_rejected_before_file_lookup(monkeypatch, report_na
     client = TestClient(FastAPI())
     client.app.include_router(reports.router)
 
-    response = client.get(
+    response = client.post(
         f"/ags_api/{report_name}/09123456789/AG"
         if "ag_first" in report_name
-        else f"/ags_api/{report_name}/09123456789/SCL"
+        else f"/ags_api/{report_name}/09123456789/SCL",
+        json=AUTH_BODY,
     )
 
     assert response.status_code == 321
@@ -162,12 +175,13 @@ def test_incomplete_report_is_rejected_before_file_lookup(monkeypatch, report_na
 
 
 def test_wrong_report_kind_does_not_query_database(monkeypatch):
+    _signed_in(monkeypatch)
     session_scope = Mock(side_effect=AssertionError("wrong kind opened a database session"))
     monkeypatch.setattr(reports, "session_scope", session_scope)
     client = TestClient(FastAPI())
     client.app.include_router(reports.router)
 
-    response = client.get("/ag_api/get_ag_first_pdf/09123456789/SCL")
+    response = client.post("/ag_api/get_ag_first_pdf/09123456789/SCL", json=AUTH_BODY)
 
     assert response.status_code == 321
     session_scope.assert_not_called()
