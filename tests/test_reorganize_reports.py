@@ -260,3 +260,107 @@ def test_state_folder_must_be_outside_reports(root):
         reorganize.main(["--root", str(root), "--state-dir", str(root / "state")])
     with pytest.raises(SystemExit):
         reorganize.main(["--root", str(root), "--apply", "--verify"])
+
+
+# --- confirmed leftovers of the first scheduler, and permanent cleanup ---
+
+CHARTS = sorted(reorganize.INTERMEDIATE_CHARTS)
+UNKNOWN = {"scatter1__png": "x", "Report1__docx": "x", "data__json": "{}", f"Brain{PHONE}__xlsx": "x"}
+
+
+def unzip_folder(folder, name):
+    tree_dir = folder / name
+    (tree_dir / "word").mkdir(parents=True)
+    (tree_dir / "[Content_Types].xml").write_text("<Types/>")
+    (tree_dir / "word" / "document.xml").write_text("<document/>")
+    return tree_dir
+
+
+def test_chart_names_match_the_first_scheduler():
+    assert len(CHARTS) == 6 + 8 + 5 + 18
+    assert {"gague.png", "tube8.png", "bitwo5.png", "gaugeSecond18.png", "scatter.png"} <= set(CHARTS)
+    assert "scatter1.png" not in CHARTS and "tube9.png" not in CHARTS and "gaugeSecond19.png" not in CHARTS
+
+
+def _leftover_student(root):
+    folder = student(root, Report1__pdf="%PDF-1", **{c.replace(".", "__"): "png" for c in CHARTS}, **UNKNOWN)
+    student(root, **{f"Report2{PHONE}__docx": "docx", "labels__json": "{}"})
+    unzip_folder(folder, "Tree")
+    unzip_folder(folder, "Tree2")
+    other = folder / "Tree3"
+    other.mkdir()
+    (other / "notes.txt").write_text("not a docx package")  # not a verified unzip folder
+    (folder / ".locks").mkdir()
+    (folder / ".locks" / "ag.lock").write_text("")
+    return folder
+
+
+def test_delete_is_dry_run_by_default_and_lists_everything(root, capsys):
+    folder = _leftover_student(root)
+    before = snapshot(root)
+    assert run(root, "--delete-intermediates") == 0
+    out = capsys.readouterr().out
+    assert snapshot(root) == before
+    assert sum("would_delete_intermediate_chart" in line and "/" in line for line in out.splitlines()) == len(CHARTS)
+    assert "would_delete_intermediate_folder" in out and f"{PHONE}/Tree2" in out
+    for unknown in ("scatter1.png", "Report1.docx", "data.json", f"Brain{PHONE}.xlsx", "Tree3"):
+        assert f"left_in_place {PHONE}/{unknown}".replace(" ", "") in out.replace(" ", "")
+    assert (folder / "Tree").is_dir()
+
+
+def test_delete_removes_only_confirmed_leftovers(root):
+    folder = _leftover_student(root)
+    assert run(root, "--apply") == 0  # move the PDF first, as on the server
+    assert run(root, "--apply", "--delete-intermediates") == 0
+    assert tree(folder) == sorted(["Tree3/notes.txt", "ag/Report1.pdf", *(name.replace("__", ".") for name in UNKNOWN)])
+    assert (folder / ".locks" / "ag.lock").exists()  # lock files are never touched
+    manifests = [json.loads(line) for m in _state(root).glob("*-apply.jsonl") for line in m.read_text().splitlines()]
+    deleted = [r for r in manifests if str(r["action"]).startswith("deleted_")]
+    assert len(deleted) == len(CHARTS) + 2 + 2  # charts, Tree and Tree2, the DOCX and the JSON
+    assert all("sha256" in r or r.get("files") for r in deleted)
+
+
+def test_delete_purges_earlier_quarantines_and_redundant_duplicates(root, monkeypatch):
+    folder = student(root, Report1__pdf="%PDF-1", labels__json="{}", **{f"Report4{PHONE}__docx": "docx"})
+    unzip_folder(folder, "Tree")
+    assert run(root, "--apply", "--quarantine-intermediates") == 0
+    (folder / "Report1.pdf").write_bytes(b"%PDF-1")  # an identical leftover copy -> duplicate quarantine
+    assert run(root, "--apply") == 0
+    quarantined = sorted(p.name for p in _state(root).rglob("*") if p.is_file() and "quarantine-" in str(p))
+    assert {"Report1.pdf", "labels.json", f"Report4{PHONE}.docx", "document.xml"} <= set(quarantined)
+    stray = next(_state(root).glob("quarantine-*")) / "kept-by-owner.txt"
+    stray.write_text("not recorded")
+
+    assert run(root, "--apply", "--delete-intermediates") == 0
+    left = sorted(p.relative_to(_state(root)).as_posix() for p in _state(root).rglob("*") if p.is_file())
+    assert [p for p in left if "quarantine-" in p] == [stray.relative_to(_state(root)).as_posix()]
+    assert any(p.endswith(".jsonl") for p in left)  # manifests stay
+    assert (folder / "ag" / "Report1.pdf").read_bytes() == b"%PDF-1"
+    assert run(root, "--verify") == 0
+
+
+def test_changed_quarantine_files_and_missing_published_copies_are_kept(root):
+    folder = student(root, Report1__pdf="%PDF-1", labels__json="{}")
+    assert run(root, "--apply", "--quarantine-intermediates") == 0
+    (folder / "Report1.pdf").write_bytes(b"%PDF-1")
+    assert run(root, "--apply") == 0
+    (labels,) = _state(root).glob("quarantine-*/*/labels.json")
+    labels.write_text('{"edited": true}')
+    (folder / "ag" / "Report1.pdf").write_bytes(b"%PDF-changed")  # the duplicate is no longer redundant
+    assert run(root, "--apply", "--delete-intermediates") == 1  # needs review
+    assert labels.exists() and next(_state(root).glob("quarantine-*/*/duplicates/Report1.pdf")).exists()
+
+
+def test_quarantined_folders_roll_back(root):
+    folder = student(root, Report1__pdf="%PDF-1")
+    unzip_folder(folder, "Tree2")
+    assert run(root, "--apply", "--quarantine-intermediates") == 0
+    assert not (folder / "Tree2").exists()
+    (manifest,) = _state(root).glob("reorganize-*-apply.jsonl")
+    assert run(root, "--rollback", str(manifest), "--apply") == 0
+    assert (folder / "Tree2" / "word" / "document.xml").exists()
+
+
+def test_quarantine_and_delete_cannot_be_combined(root):
+    with pytest.raises(SystemExit):
+        run(root, "--apply", "--quarantine-intermediates", "--delete-intermediates")

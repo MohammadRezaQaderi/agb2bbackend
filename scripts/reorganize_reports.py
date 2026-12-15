@@ -4,7 +4,10 @@
     python scripts/reorganize_reports.py --root "D:\\...\\Reports" --apply
     python scripts/reorganize_reports.py --root "D:\\...\\Reports" --verify
     python scripts/reorganize_reports.py --root "D:\\...\\Reports" --rollback MANIFEST [--apply]
-    options: --phone 0912...   --state-dir DIR   --quarantine-intermediates (only acts with --apply)
+    options: --phone 0912...   --state-dir DIR
+             --quarantine-intermediates   move confirmed generated leftovers to the quarantine (with --apply)
+             --delete-intermediates       permanently delete confirmed generated leftovers, including
+                                          earlier quarantined ones (with --apply; dry run lists them)
 
 Filesystem only: no database, Redis, LibreOffice, network or report generation.
 Stop the scheduler and the API before --apply.
@@ -49,6 +52,17 @@ PHONE_FOLDER = re.compile(r"\d{4,15}")  # student folders; default/, exports/ et
 KIND_FOLDERS = {"ag", "scl", "psy"}
 OBSOLETE_PDFS = {"StudySkillsReport.pdf"}  # separate study-skills output of 28 Nov 2026, never served
 INTERMEDIATE_JSON = {"labels.json", "user_info.json", "report_text_replacements.json", "scl_calc_data.json"}
+# Chart images the first AG scheduler (e825925, and the earlier sibling backends) saved into the
+# student folder: Report1 gague, bar, tube1-8 (Gardner), bi, bitwo1-5 (NEO), horiz (Holland);
+# Report2 secondbar, gaugeSecond1-18 (categories), scatter.
+INTERMEDIATE_CHARTS = {
+    *(f"{name}.png" for name in ("gague", "bar", "bi", "horiz", "secondbar", "scatter")),
+    *(f"tube{n}.png" for n in range(1, 9)),
+    *(f"bitwo{n}.png" for n in range(1, 6)),
+    *(f"gaugeSecond{n}.png" for n in range(1, 19)),
+}
+# Unzipped working copies of a filled report DOCX (Report1/2 then Report3-6 and Report4 PSSHI).
+INTERMEDIATE_FOLDERS = {"Tree", "Tree2", "Tree3", "Tree4", "Tree5", "TreeReport5", "TreeReport6", "StudySkillsTree"}
 DRY_RUN_NAMES = {
     "moved": "would_move",
     "duplicate_source_quarantined": "would_quarantine_duplicate",
@@ -76,7 +90,28 @@ def intermediate_kind(name: str, phone: str) -> str | None:
         return "intermediate_docx"
     if name in json_files:
         return "intermediate_json"
+    if name in INTERMEDIATE_CHARTS:
+        return "intermediate_chart"
     return None
+
+
+def unzipped_docx(folder: Path) -> bool:
+    """A generator's unzip folder: a DOCX package, without links anywhere inside."""
+    if folder.name not in INTERMEDIATE_FOLDERS or is_link(folder) or not folder.is_dir():
+        return False
+    if not (folder / "[Content_Types].xml").is_file() or not (folder / "word" / "document.xml").is_file():
+        return False
+    for base, folders, files in os.walk(folder):
+        for name in (*folders, *files):
+            path = Path(base) / name
+            if is_link(path) or not (path.is_dir() or regular_file(path)):
+                return False
+    return True
+
+
+def folder_size(folder: Path) -> tuple[int, int]:
+    files = [Path(base) / name for base, _, names in os.walk(folder) for name in names]
+    return len(files), sum(path.stat().st_size for path in files)
 
 
 def sha256(path: Path) -> str:
@@ -167,6 +202,7 @@ class Reorganizer:
         *,
         apply: bool = False,
         quarantine: bool = False,
+        delete: bool = False,
         write_manifest: bool = True,
         out=print,
     ):
@@ -174,6 +210,7 @@ class Reorganizer:
         self.state_dir = Path(os.path.abspath(state_dir))
         self.apply = apply
         self.quarantine_intermediates = quarantine and apply
+        self.delete_intermediates = delete  # acts only with apply; a dry run lists what would go
         self.out = out
         self.kinds = report_kinds()
         self.placed = load_placed(self.state_dir)
@@ -213,6 +250,8 @@ class Reorganizer:
         self.manifest.write(action="start", root=str(self.root), apply=self.apply, phone=only)
         for folder in self.phones(only):
             self.process(folder)
+        if self.delete_intermediates:
+            self.purge_quarantine(only)
         self.manifest.write(action="finish", counts=self.totals.counts)
         self.manifest.close()
         return self.totals
@@ -225,6 +264,8 @@ class Reorganizer:
                 continue
             if is_link(entry):
                 self.note(phone, "skipped_link", entry.name)
+            elif entry.is_dir() and unzipped_docx(entry):
+                self.leftover(entry, phone, "intermediate_folder")
             elif entry.is_dir():
                 self.note(phone, "unknown_folder_left_in_place", entry.name)
             elif not regular_file(entry):
@@ -234,14 +275,119 @@ class Reorganizer:
             elif entry.name in OBSOLETE_PDFS:
                 self.note(phone, "obsolete_pdf_left_in_place", entry.name, entry.stat().st_size)
             elif kind := intermediate_kind(entry.name, phone):
-                if self.quarantine_intermediates:
-                    self.move(entry, self.quarantine_root / phone / entry.name, phone, f"quarantined_{kind}")
-                else:
-                    self.note(phone, kind, entry.name, entry.stat().st_size)
+                self.leftover(entry, phone, kind)
             else:
                 self.note(phone, "unknown_file_left_in_place", entry.name, entry.stat().st_size)
         for kind, files in by_kind.items():
             self.process_kind(folder, kind, files)
+
+    def leftover(self, entry: Path, phone: str, kind: str) -> None:
+        """A confirmed generated leftover: listed, quarantined or (explicitly) deleted."""
+        folder = entry.is_dir()
+        count, size = folder_size(entry) if folder else (1, entry.stat().st_size)
+        if self.delete_intermediates:
+            if not self.apply:
+                self.note(phone, f"would_delete_{kind}", entry.name, size, files=count)
+                return
+            record = {"files": count} if folder else {"sha256": sha256(entry)}
+            if folder:
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            self.note(phone, f"deleted_{kind}", entry.name, size, source=str(entry), **record)
+        elif self.quarantine_intermediates:
+            if folder:
+                self.move_folder(entry, self.quarantine_root / phone / entry.name, phone, f"quarantined_{kind}")
+            else:
+                self.move(entry, self.quarantine_root / phone / entry.name, phone, f"quarantined_{kind}")
+        else:
+            self.note(phone, kind, entry.name, size, files=count)
+
+    def move_folder(self, source: Path, destination: Path, phone: str, action: str) -> None:
+        count, size = folder_size(source)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(source, destination)  # same volume
+        except OSError:
+            shutil.copytree(source, destination, symlinks=True)
+            if folder_size(destination) != (count, size):
+                shutil.rmtree(destination)
+                self.totals.problems.append(f"{phone}/{source.name}: folder copy verification failed, kept")
+                return
+            shutil.rmtree(source)
+        self.note(
+            phone, action, source.name, size, source=str(source), target=str(destination), folder=True, files=count
+        )
+
+    # -- permanent cleanup of earlier quarantines ----------------------------------------
+    def purge_quarantine(self, only: str | None = None) -> None:
+        """Delete quarantined leftovers and redundant duplicate PDFs, as recorded and unchanged."""
+        records = []
+        for manifest in self.state_dir.glob("*.jsonl"):
+            if manifest == self.manifest.path:
+                continue
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                with contextlib.suppress(json.JSONDecodeError):
+                    records.append(json.loads(line))
+        for record in records:
+            action = str(record.get("action", ""))
+            if not (action.startswith("quarantined_intermediate") or action == "duplicate_source_quarantined"):
+                continue
+            phone, name = record.get("phone", ""), record.get("name", "")
+            if only is not None and phone != only:
+                continue
+            target = Path(record["target"])
+            try:
+                inside = target.resolve().relative_to(self.state_dir)
+            except ValueError:
+                continue
+            if not inside.parts or not inside.parts[0].startswith("quarantine-") or not target.exists():
+                continue  # only ever our own quarantine, and nothing already gone
+            if record.get("folder"):
+                if not unzipped_docx(target):
+                    self.totals.problems.append(f"quarantined folder changed, kept: {target}")
+                    continue
+                count, size = folder_size(target)
+                if self.apply:
+                    shutil.rmtree(target)
+                self.note(
+                    phone,
+                    "deleted_quarantined_folder" if self.apply else "would_delete_quarantined_folder",
+                    name,
+                    size,
+                    source=str(target),
+                    files=count,
+                )
+                continue
+            if not regular_file(target) or sha256(target) != record.get("sha256"):
+                self.totals.problems.append(f"quarantined file changed since, kept: {target}")
+                continue
+            if action == "duplicate_source_quarantined":
+                published = self.root / record.get("duplicate_of", "")
+                if not published.is_file() or sha256(published) != record["sha256"]:
+                    self.totals.problems.append(f"published copy missing or different, duplicate kept: {target}")
+                    continue
+                kind = "duplicate_pdf"
+            elif intermediate_kind(name, phone) is None:
+                continue  # never delete a name that is not a confirmed leftover
+            else:
+                kind = "quarantined_file"
+            size = target.stat().st_size
+            if self.apply:
+                target.unlink()
+            self.note(
+                phone,
+                f"deleted_{kind}" if self.apply else f"would_delete_{kind}",
+                name,
+                size,
+                source=str(target),
+                sha256=record["sha256"],
+            )
+        if self.apply:
+            for quarantine in self.state_dir.glob("quarantine-*"):
+                for base, _, _ in sorted(os.walk(quarantine), key=lambda item: -len(item[0])):
+                    with contextlib.suppress(OSError):
+                        Path(base).rmdir()  # only empty folders
 
     def kind_folder(self, folder: Path, kind: str) -> Path:
         target = folder.joinpath(*report_output.report_scope(kind))
@@ -406,6 +552,17 @@ def rollback(manifest_path: Path, state_dir: Path, *, apply: bool, out=print) ->
         if source.exists():
             totals.problems.append(f"{label}: its original place is occupied again; left as is")
             continue
+        if record.get("folder"):
+            if not unzipped_docx(target):
+                totals.problems.append(f"{label}: the moved folder is missing or changed; left as is")
+                continue
+            if apply:
+                shutil.move(target, source)  # a rename on the same volume
+            action = "rolled_back" if apply else "would_roll_back"
+            totals.add(action)
+            log.write(action=action, source=str(source), folder=True)
+            out(f"  {action:<34} {label}")
+            continue
         if not target.is_file() or sha256(target) != record["sha256"]:
             totals.problems.append(f"{label}: the moved file is missing or changed; left as is")
             continue
@@ -445,7 +602,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--quarantine-intermediates",
         action="store_true",
-        help="with --apply, move known generated DOCX/JSON leftovers to the quarantine",
+        help="with --apply, move confirmed generated leftovers to the quarantine",
+    )
+    parser.add_argument(
+        "--delete-intermediates",
+        action="store_true",
+        help="with --apply, PERMANENTLY delete confirmed generated leftovers and earlier quarantined ones",
     )
     args = parser.parse_args(argv)
 
@@ -464,10 +626,18 @@ def main(argv: list[str] | None = None) -> int:
     elif args.rollback:
         totals = rollback(args.rollback, state_dir, apply=args.apply)
     else:
+        if args.quarantine_intermediates and args.delete_intermediates:
+            parser.error("choose either --quarantine-intermediates or --delete-intermediates")
         if args.quarantine_intermediates and not args.apply:
             print("note: --quarantine-intermediates only acts with --apply; leftovers are listed instead")
         print(f"{'APPLY' if args.apply else 'DRY RUN - nothing is changed'}: {root}")
-        reorganizer = Reorganizer(root, state_dir, apply=args.apply, quarantine=args.quarantine_intermediates)
+        reorganizer = Reorganizer(
+            root,
+            state_dir,
+            apply=args.apply,
+            quarantine=args.quarantine_intermediates,
+            delete=args.delete_intermediates,
+        )
         totals = reorganizer.run(args.phone)
         print(f"manifest: {reorganizer.manifest.path}")
     print("summary:")
