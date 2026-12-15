@@ -13,7 +13,7 @@ from lxml import etree
 import scheduler.scheduler as scheduler_module
 from helper.ag_report_plan import (
     HIGH_SCHOOL_TRACKS,
-    REPORT2_OTHER,
+    REPORT2_OTHER_SHA256,
     TRACK_REPORT2_ABSENT_MEDIA,
     AgReportPlanError,
     plan_ag_reports,
@@ -32,14 +32,27 @@ TRACKS = {
 def test_first_cycle_and_legacy_students_get_two_reports(level):
     plan = plan_ag_reports(level, None)
     assert plan.track is None and plan.outputs == ("Report1.pdf", "Report2.pdf")
+    ((report,),) = [plan.second_reports]
+    assert (report.template, report.branch_ids, report.output_pdf_name) == (None, None, "Report2.pdf")  # main
 
 
 @pytest.mark.parametrize("field, expected", TRACKS.items())
-def test_second_cycle_students_get_their_own_track(field, expected):
+def test_second_cycle_students_get_both_templates_of_their_own_track(field, expected, tmp_path, monkeypatch):
+    monkeypatch.setattr("config.AG_HIGH_SCHOOL_TEMPLATE_DIR", tmp_path)
     plan = plan_ag_reports("second", field)
     assert (plan.track.folder, plan.track.branch_ids) == expected
     assert plan.outputs == ("Report1.pdf", "Report2.pdf", "Report2Other.pdf")
-    assert plan.track_template.parts[-2:] == (expected[0], "Report2.docx")
+    track, other = plan.second_reports
+    assert track.template == tmp_path / expected[0] / "Report2.docx"
+    assert (track.branch_ids, track.absent_media, track.output_pdf_name) == (
+        expected[1],
+        TRACK_REPORT2_ABSENT_MEDIA,
+        "Report2.pdf",
+    )
+    # Template name Report2other.docx (exact case), published as Report2Other.pdf; full report contract.
+    assert other.template == tmp_path / expected[0] / "Report2other.docx"
+    assert (other.branch_ids, other.absent_media, other.output_pdf_name) == (None, frozenset(), "Report2Other.pdf")
+    assert all(report.template is not None for report in plan.second_reports)  # never the main Report2
 
 
 @pytest.mark.parametrize("legacy", ["technical_vocational", "work_knowledge"])
@@ -53,9 +66,19 @@ def test_unknown_education_is_never_defaulted(level, field):
         plan_ag_reports(level, field)
 
 
-def _run_ag_job(tmp_path, monkeypatch, education):
+def _track_templates(root, skip=()):
+    for folder in ("tajrobi", "riazi", "ensani", "fani"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+        for name in ("Report2.docx", "Report2other.docx"):
+            if name not in skip:
+                (root / folder / name).write_bytes(b"docx")
+    return root
+
+
+def _run_ag_job(tmp_path, monkeypatch, education, templates=None):
     """The real AG handler with scoring, charts, database and rendering replaced by fakes."""
     monkeypatch.setattr("config.REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr("config.AG_HIGH_SCHOOL_TEMPLATE_DIR", templates or _track_templates(tmp_path / "templates"))
     session = Mock()
     statuses = []
     monkeypatch.setattr(scheduler_module, "session_scope", lambda: nullcontext(session))
@@ -97,7 +120,7 @@ def _run_ag_job(tmp_path, monkeypatch, education):
 def test_first_cycle_job_publishes_two_pdfs_only(tmp_path, monkeypatch):
     statuses, calls, _ = _run_ag_job(tmp_path, monkeypatch, {"education_level": "first", "education_field": None})
     assert sorted(p.name for p in (tmp_path / "0912000" / "ag").iterdir()) == ["Report1.pdf", "Report2.pdf"]
-    assert calls == [("Report2.pdf", {})]
+    assert calls == [("Report2.pdf", {"template": None, "branch_ids": None, "absent_media": frozenset()})]
     assert statuses[-1] == 2
     assert not (tmp_path / "0912000" / ".jobs").exists()
     assert not [p for p in (tmp_path / "0912000").rglob("*") if p.suffix in {".docx", ".json"}]
@@ -109,10 +132,43 @@ def test_second_cycle_job_publishes_three_pdfs_for_the_registered_track(tmp_path
     folder = tmp_path / "0912000" / "ag"
     assert sorted(p.name for p in folder.iterdir()) == ["Report1.pdf", "Report2.pdf", "Report2Other.pdf"]
     (track_name, track), (other_name, other) = calls
-    assert (track_name, other_name, other) == ("Report2.pdf", REPORT2_OTHER, {})
-    assert track["branch_ids"] == expected[1] and track["template"].parent.name == expected[0]
-    assert track["absent_media"] == TRACK_REPORT2_ABSENT_MEDIA
+    templates = tmp_path / "templates" / expected[0]
+    assert (track_name, track["template"], track["branch_ids"], track["absent_media"]) == (
+        "Report2.pdf",
+        templates / "Report2.docx",
+        expected[1],
+        TRACK_REPORT2_ABSENT_MEDIA,
+    )
+    assert (other_name, other["template"], other["branch_ids"], other["absent_media"]) == (
+        "Report2Other.pdf",
+        templates / "Report2other.docx",
+        None,
+        frozenset(),
+    )
     assert statuses[-1] == 2
+    assert not [p for p in (tmp_path / "0912000").rglob("*") if p.suffix in {".docx", ".json"}]
+
+
+@pytest.mark.parametrize("missing", ["Report2.docx", "Report2other.docx"])
+def test_missing_track_template_fails_before_rendering_and_keeps_previous_reports(tmp_path, monkeypatch, missing):
+    folder = tmp_path / "0912000" / "ag"
+    folder.mkdir(parents=True)
+    for name in ("Report1.pdf", "Report2.pdf", "Report2Other.pdf"):
+        (folder / name).write_bytes(b"%PDF-old")
+    templates = _track_templates(tmp_path / "templates", skip=(missing,))
+    with pytest.raises(FileNotFoundError, match=missing):
+        _run_ag_job(tmp_path, monkeypatch, {"education_level": "second", "education_field": "humanities"}, templates)
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == dict.fromkeys(
+        ("Report1.pdf", "Report2.pdf", "Report2Other.pdf"), b"%PDF-old"
+    )
+    assert not (tmp_path / "0912000" / ".jobs").exists()
+
+
+def test_template_names_differ_only_by_case_from_the_published_pdf():
+    plan = plan_ag_reports("second", "mathematics")
+    other = plan.second_reports[1]
+    assert other.template.name == "Report2other.docx" and other.output_pdf_name == "Report2Other.pdf"
+    assert other.template.name.lower() != other.output_pdf_name.lower()  # no clash on case-insensitive Windows
 
 
 def test_second_cycle_without_a_track_fails_and_keeps_previous_reports(tmp_path, monkeypatch):
@@ -135,10 +191,11 @@ W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 @pytest.mark.parametrize("field", TRACKS)
 def test_imported_track_templates_match_the_reviewed_files(field):
     track = HIGH_SCHOOL_TRACKS[field]
-    path = TEMPLATE_DIR / track.folder / "Report2.docx"
-    if not path.is_file():
-        pytest.skip("track templates are deployed separately")
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == track.sha256
+    for name, digest in (("Report2.docx", track.sha256), ("Report2other.docx", REPORT2_OTHER_SHA256)):
+        path = TEMPLATE_DIR / track.folder / name
+        if not path.is_file():
+            pytest.skip("track templates are deployed separately")
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, name
 
 
 def _fabricated_fields():
@@ -205,3 +262,51 @@ def test_track_report2_fills_only_its_branches_and_keeps_charts_and_logo(field, 
         assert filled == (branch in track.branch_ids), branch
     assert "رشته_پیشنهادی_" not in text and "سایر_" not in text.replace("سایر_رنگ", "")
     assert "#name" not in text
+
+
+@pytest.mark.private_docx
+@pytest.mark.parametrize("field", TRACKS)
+def test_track_report2other_fills_every_branch_and_every_chart(field, tmp_path, monkeypatch):
+    template = TEMPLATE_DIR / HIGH_SCHOOL_TRACKS[field].folder / "Report2other.docx"
+    if not template.is_file():
+        pytest.skip("track templates are deployed separately")
+    from PIL import Image
+
+    from helper.diagram.ag_report2.report import MEDIA_TARGETS
+
+    output = tmp_path / "Report2Other.docx"
+    monkeypatch.setattr(
+        word_helper,
+        "convert_docx_to_pdf",
+        lambda docx, pdf: (shutil.copyfile(docx, output), Path(pdf).write_bytes(b"%PDF-1.4")),
+    )
+    chart = tmp_path / "chart.png"
+    Image.new("RGB", (40, 30), (10, 200, 10)).save(chart)
+    matched, benchmark = _fabricated_fields()
+    word_helper.generate_second_report_documents(
+        tmp_path,
+        matched,
+        benchmark,
+        list(MEDIA_TARGETS),
+        [chart] * len(MEDIA_TARGETS),
+        ["#name", "#inst_name", "#con_name"],
+        ["نام", "موسسه", "مشاور"],
+        [],
+        [],
+        "0912",
+        template=template,
+        output_pdf_name="Report2Other.pdf",
+    )
+    assert (tmp_path / "Report2Other.pdf").is_file() and not (tmp_path / "Report2Other0912.docx").exists()
+    with zipfile.ZipFile(output) as archive:
+        text = "".join(etree.fromstring(archive.read("word/document.xml")).itertext())
+        chart_hash = hashlib.md5(chart.read_bytes()).hexdigest()
+        replaced = sum(
+            hashlib.md5(archive.read(n)).hexdigest() == chart_hash
+            for n in archive.namelist()
+            if n.startswith("word/media/")
+        )
+    digits = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+    assert all(f"رشته {branch}-0".translate(digits) in text for branch in benchmark)  # all 7, own track too
+    assert replaced >= len(MEDIA_TARGETS)  # every chart slot, branch-fit and scatter included
+    assert "رشته_پیشنهادی_" not in text and "#name" not in text

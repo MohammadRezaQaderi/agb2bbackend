@@ -38,7 +38,7 @@ from helper.db.sqlalchemy.queries.scheduler_reports import (
 )
 from helper.quiz.runtime_provider import resolve_attempt_runtime
 from helper.office.excel_helper import compute_brain_info
-from helper.ag_report_plan import REPORT2, REPORT2_OTHER, TRACK_REPORT2_ABSENT_MEDIA, plan_ag_reports
+from helper.ag_report_plan import plan_ag_reports
 from helper.report_output import publish_report_set, report_job
 from quiz_packages.ag.legacy_v1.reports import *
 from quiz_packages.scl.legacy_v1.report_bookmarks import CALC_DATA, COLOR_TAGS, USER_TAGS_INFO
@@ -1281,6 +1281,7 @@ class AGReportScheduler:
 
                 # The registered education alone decides the report set (2 or 3 PDFs).
                 plan = plan_ag_reports(student.get("education_level"), student.get("education_field"))
+                plan.require_templates()
                 job = job_stack.enter_context(report_job(phone, "AG"))
                 user_directory = str(job.staging)
 
@@ -1424,18 +1425,15 @@ class AGReportScheduler:
                         colors_color,
                         phone,
                     )
-                    if plan.track is None:
-                        generate_second_report_documents(*second_report_arguments)
-                    else:
-                        # Report2: the registered track only; Report2Other: the full guidance report.
+                    # First cycle: the main Report2. Second cycle: both track templates.
+                    for report in plan.second_reports:
                         generate_second_report_documents(
                             *second_report_arguments,
-                            template=plan.track_template,
-                            branch_ids=plan.track.branch_ids,
-                            absent_media=TRACK_REPORT2_ABSENT_MEDIA,
-                            output_pdf_name=REPORT2,
+                            template=report.template,
+                            branch_ids=report.branch_ids,
+                            absent_media=report.absent_media,
+                            output_pdf_name=report.output_pdf_name,
                         )
-                        generate_second_report_documents(*second_report_arguments, output_pdf_name=REPORT2_OTHER)
 
                 publish_report_set(job, plan.outputs)
 
