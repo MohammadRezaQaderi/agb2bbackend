@@ -263,6 +263,10 @@ def change_consultant(request_data, user_info):
     return service_response(method_type, tracking_token, response_data, response_message)
 
 
+# Accounts that own a student list may archive/restore within their stored relation.
+ARCHIVE_ROLES = frozenset({"ins", "sch", "ocon"})
+
+
 def get_students(request_data, user_info):
     method_type = "SELECT"
     column_filters = request_data.get("filters")
@@ -281,8 +285,13 @@ def get_students(request_data, user_info):
         "true",
         "yes",
     }
-    if archived_requested and user_info.get("role") not in {"ins", "ocon"}:
+    archive_state = request_data.get("archive_state", column_filters.get("archive_state"))
+    if archive_state in {"archived", "all"}:
+        archived_requested = True
+    if archived_requested and user_info.get("role") not in ARCHIVE_ROLES:
         return error_response(method_type, ACCESS_DENIED_MESSAGE)
+    if request_data.get("nama_state") and not config.NAMA_ENABLED:
+        return error_response(method_type, "فیلتر نما هنوز فعال نشده است.")
 
     result = role_handler(user_info, {
         "ins": lambda: institute_service.get_students(request_data=request_data, user_info=user_info),
@@ -306,7 +315,7 @@ def _change_student_archive_state(request_data, user_info, restore=False):
     )
     if not is_valid:
         return validation_error
-    if user_info.get("role") not in {"ins", "ocon"}:
+    if user_info.get("role") not in ARCHIVE_ROLES:
         return error_response(method_type, ACCESS_DENIED_MESSAGE)
 
     handler = (

@@ -466,6 +466,16 @@ def _student(session: Session, stu_user_id: Any) -> Student:
     return student
 
 
+def _lock_student_row(session: Session, stu_user_id: int) -> Student:
+    from helper.student_lifecycle import lock_row
+
+    if not lock_row(session, stu_user_id):
+        raise NamaError("student_not_found")
+    return session.execute(
+        select(Student).where(Student.user_id == stu_user_id).execution_options(populate_existing=True)
+    ).scalar_one()
+
+
 def authorize_manager(session: Session, actor: Actor, stu_user_id: Any) -> Student:
     """Load a student the acting account may manage, using stored relations only."""
     relation = MANAGER_RELATION.get(actor.role or "")
@@ -500,6 +510,9 @@ def allocate(
     owner_user_id = actor.actor_id
     policy = policy_view(lock_policy(session, owner_user_id))
     student = authorize_manager(session, actor, stu_user_id)
+    # Same row lock as profile edits (helper.student_lifecycle): an edit and an allocation of
+    # one student serialise, so a profile can never change after its NAMA is issued.
+    student = _lock_student_row(session, student.user_id)
     if student.is_archived:
         raise NamaError("student_archived")
     if session.execute(select(NamaAssignment.id).where(NamaAssignment.stu_user_id == student.user_id)).first():

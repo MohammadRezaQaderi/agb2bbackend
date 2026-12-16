@@ -1,23 +1,22 @@
 import json
-
-import config
-from helper import nama
 import logging
 
 import redis
 
+import config
 from config import REDIS_DB, REDIS_HOST, REDIS_PASSWORD, REDIS_PORT, REDIS_QUEUE_NAME
+from helper import nama
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.report_downloads import get_latest_report_queue_status
 from helper.db.sqlalchemy.queries.reports import list_quiz_attempts_for_users
 from helper.db.sqlalchemy.queries.students import (
-    get_student_education,
     create_redis_log,
     get_latest_ag_score_summary,
     get_latest_scl_score_summary,
     get_quiz_setting,
     get_result_state,
     get_student_access_comment,
+    get_student_education,
     get_student_legacy_access,
     get_student_owner_consultant_ids,
     get_student_owner_user_id,
@@ -28,6 +27,7 @@ from helper.db.sqlalchemy.queries.students import (
     update_user_password,
 )
 from helper.password_helper import encrypt_password
+from helper.psy_catalog import build_psy_catalog
 from helper.quiz import answer_store
 from helper.quiz.quiz_data_extractor import (
     get_last_question_id,
@@ -36,10 +36,10 @@ from helper.quiz.quiz_data_extractor import (
     get_quiz_table_info,
 )
 from helper.quiz_metadata import get_quiz_name
-from helper.psy_catalog import build_psy_catalog
 from helper.report_catalog import build_student_report_catalog
 from helper.report_output import resolve_report_file
 from helper.service_errors import service_exception_error_logging
+from helper.student_lifecycle import StudentLifecycleError, lock_student_for_profile_edit
 from helper.tracking import get_tracking_code
 
 AG_REPORT_INFO = {
@@ -356,6 +356,7 @@ def update_stu_user_profile(request_data, info):
     # TODO log for update the profile with the some attribute
     try:
         with session_scope() as session:
+            lock_student_for_profile_edit(session, info["user_id"], role="stu", actor_user_id=info["user_id"])
             update_student_name(
                 session=session,
                 user_id=info["user_id"],
@@ -364,6 +365,8 @@ def update_stu_user_profile(request_data, info):
             )
         token = get_tracking_code()
         return token, {"first_name": request_data["first_name"], "last_name": request_data["last_name"]}, "اطلاعات شما با موفقیت تغییر یافت."
+    except StudentLifecycleError as e:
+        return None, None, e.message
     except Exception as e:
         service_exception_error_logging("ags_api/stu", "update_stu_user_profile", str(e), request_data,
                                         info)

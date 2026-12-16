@@ -132,6 +132,7 @@ MANAGEMENT_SELECT_ACTIONS = {
     "ag_get_dashboard": management_gateway.get_dashboard,
     "ag_get_capacity": management_gateway.get_capacity,
     "ag_nama_get_balance": nama_service.get_balance,
+    "ag_nama_get_dashboard": nama_service.get_dashboard,
     "ag_nama_get_capacity_history": nama_service.get_history,
     "ag_nama_get_student": nama_service.get_student,
     "ag_nama_get_student_history": nama_service.get_student_history,

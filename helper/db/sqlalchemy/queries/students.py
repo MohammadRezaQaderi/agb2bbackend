@@ -12,6 +12,7 @@ from helper.db.sqlalchemy.models import (
     CapacityPackage,
     Consultant,
     Institute,
+    NamaAssignment,
     Notification,
     NotificationRead,
     OwnerConsultant,
@@ -67,8 +68,12 @@ def student_list_statement(
         )
         .join(User, User.user_id == Student.user_id)
         .outerjoin(consultant, consultant.user_id == Student.consultant_user_id)
-        .where(Student.is_archived == filters.archived)
     )
+    if filters.archive_state != "all":
+        statement = statement.where(Student.is_archived == filters.archived)
+    if filters.nama_state:
+        assigned = select(NamaAssignment.id).where(NamaAssignment.stu_user_id == Student.user_id).exists()
+        statement = statement.where(assigned if filters.nama_state == "assigned" else ~assigned)
 
     if scope == "owner":
         statement = statement.where(Student.owner_user_id == user_id)

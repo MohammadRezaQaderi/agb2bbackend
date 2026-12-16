@@ -15,14 +15,14 @@ from helper.db.sqlalchemy.queries.dashboard import (
     list_notifications_for_user,
     list_quiz_attempts_for_scope,
 )
-from helper.db.sqlalchemy.queries.reports import list_quiz_attempts_for_users
 from helper.db.sqlalchemy.queries.institutes import (
     get_institute_profile,
     update_institute_profile,
     verify_institute,
 )
-from helper.db.sqlalchemy.queries.students import list_students_without_package_access, update_student_profile_for_owner
+from helper.db.sqlalchemy.queries.reports import list_quiz_attempts_for_users
 from helper.db.sqlalchemy.queries.settings import upsert_setting
+from helper.db.sqlalchemy.queries.students import list_students_without_package_access, update_student_profile_for_owner
 from helper.image_storage import save_base64_image
 from helper.quiz_metadata import get_quiz_name
 from helper.response import (
@@ -34,6 +34,7 @@ from helper.response import (
 )
 from helper.service_errors import service_exception_error_logging
 from helper.student_access import update_student_access_and_capacity
+from helper.student_lifecycle import StudentLifecycleError, lock_student_for_profile_edit
 from helper.tracking import get_tracking_code
 
 
@@ -225,6 +226,12 @@ def get_consultants(request_data, user_info):
 def change_student(request_data, user_info):
     try:
         with session_scope() as session:
+            lock_student_for_profile_edit(
+                session,
+                request_data["student_id"],
+                role=user_info.get("role"),
+                actor_user_id=user_info["user_id"],
+            )
             update_student_profile_for_owner(
                 session=session,
                 student_user_id=int(request_data["student_id"]),
@@ -238,6 +245,8 @@ def change_student(request_data, user_info):
             )
         token = get_tracking_code()
         return token, None, "اطلاعات دانش‌آموز شما با موفقیت تغییر کرد."
+    except StudentLifecycleError as e:
+        return None, None, e.message
     except Exception as e:
         service_exception_error_logging("ag_api/ins", "change_student", str(e), request_data, user_info)
         return None, None, "مشکلی در تغییر اطلاعات دانش‌آموز رخ داده است."

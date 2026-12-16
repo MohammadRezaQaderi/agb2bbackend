@@ -15,6 +15,10 @@ class StudentFilters:
     package_name: str | None = None
     access_permission: int | None = None
     archived: bool = False
+    # "active" (default), "archived" or "all"; "all" lists both without changing either.
+    archive_state: str = "active"
+    # None, "assigned" or "none": filter on whether the student holds a NAMA assignment.
+    nama_state: str | None = None
 
     @classmethod
     def from_request(cls, request_data: dict | None) -> "StudentFilters":
@@ -31,6 +35,12 @@ class StudentFilters:
                     return column_filters[key]
             return None
 
+        archive_state = _clean_string(value("archive_state"))
+        if archive_state not in {"active", "archived", "all"}:
+            archive_state = "archived" if _clean_bool(value("archived", "is_archived")) is True else "active"
+        archived = archive_state == "archived"
+        nama_state = _clean_string(value("nama_state"))
+
         return cls(
             search=_clean_string(value("search")),
             name=_clean_string(value("name", "full_name")),
@@ -41,7 +51,9 @@ class StudentFilters:
             city=_clean_string(value("city")),
             package_name=_clean_string(value("package_name")),
             access_permission=_clean_int(value("access_permission")),
-            archived=_clean_bool(value("archived", "is_archived")) is True,
+            archived=archived,
+            archive_state=archive_state,
+            nama_state=nama_state if nama_state in {"assigned", "none"} else None,
         )
 
 

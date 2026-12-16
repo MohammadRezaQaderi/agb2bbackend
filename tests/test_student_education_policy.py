@@ -154,7 +154,7 @@ def test_consultant_update_works_without_education(monkeypatch):
     import services.consultant.consultant_service as consultant_service
     import services.owner_consultant.owner_consultant_service as owner_consultant_service
 
-    for service in (consultant_service, owner_consultant_service):
+    for service, role in ((consultant_service, "con"), (owner_consultant_service, "ocon")):
         update = Mock(return_value=1)
         monkeypatch.setattr(service, "session_scope", lambda: nullcontext(session))
         monkeypatch.setattr(service, "update_student_profile_by_consultant", update)
@@ -168,7 +168,7 @@ def test_consultant_update_works_without_education(monkeypatch):
                 "birth_date": "1388",
                 "education_level": "first",
             },
-            {"user_id": 20},
+            {"user_id": 20, "role": role},  # edits are scoped to the stored consultant relation
         )
         assert token and "موفقیت" in message
         assert "education_level" not in update.call_args.kwargs

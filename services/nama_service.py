@@ -191,6 +191,19 @@ def get_balance(request_data: dict, user_info: dict) -> dict:
     return _guarded("SELECT", work)
 
 
+def get_dashboard(request_data: dict, user_info: dict) -> dict:
+    """Role-scoped management overview (students, attempts, reports, usable NAMA)."""
+
+    def work():
+        from helper import nama_overview
+
+        actor = _user(user_info)
+        with session_scope() as session:
+            return nama_overview.dashboard(session, role=actor.role or "", user_id=actor.actor_id)
+
+    return _guarded("SELECT", work)
+
+
 def get_history(request_data: dict, user_info: dict) -> dict:
     def work():
         owner = _capacity_owner(user_info)

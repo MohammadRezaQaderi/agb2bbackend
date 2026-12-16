@@ -214,4 +214,36 @@ def _nama_unit_price(raw: str) -> int | None:
 # Paid NAMA checkout opens only when the owner sets a valid price. Admin charges and the
 # signup grant never need a price. No price is assumed anywhere.
 NAMA_UNIT_PRICE_TOMAN = _nama_unit_price(_env("AG_NAMA_UNIT_PRICE_TOMAN", ""))
-NAMA_MAX_PURCHASE_QUANTITY = 1000
+NAMA_MAX_PURCHASE_QUANTITY = 100_000
+NAMA_MAX_PRICE_TIERS = 5
+
+
+def _nama_price_tiers(raw: str) -> tuple[tuple[tuple[int, int], ...] | None, bool]:
+    """Parse ``AG_NAMA_PRICE_TIERS`` = ``"min:price,min:price,..."`` (toman per unit).
+
+    1 to 5 tiers; the first starts at quantity 1; minimums strictly increase; every price is
+    a positive whole number. Returns ``(tiers, invalid)``: unset gives ``(None, False)``; any
+    malformed value gives ``(None, True)`` and keeps checkout closed (no silent fallback).
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None, False
+    tiers = []
+    for part in raw.split(","):
+        bits = part.strip().split(":")
+        if len(bits) != 2 or not bits[0].strip().isdigit() or not bits[1].strip().isdigit():
+            return None, True
+        minimum, price = int(bits[0]), int(bits[1])
+        if not (1 <= minimum <= NAMA_MAX_PURCHASE_QUANTITY and 0 < price <= 2_000_000_000):
+            return None, True
+        tiers.append((minimum, price))
+    if not 1 <= len(tiers) <= NAMA_MAX_PRICE_TIERS or tiers[0][0] != 1:
+        return None, True
+    if any(later[0] <= earlier[0] for earlier, later in zip(tiers, tiers[1:])):
+        return None, True
+    return tuple(tiers), False
+
+
+# Quantity tiers take precedence over the single unit price. Neither value is assumed: with
+# nothing configured (or anything invalid) NAMA checkout stays closed.
+NAMA_PRICE_TIERS, NAMA_PRICE_TIERS_INVALID = _nama_price_tiers(_env("AG_NAMA_PRICE_TIERS", ""))
