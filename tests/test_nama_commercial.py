@@ -88,3 +88,18 @@ def test_paid_legacy_order_replay_after_cutover_adds_nothing(session, monkeypatc
     purchase_orders.finalize_verified_payment(session, proof)  # idempotent replay, no new capacity
     after = [(row.package_name, row.allowed) for row in session.execute(select(CapacityPackage)).scalars()]
     assert after == before
+
+
+def test_purchase_does_not_depend_on_the_account_policy(session, nama_on, monkeypatch):  # noqa: F811
+    from helper.db.sqlalchemy.models import NamaAccountPolicy
+
+    monkeypatch.setattr(config, "NAMA_UNIT_PRICE_TOMAN", 450_000)
+    session.add(NamaAccountPolicy(owner_user_id=101, ag_allowed=0, scl_allowed=0, psy_default_allowed=0, psy_rules_json="{}"))
+    session.flush()
+    order = purchase_orders.create_purchase_order(session, purchaser(), NAMA_ITEM, "nama-order-policy")
+    attempt = start_attempt(session, order)
+    purchase_orders.finalize_verified_payment(session, evidence(order, attempt))
+    row = session.execute(select(CapacityPackage).where(CapacityPackage.package_name == "NAMA")).scalars().one()
+    assert (row.allowed, row.total_allowed) == (3, 3)  # quantity only; the policy is untouched
+    policy = session.execute(select(NamaAccountPolicy)).scalars().one()
+    assert (policy.ag_allowed, policy.scl_allowed) == (0, 0)

@@ -660,25 +660,6 @@ class NamaAccountPolicy(Base, TimestampMixin):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
 
 
-class NamaLegacyCredit(Base, TimestampMixin):
-    """Restricted NAMA units converted from legacy AG/SCL balances. Never receives new credit."""
-
-    __tablename__ = "nama_legacy_credit"
-    __table_args__ = (
-        UniqueConstraint("owner_user_id", "scope", name="uq_nama_legacy_credit_owner_scope"),
-        CheckConstraint("scope IN ('AG+SCL', 'AG', 'SCL')", name="ck_nama_legacy_credit_scope"),
-        CheckConstraint("allowed >= 0 AND used >= 0 AND total_allowed = allowed + used", name="ck_nama_legacy_credit_counts"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), nullable=False)
-    scope: Mapped[str] = mapped_column(String(10), nullable=False)
-    total_allowed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    allowed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    conversion_run: Mapped[str | None] = mapped_column(String(64), nullable=True)
-
-
 class NamaRequest(Base, TimestampMixin):
     """Idempotency and audit record of every NAMA balance-changing request."""
 
@@ -707,7 +688,7 @@ class NamaAssignment(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("stu_user_id", name="uq_nama_assignment_student"),
         CheckConstraint(
-            "source IN ('ordinary', 'legacy_credit', 'legacy_migrated')", name="ck_nama_assignment_source"
+            "source IN ('ordinary', 'legacy_migrated')", name="ck_nama_assignment_source"
         ),
         CheckConstraint("future_psy_attempts >= 0", name="ck_nama_assignment_future"),
     )
@@ -716,7 +697,6 @@ class NamaAssignment(Base, TimestampMixin):
     stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
     owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), nullable=False)
     source: Mapped[str] = mapped_column(String(20), nullable=False)
-    legacy_credit_id: Mapped[int | None] = mapped_column(ForeignKey("nama_legacy_credit.id"), nullable=True)
     request_id: Mapped[int | None] = mapped_column(ForeignKey("nama_request.id"), nullable=True)
     snapshot_json: Mapped[str] = mapped_column(UnicodeText, nullable=False)
     future_psy_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -836,7 +816,6 @@ __all__ = [
     "NamaAccountPolicy",
     "NamaAssignment",
     "NamaEntitlement",
-    "NamaLegacyCredit",
     "NamaPackageAttempt",
     "NamaConversionRun",
     "NamaRequest",

@@ -26,7 +26,6 @@ from helper.db.sqlalchemy.models import (
     NamaAssignment,
     NamaConversionRun,
     NamaEntitlement,
-    NamaLegacyCredit,
     NamaRequest,
     OwnerConsultant,
     QuizAttempt,
@@ -517,33 +516,60 @@ def test_reports_stay_available_to_managers_when_start_is_off(db):
 # ----------------------------------------------------------------------------- legacy representation
 
 
-def test_legacy_credit_composition_matches_owner_contract():
-    assert nama.legacy_credit_composition(3, 5) == {"AG+SCL": 3, "AG": 0, "SCL": 2}
-    assert nama.legacy_credit_composition(10, 5) == {"AG+SCL": 5, "AG": 5, "SCL": 0}
-    assert nama.legacy_credit_composition(20, 0) == {"AG+SCL": 0, "AG": 20, "SCL": 0}
-    for ag in range(0, 7):
-        for scl in range(0, 7):
-            parts = nama.legacy_credit_composition(ag, scl)
-            assert parts["AG+SCL"] + parts["AG"] == ag and parts["AG+SCL"] + parts["SCL"] == scl
-            assert sum(parts.values()) == max(ag, scl)
+def test_legacy_conversion_rule_is_max_of_remaining_ag_and_scl():
+    assert nama.legacy_nama_units(3, 5) == 5
+    assert nama.legacy_nama_units(10, 5) == 10
+    assert nama.legacy_nama_units(20, 0) == 20
+    assert nama.legacy_nama_units(0, 0) == 0
 
 
-def test_legacy_credit_allocation_is_restricted_and_blocked_by_conflicting_policy(db):
-    with create_session() as session:
-        session.add(NamaLegacyCredit(owner_user_id=INS, scope="AG+SCL", total_allowed=2, allowed=2, used=0))
-        session.commit()
-    (credit_id,) = q(db, select(NamaLegacyCredit.id))[0]
+def _packages_of(engine, stu):
+    return {row[0] for row in q(engine, select(NamaEntitlement.package_name).where(NamaEntitlement.stu_user_id == stu))}
+
+
+def test_owner_example_one_balance_policy_applies_to_every_later_allocation(db):
+    """Buy 10, allocate 7, buy 10 (13 left), prohibit AG, allocate one more (12 left)."""
+    data(charge(10, key="buy-first-ten"))
+    first_seven = list(range(STU_INS + 3, STU_INS + 10))
+    for stu in first_seven:
+        data(allocate(stu))
     view = data(service.get_balance({}, actor("ins", INS)))
-    assert view["available"] == 2 and view["ordinary"]["allowed"] == 0
-    data(service.admin_set_policy({"phone": "09110000001", "scl": 0}, {"id": 7}))
-    blocked = allocate(STU_INS, legacy_credit_id=credit_id)
-    assert blocked["error_code"] == "credit_blocked" and blocked["error_detail"] == {"blocked_by_policy": ["SCL"]}
-    assert data(service.get_balance({}, actor("ins", INS)))["available"] == 0  # kept, but not usable
-    data(service.admin_set_policy({"phone": "09110000001", "scl": 1}, {"id": 7}))
-    result = data(allocate(STU_INS, legacy_credit_id=credit_id))
-    assert result == {**result, "source": "legacy_credit", "packages": {"AG": 1, "SCL": 1}}
-    assert q(db, select(NamaLegacyCredit.allowed, NamaLegacyCredit.used)) == [(1, 1)]
-    assert allocate(STU_INS + 1, legacy_credit_id=credit_id + 99)["error_code"] == "credit_not_found"
+    assert (view["granted"], view["allocated"], view["remaining"]) == (10, 7, 3)
+    data(charge(10, key="buy-second-ten"))
+    view = data(service.get_balance({}, actor("ins", INS)))
+    assert (view["granted"], view["allocated"], view["remaining"]) == (20, 7, 13)
+    assert set(view) == {"granted", "allocated", "remaining", "policy"}  # no restricted pools
+
+    data(service.admin_set_policy({"phone": "09110000001", "ag": 0}, {"id": 7}))
+    assert data(service.get_balance({}, actor("ins", INS)))["remaining"] == 13  # policy never touches inventory
+    data(allocate(STU_INS + 10))
+    view = data(service.get_balance({}, actor("ins", INS)))
+    assert (view["allocated"], view["remaining"]) == (8, 12)
+    assert "AG" not in _packages_of(db, STU_INS + 10) and "SCL" in _packages_of(db, STU_INS + 10)
+    for stu in first_seven:  # earlier students keep what they were given, including AG
+        assert {"AG", "SCL"} <= _packages_of(db, stu)
+
+    data(service.admin_set_policy({"phone": "09110000001", "ag": 1}, {"id": 7}))
+    data(allocate(STU_INS + 11))
+    assert "AG" in _packages_of(db, STU_INS + 11)
+    assert "AG" not in _packages_of(db, STU_INS + 10)  # still as issued
+
+
+def test_charging_works_whatever_the_policy(db):
+    data(service.admin_set_policy({"phone": "09110000001", "ag": 0, "scl": 0, "psy_default": 0, "psy": {name: 0 for name in PSY}}, {"id": 7}))
+    data(charge(4, key="charge-under-empty-policy"))
+    assert data(service.get_balance({}, actor("ins", INS)))["remaining"] == 4
+    assert allocate(STU_INS)["error_code"] == "nothing_permitted"
+    assert data(service.get_balance({}, actor("ins", INS)))["remaining"] == 4  # nothing consumed
+
+
+def test_allocation_takes_no_lot_or_credit_parameter(db):
+    import inspect
+
+    data(charge(1))
+    assert list(inspect.signature(nama.allocate).parameters) == ["session", "request", "actor", "stu_user_id"]
+    result = data(allocate(STU_INS, legacy_credit_id=99))  # an old client field is simply ignored
+    assert result["source"] == "ordinary"
 
 
 def test_legacy_migrated_assignment_keeps_used_attempts_and_writes_no_ledger(db):
@@ -697,7 +723,6 @@ def test_nama_schema_is_staged_outside_the_regular_migration_list(monkeypatch):
         "uq_nama_request_actor_key",
         "uq_nama_entitlement_student_package",
         "ck_nama_entitlement_attempts",
-        "ck_nama_legacy_credit_counts",
     ):
         assert constraint in ddl
     assert "ALTER TABLE" not in ddl

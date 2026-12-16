@@ -1,4 +1,4 @@
-"""NAMA-04: convert legacy AG/SCL rights into restricted NAMA on the migrated copy.
+"""NAMA-04: convert legacy AG/SCL rights into NAMA on the migrated copy.
 
 Source: the authoritative legacy production database ``AGB2B`` (read only, SELECT only).
 Destination: ``AGB2B_COPY`` (or the rehearsal copy), already rebuilt from a production
@@ -16,13 +16,13 @@ Phases (docs/nama/NAMA-04-migration.md):
 
 Rules (owner decisions):
 
-* Unused balance per account: AG+SCL = min(ag, scl), AG-only = ag - scl, SCL-only =
-  scl - ag (total max(ag, scl)) as restricted legacy credits; no PSY, no signup grant.
+* Unused balance per account: max(remaining AG, remaining SCL) units added to the one
+  unified NAMA balance (owner decision, NAMA-05B revision); no PSY, no signup grant.
 * A student is entitled to P (AG or SCL) when the source shows P activated
   (``permission = 1``) or any quiz row of P. One attempt is used when quiz rows exist.
   Report-only access without activation or quiz rows is reported, not converted.
 * Old product balances on the destination (AG, SCL, PSY, test purchases) are voided with
-  a ledger row each; legacy credits come from the source, so test data can't leak in.
+  a ledger row each; converted NAMA comes from the source, so test data can't leak in.
 * Test payments are invalidated (open orders and attempts cancelled); the audit triggers
   forbid deleting purchase rows and are not touched.
 """
@@ -203,7 +203,7 @@ class Plan:
     target_database: str
     source_fingerprint: str
     target_fingerprint: str
-    credits: dict[int, dict[str, int]] = field(default_factory=dict)  # account -> scope -> units
+    credits: dict[int, int] = field(default_factory=dict)  # account -> unified NAMA units
     rights: dict[int, dict[str, int]] = field(default_factory=dict)  # account -> AG/SCL remaining
     students: dict[int, dict[str, Any]] = field(default_factory=dict)  # stu -> owner, packages{P: used}, flags
     restore_flags: list[tuple[int, str, int, int]] = field(default_factory=list)
@@ -224,7 +224,7 @@ class Plan:
             "target_database": self.target_database,
             "source_fingerprint": self.source_fingerprint,
             "target_fingerprint": self.target_fingerprint,
-            "credits": sorted((k, sorted(v.items())) for k, v in self.credits.items()),
+            "credits": sorted(self.credits.items()),
             "students": sorted(
                 (k, v["owner"], sorted(v["packages"].items()), sorted(v["flags"].items()))
                 for k, v in self.students.items()
@@ -274,7 +274,6 @@ def build_plan(source: SourceState, session: Session, *, source_database: str, t
         NamaAssignment,
         NamaConversionRun,
         NamaEntitlement,
-        NamaLegacyCredit,
         NamaPackageAttempt,
         PaymentAttempt,
         PaymentVerification,
@@ -322,15 +321,13 @@ def build_plan(source: SourceState, session: Session, *, source_database: str, t
             _issue(plan, "capacity_on_ineligible_role", blocking=True, user_id=uid, role=role)
             continue
         rights[target][name] += allowed
-    from helper.nama import legacy_credit_composition
+    from helper.nama import legacy_nama_units
 
     for account, values in sorted(rights.items()):
         plan.rights[account] = {"AG": values["AG"], "SCL": values["SCL"]}
-        composition = {
-            scope: units for scope, units in legacy_credit_composition(values["AG"], values["SCL"]).items() if units
-        }
-        if composition:
-            plan.credits[account] = composition
+        units = legacy_nama_units(values["AG"], values["SCL"])
+        if units:
+            plan.credits[account] = units
 
     # --- students ---------------------------------------------------------------------
     dest_students = {
@@ -429,7 +426,6 @@ def build_plan(source: SourceState, session: Session, *, source_database: str, t
     existing = {
         "assignments": session.execute(select(func.count()).select_from(NamaAssignment)).scalar_one(),
         "entitlements": session.execute(select(func.count()).select_from(NamaEntitlement)).scalar_one(),
-        "legacy_credits": session.execute(select(func.count()).select_from(NamaLegacyCredit)).scalar_one(),
         "attempts": session.execute(select(func.count()).select_from(NamaPackageAttempt)).scalar_one(),
         "ordinary_nama_rows": session.execute(
             select(func.count()).select_from(CapacityPackage).where(CapacityPackage.package_name == "NAMA")
@@ -494,10 +490,7 @@ def build_plan(source: SourceState, session: Session, *, source_database: str, t
         "eligible_accounts_with_balance": len(plan.rights),
         "remaining_ag": sum(v["AG"] for v in plan.rights.values()),
         "remaining_scl": sum(v["SCL"] for v in plan.rights.values()),
-        "restricted_credit_units": {
-            scope: sum(c.get(scope, 0) for c in plan.credits.values()) for scope in ("AG+SCL", "AG", "SCL")
-        },
-        "restricted_credit_total": sum(sum(c.values()) for c in plan.credits.values()),
+        "nama_units_total": sum(plan.credits.values()),
         "students_by_scope": dict(sorted(scopes.items())),
         "student_package_attempts": dict(sorted(attempt_states.items())),
         "flags_restored_from_source": len(plan.restore_flags),
@@ -527,7 +520,7 @@ def apply_plan(session: Session, plan: Plan, expected_plan_sha: str) -> str:
         CapacityPackage,
         NamaConversionRun,
         NamaEntitlement,
-        NamaLegacyCredit,
+        NamaRequest,
         PaymentAttempt,
         PurchaseOrder,
         Student,
@@ -544,28 +537,23 @@ def apply_plan(session: Session, plan: Plan, expected_plan_sha: str) -> str:
         raise ConversionError("the source or destination changed since preflight; run preflight again")
     now = datetime.now()
 
-    for account, composition in sorted(plan.credits.items()):
-        for scope, units in sorted(composition.items()):
-            row = NamaLegacyCredit(
-                owner_user_id=account,
-                scope=scope,
-                total_allowed=units,
-                allowed=units,
-                used=0,
-                conversion_run=plan.run_key,
-            )
-            session.add(row)
-            session.flush()
-            nama._log(
-                session,
-                user_id=account,
-                capacity_id=None,
-                package_id=None,
-                package_name=f"{nama.LEGACY_LEDGER_PREFIX}{scope}",
-                allowed=units,
-                used=0,
-                change=units,
-            )
+    for account, units in sorted(plan.credits.items()):
+        # One system request per account marks the ledger row as the conversion and makes a
+        # second conversion of the same account impossible (unique actor/key).
+        request = NamaRequest(
+            actor_kind="system",
+            actor_id=account,
+            request_key="legacy-conversion",
+            action="legacy_conversion",
+            target=f"account:{account}:units:{units}",
+            owner_user_id=account,
+        )
+        session.add(request)
+        session.flush()
+        row, entry = nama.credit(session, account, units)
+        request.capacity_log_id = entry.id
+        request.result_json = json.dumps({"converted": units, "allowed": row.allowed})
+        session.flush()
 
     for package_id, allowed in sorted(plan.voids):
         row = session.get(CapacityPackage, package_id)
@@ -640,8 +628,8 @@ def verify(session: Session, source: SourceState, *, mark: bool = True) -> list[
         NamaAssignment,
         NamaConversionRun,
         NamaEntitlement,
-        NamaLegacyCredit,
         NamaPackageAttempt,
+        NamaRequest,
         PurchaseOrder,
         StudentPackageAccess,
     )
@@ -659,24 +647,25 @@ def verify(session: Session, source: SourceState, *, mark: bool = True) -> list[
     summary = json.loads(run.summary_json)
     plan = build_plan(source, session, source_database=run.source_database, target_database=run.target_database)
 
-    credits: dict[int, dict[str, tuple[int, int]]] = defaultdict(dict)
-    for row in session.execute(select(NamaLegacyCredit)).scalars():
-        credits[row.owner_user_id][row.scope] = (row.allowed, row.used)
-        if row.allowed < 0 or row.used < 0 or row.total_allowed != row.allowed + row.used:
-            problem("credit_counts_invalid", account=row.owner_user_id)
+    nama_rows = {
+        int(row.user_id): row
+        for row in session.execute(select(CapacityPackage).where(CapacityPackage.package_name == "NAMA")).scalars()
+    }
+    for account, row in nama_rows.items():
+        if row.allowed < 0 or (row.used or 0) < 0 or row.total_allowed != row.allowed + (row.used or 0):
+            problem("nama_counts_invalid", account=account)
     for account, rights in plan.rights.items():
-        held = credits.get(account, {})
-        total = {scope: sum(held.get(scope, (0, 0))) for scope in ("AG+SCL", "AG", "SCL")}
-        if total["AG+SCL"] + total["AG"] != rights["AG"] or total["AG+SCL"] + total["SCL"] != rights["SCL"]:
-            problem("rights_not_conserved", account=account)
-        if sum(total.values()) != max(rights["AG"], rights["SCL"]):
-            problem("credit_total_differs", account=account)
-    for account in set(credits) - set(plan.rights):
-        problem("credit_without_source_rights", account=account)
-    if session.execute(
-        select(func.count()).select_from(CapacityPackage).where(CapacityPackage.package_name == "NAMA")
-    ).scalar_one():
-        problem("ordinary_nama_created")  # no signup or other grant for migrated accounts
+        row = nama_rows.get(account)
+        granted = int(row.total_allowed or 0) if row else 0
+        if granted != max(rights["AG"], rights["SCL"]):
+            problem("nama_total_differs", account=account)  # exactly max(AG, SCL) unused units
+    for account in set(nama_rows) - set(plan.rights):
+        problem("nama_without_source_rights", account=account)  # e.g. a signup gift on a migrated account
+    other_requests = session.execute(
+        select(func.count()).select_from(NamaRequest).where(NamaRequest.action != "legacy_conversion")
+    ).scalar_one()
+    if other_requests:
+        problem("non_conversion_nama_requests", rows=other_requests)
     for (name,) in session.execute(
         select(CapacityPackage.package_name).where(CapacityPackage.package_name != "NAMA", CapacityPackage.allowed != 0)
     ):
@@ -753,12 +742,12 @@ def verify(session: Session, source: SourceState, *, mark: bool = True) -> list[
         select(func.count()).select_from(PurchaseOrder).where(PurchaseOrder.state.in_(("draft", "pending")))
     ).scalar_one():
         problem("open_test_orders_remaining")
-    signup_rows = session.execute(
-        select(func.count()).select_from(CapacityLog).where(CapacityLog.package_name == "NAMA")
-    ).scalar_one()
-    if signup_rows:
-        problem("ordinary_nama_ledger_rows")
-    if summary.get("restricted_credit_total") != sum(sum(v[0] + v[1] for v in c.values()) for c in credits.values()):
+    ledger = session.execute(
+        select(func.count(), func.coalesce(func.sum(CapacityLog.change), 0)).where(CapacityLog.package_name == "NAMA")
+    ).one()
+    if ledger[0] != len(plan.credits) or int(ledger[1]) != sum(plan.credits.values()):
+        problem("nama_ledger_differs")  # one conversion row per account, nothing else
+    if summary.get("nama_units_total") != sum(int(row.total_allowed or 0) for row in nama_rows.values()):
         problem("summary_differs")
     if not problems and mark and run.state != "verified":
         run.state = "verified"

@@ -51,7 +51,7 @@ def list_summaries(session: Session, user_ids: Iterable[int]) -> dict[int, dict[
     """``{stu_user_id: summary}`` for one page of students (5 queries regardless of page size).
 
     summary = {
-      "assigned": bool, "source": "ordinary"|"legacy_credit"|"legacy_migrated"|None,
+      "assigned": bool, "source": "ordinary"|"legacy_migrated"|None,
       "packages": {"AG": {...}, "SCL": {...}}       # entitled core packages only
       "psy": {"packages": n, "allowed": n, "used": n, "remaining": n,
               "completed": n, "in_progress": n, "start_enabled": n, "report_enabled": n}
@@ -241,6 +241,6 @@ def dashboard(session: Session, *, role: str, user_id: int) -> dict[str, Any]:
             or 0
         )
     if role in nama.CAPACITY_ROLES:
-        # One number: ordinary + usable restricted credits, policy-blocked credits excluded.
-        result["nama_available"] = nama.balance_view(session, user_id)["available"]
+        # The one unified NAMA balance (units left to allocate).
+        result["nama_available"] = nama.balance_view(session, user_id)["remaining"]
     return result

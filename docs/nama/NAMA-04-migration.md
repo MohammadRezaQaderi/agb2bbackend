@@ -8,7 +8,8 @@ Builds on NAMA-02 (`docs/nama/NAMA-02-api.md`) and NAMA-03
 - Legacy production has AG and SCL only; PSY never reached production.
 - Every earlier payment was a test. Dev/test PSY grants are not commercial rights.
 - NAMA is the only future product; no price is set yet.
-- Migrated accounts get no signup grant; activated students become restricted legacy assignments.
+- Migrated accounts get no signup grant; activated students become `legacy_migrated` assignments limited to their historical AG/SCL access.
+- Unused legacy capacity becomes ordinary NAMA (NAMA-05B revision): `max(remaining AG, remaining SCL)` units per account.
 - Historical reports are never regenerated or moved.
 
 Nothing in this phase was run against a real database.
@@ -70,23 +71,20 @@ AGB2B backup ──restore──▶ helper.db.rebuild_database --final-copy ─�
 **Unused account capacity.** For each INS, SCH and OCON account, with `ag` and `scl` being the **remaining** (`allowed`) AG and SCL balances in `AGB2B`:
 
 ```
-AG+SCL credits = min(ag, scl)
-AG-only        = max(ag - scl, 0)
-SCL-only       = max(scl - ag, 0)
-NAMA total     = max(ag, scl)
+NAMA units = max(ag, scl)      # added to the account's one NAMA balance
 ```
 
-| AGB2B remaining | Restricted credits | Total |
-|---|---|---|
-| AG 3, SCL 5 | 3 AG+SCL, 2 SCL | 5 |
-| AG 4, SCL 4 | 4 AG+SCL | 4 |
-| AG 7, SCL 0 | 7 AG | 7 |
-| AG 0, SCL 2 | 2 SCL | 2 |
-| AG 0, SCL 0 (used 9) | none | 0 |
+| AGB2B remaining | NAMA units |
+|---|---|
+| AG 3, SCL 5 | 5 |
+| AG 4, SCL 4 | 4 |
+| AG 7, SCL 0 | 7 |
+| AG 0, SCL 2 | 2 |
+| AG 0, SCL 0 (used 9) | 0 |
 
-- **Restricted credits.** Credits are NAMA-02 `nama_legacy_credit` rows, one per scope, each with one ledger row prefixed `NAMA_LEGACY:`.
-  - They never carry PSY and never become ordinary NAMA.
-  - They are kept even when the account's policy disagrees; allocation is then blocked rather than the credit dropped.
+- **One balance.** The units are credited to the account's ordinary `NAMA` capacity row through one system request per account (action `legacy_conversion`, key `legacy-conversion`) with one ledger row. They carry no policy: every later allocation uses the account policy current at that moment. The owner accepted that unused AG/SCL capacity is upgraded to the full NAMA product this way.
+  - No PSY rights are imported and no signup gift is added.
+  - The earlier restricted-credit split (AG+SCL / AG-only / SCL-only lots) is withdrawn; `nama_legacy_credit` no longer exists.
 - **History preserved.** Used counts and the old ledger stay as history. No grant, debit or signup gift is invented.
 
 **Students.** A student has a package (AG or SCL) when `AGB2B` shows either:
@@ -98,9 +96,9 @@ If they have quiz rows, the one attempt is counted as used.
 
 | Evidence | Result |
 |---|---|
-| AG only | restricted AG assignment |
-| SCL only | restricted SCL assignment |
-| both | restricted AG+SCL assignment |
+| AG only | `legacy_migrated` assignment with AG only |
+| SCL only | `legacy_migrated` assignment with SCL only |
+| both | `legacy_migrated` assignment with AG and SCL |
 | neither | no assignment |
 | report flag on, never activated, no quiz | no assignment; listed as `report_only_without_activation` (not blocking) |
 
@@ -134,7 +132,7 @@ Each assignment is created through the NAMA-02 `legacy_migrated` path, so:
   - `destination_only_student_with_access`
 - **Destination state:**
   - `negative_destination_capacity`
-  - `nama_state_present` (any NAMA assignment, credit, attempt or ordinary balance already there)
+  - `nama_state_present` (any NAMA assignment, attempt, ordinary balance or ledger row already there)
 
 ## 5. Safety
 
@@ -164,11 +162,11 @@ Each assignment is created through the NAMA-02 `legacy_migrated` path, so:
 `--verify` re-reads `AGB2B` and checks the destination. It marks the run `verified` only when there are no problems:
 
 - **Per account:**
-  - converted AG rights = source AG, and converted SCL rights = source SCL;
-  - credits total `max(ag, scl)`;
-  - no credit without source rights.
+  - the account's NAMA balance holds exactly `max(ag, scl)` units (`granted = remaining`, nothing allocated yet);
+  - no NAMA balance on an account without source rights (e.g. a signup gift);
+  - every `nama_request` is a `legacy_conversion`.
 - **Balances and ledger:**
-  - no ordinary NAMA balance or ordinary NAMA ledger rows were created;
+  - exactly one NAMA ledger row per converted account, summing to the converted total;
   - no old product balance is left above 0, and nothing is negative.
 - **Students:**
   - each entitled student has exactly one `legacy_migrated` assignment with the right AG/SCL entitlements;
@@ -225,7 +223,7 @@ SQLite tests show the rules, not SQL Server behaviour. On an isolated SQL Server
 1. Run the NAMA-02 and NAMA-03 plans (`NAMA-02-api.md`, `NAMA-03-attempts.md`).
 2. Apply `nama_migration.py` and confirm the new check constraint accepts `NAMA` and the purchase triggers still fire.
 3. Run preflight twice and confirm the same `plan_sha256` and no writes (row counts unchanged).
-4. Apply, kill the process mid-transaction, and confirm no `nama_conversion_run` row and no partial credits.
+4. Apply, kill the process mid-transaction, and confirm no `nama_conversion_run` row and no partial balances.
 5. Apply and verify, then apply again and confirm `ALREADY_APPLIED`.
 6. Change one source row in a scratch source copy and confirm apply refuses the stale plan.
 7. Point `--target-database` at the source and confirm refusal.

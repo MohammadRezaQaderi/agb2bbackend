@@ -30,8 +30,8 @@ from helper.db.sqlalchemy.models import (
     NamaAssignment,
     NamaConversionRun,
     NamaEntitlement,
-    NamaLegacyCredit,
     NamaPackageAttempt,
+    NamaRequest,
     OwnerConsultant,
     PaymentAttempt,
     PurchaseOrder,
@@ -263,29 +263,20 @@ def test_preflight_reports_exact_totals_without_identifiers(world):
     report = plan.report()
     assert report["ready_to_apply"] is True
     assert report["remaining_ag"] == 3 + 4 + 7 + 2 and report["remaining_scl"] == 5 + 4 + 2
-    assert report["restricted_credit_units"] == {"AG+SCL": 3 + 4, "AG": 7 + 2, "SCL": 2 + 2}
-    assert report["restricted_credit_total"] == 5 + 4 + 7 + 2 + 2  # sum of max(ag, scl)
+    assert report["nama_units_total"] == 5 + 4 + 7 + 2 + 2  # sum of max(ag, scl)
+    assert "restricted_credit_units" not in report
     assert report["students_by_scope"] == {"AG": 2, "AG+SCL": 1, "SCL": 1}
     assert report["student_package_attempts"] == {"completed": 3, "none": 1, "unfinished": 1}
     assert report["issues"] == [{"code": "report_only_without_activation", "blocking": False, "count": 1}]
     assert report["payments"]["orders_to_cancel"] == 1 and report["payments"]["attempts_to_cancel"] == 1
     assert "stu_id" not in json.dumps(report) and "user_id" not in json.dumps(report)
     # Read only: nothing changed on either side.
-    assert count(world.engine, NamaLegacyCredit) == 0 and count(world.engine, NamaConversionRun) == 0
+    assert count(world.engine, NamaRequest) == 0 and count(world.engine, NamaConversionRun) == 0
 
 
-@pytest.mark.parametrize(
-    "ag, scl, expected",
-    [
-        (3, 5, {"AG+SCL": 3, "AG": 0, "SCL": 2}),
-        (5, 5, {"AG+SCL": 5, "AG": 0, "SCL": 0}),
-        (7, 0, {"AG+SCL": 0, "AG": 7, "SCL": 0}),
-        (0, 2, {"AG+SCL": 0, "AG": 0, "SCL": 2}),
-        (0, 0, {"AG+SCL": 0, "AG": 0, "SCL": 0}),
-    ],
-)
-def test_composition_rule(ag, scl, expected):
-    assert nama.legacy_credit_composition(ag, scl) == expected
+@pytest.mark.parametrize("ag, scl, expected", [(3, 5, 5), (5, 5, 5), (7, 0, 7), (0, 2, 2), (0, 0, 0)])
+def test_conversion_rule_is_max_of_remaining(ag, scl, expected):
+    assert nama.legacy_nama_units(ag, scl) == expected
 
 
 # ----------------------------------------------------------------------------- apply and verify
@@ -295,10 +286,15 @@ def test_conversion_conserves_rights_and_preserves_students(world):
     plan, problems = convert(world)
     assert problems == []
     with Session(world.engine) as session:
-        credits = {(c.owner_user_id, c.scope): c.allowed for c in session.execute(select(NamaLegacyCredit)).scalars()}
-        assert credits == {(1, "AG+SCL"): 3, (1, "SCL"): 2, (2, "AG+SCL"): 4, (3, "AG"): 7, (4, "SCL"): 2, (7, "AG"): 2}
-        # No signup grant, no ordinary NAMA, no PSY for migrated accounts.
-        assert not session.execute(select(CapacityPackage).where(CapacityPackage.package_name == "NAMA")).first()
+        # Exactly max(AG, SCL) unused units per account, all in the one NAMA balance.
+        balances = {
+            row.user_id: (row.total_allowed, row.allowed, row.used)
+            for row in session.execute(select(CapacityPackage).where(CapacityPackage.package_name == "NAMA")).scalars()
+        }
+        assert balances == {1: (5, 5, 0), 2: (4, 4, 0), 3: (7, 7, 0), 4: (2, 2, 0), 7: (2, 2, 0)}
+        # One conversion request per account; no signup grant for migrated accounts.
+        actions = session.execute(select(NamaRequest.action, func.count()).group_by(NamaRequest.action)).all()
+        assert actions == [("legacy_conversion", 5)]
         # Old balances (legacy, test purchase, test PSY grant) are voided with a ledger row each.
         assert (
             session.execute(
@@ -360,7 +356,7 @@ def test_conversion_conserves_rights_and_preserves_students(world):
         run = session.execute(select(NamaConversionRun)).scalars().one()
         assert run.state == "verified" and run.run_key == plan.run_key
         balance = nama.balance_view(session, 1)
-        assert balance["ordinary"]["allowed"] == 0 and balance["available"] == 5  # not counted twice
+        assert (balance["granted"], balance["allocated"], balance["remaining"]) == (5, 0, 5)
     assert nama_attempts.readiness(world.engine) is None
 
 
@@ -377,7 +373,13 @@ def test_migrated_students_keep_their_state_and_get_no_psy(world, monkeypatch):
     assert resumed["response"]["data"]["resumed"] is True
     assert service.student_start_attempt({"package": "PSY_ANX"}, student(100))["error_code"] == "not_entitled"
     allocation = service.allocate({"stu_id": 103, "request_key": "alloc-103-key"}, {"user_id": 1, "role": "ins"})
-    assert allocation["error_code"] == "insufficient"  # legacy credits need an explicit scope; no ordinary NAMA
+    assert "error" not in allocation  # converted units are ordinary NAMA under the current policy
+    with Session(world.engine) as session:
+        assert nama.balance_view(session, 1)["remaining"] == 4
+        # Migrated students hold limited historical assignments, not inventory, and no debit.
+        assert session.execute(
+            select(NamaAssignment.source).where(NamaAssignment.stu_user_id == 100)
+        ).scalar_one() == "legacy_migrated"
     with Session(world.engine) as session:
         assert nama.report_access(session, 105, {"AG": {"permission": 0, "limit": 1}})["AG"]["limit"] == 1
 
@@ -386,7 +388,7 @@ def test_rerun_is_a_no_op(world):
     plan, _ = convert(world)
     before = [
         count(world.engine, model)
-        for model in (NamaLegacyCredit, NamaAssignment, NamaEntitlement, NamaPackageAttempt, CapacityLog)
+        for model in (NamaRequest, NamaAssignment, NamaEntitlement, NamaPackageAttempt, CapacityLog)
     ]
     with Session(world.engine) as session:
         again = plan_of(world, session)
@@ -395,7 +397,7 @@ def test_rerun_is_a_no_op(world):
         session.commit()
     after = [
         count(world.engine, model)
-        for model in (NamaLegacyCredit, NamaAssignment, NamaEntitlement, NamaPackageAttempt, CapacityLog)
+        for model in (NamaRequest, NamaAssignment, NamaEntitlement, NamaPackageAttempt, CapacityLog)
     ]
     assert after == before
 
@@ -408,7 +410,7 @@ def test_stale_plan_is_rejected(world):
     world.source.commit()
     with Session(world.engine) as session, pytest.raises(conv.ConversionError, match="changed since preflight"):
         conv.apply_plan(session, plan_of(world, session), plan.run_key)
-    assert count(world.engine, NamaLegacyCredit) == 0
+    assert count(world.engine, NamaRequest) == 0
 
 
 def test_interrupted_apply_rolls_back_completely(world, monkeypatch):
@@ -427,7 +429,7 @@ def test_interrupted_apply_rolls_back_completely(world, monkeypatch):
         with pytest.raises(RuntimeError):
             conv.apply_plan(session, plan, plan.run_key)
         session.rollback()
-    for model in (NamaLegacyCredit, NamaAssignment, NamaEntitlement, NamaPackageAttempt, NamaConversionRun):
+    for model in (NamaRequest, NamaAssignment, NamaEntitlement, NamaPackageAttempt, NamaConversionRun):
         assert count(world.engine, model) == 0
     with Session(world.engine) as session:
         assert session.execute(select(func.sum(CapacityPackage.allowed))).scalar_one() > 0
@@ -453,7 +455,7 @@ def test_reconciled_accounts_map_to_their_keeper(world):
         plan = plan_of(world, session)
         session.rollback()
     assert plan.rights[1] == {"AG": 7, "SCL": 5}
-    assert plan.credits[1] == {"AG+SCL": 5, "AG": 2}
+    assert plan.credits[1] == 7
 
 
 @pytest.mark.parametrize(
@@ -522,7 +524,8 @@ def test_verify_catches_tampering_and_a_changed_source(world):
     with Session(world.engine) as session:
         session.execute(
             text(
-                "UPDATE nama_legacy_credit SET allowed = allowed + 1, total_allowed = total_allowed + 1 WHERE owner_user_id = 2"
+                "UPDATE capacity_package SET allowed = allowed + 1, total_allowed = total_allowed + 1 "
+                "WHERE user_id = 2 AND package_name = 'NAMA'"
             )
         )
         session.commit()
@@ -530,7 +533,7 @@ def test_verify_catches_tampering_and_a_changed_source(world):
     world.source.commit()
     with Session(world.engine) as session:
         codes = {p["code"] for p in conv.verify(session, snapshot(world), mark=False)}
-    assert {"source_changed_since_apply", "rights_not_conserved"} <= codes
+    assert {"source_changed_since_apply", "nama_total_differs"} <= codes
 
 
 def test_readiness_needs_a_verified_conversion(world, monkeypatch):

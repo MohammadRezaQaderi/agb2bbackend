@@ -44,24 +44,6 @@ TABLES = {
             CONSTRAINT [ck_nama_account_policy_rules] CHECK (ISJSON([psy_rules_json]) = 1)
         )
     """,
-    "nama_legacy_credit": """
-        CREATE TABLE {schema}.[nama_legacy_credit] (
-            [id] INT IDENTITY(1, 1) PRIMARY KEY,
-            [owner_user_id] INT NOT NULL,
-            [scope] VARCHAR(10) NOT NULL,
-            [total_allowed] INT NOT NULL DEFAULT 0,
-            [allowed] INT NOT NULL DEFAULT 0,
-            [used] INT NOT NULL DEFAULT 0,
-            [conversion_run] VARCHAR(64) NULL,
-            [created_time] DATETIME NULL DEFAULT GETDATE(),
-            [edited_time] DATETIME NULL DEFAULT GETDATE(),
-            CONSTRAINT [fk_nama_legacy_credit_user] FOREIGN KEY ([owner_user_id]) REFERENCES {schema}.[users]([user_id]),
-            CONSTRAINT [uq_nama_legacy_credit_owner_scope] UNIQUE ([owner_user_id], [scope]),
-            CONSTRAINT [ck_nama_legacy_credit_scope] CHECK ([scope] IN ('AG+SCL', 'AG', 'SCL')),
-            CONSTRAINT [ck_nama_legacy_credit_counts]
-                CHECK ([allowed] >= 0 AND [used] >= 0 AND [total_allowed] = [allowed] + [used])
-        )
-    """,
     "nama_request": """
         CREATE TABLE {schema}.[nama_request] (
             [id] INT IDENTITY(1, 1) PRIMARY KEY,
@@ -87,7 +69,6 @@ TABLES = {
             [stu_user_id] INT NOT NULL,
             [owner_user_id] INT NOT NULL,
             [source] VARCHAR(20) NOT NULL,
-            [legacy_credit_id] INT NULL,
             [request_id] INT NULL,
             [snapshot_json] NVARCHAR(MAX) NOT NULL,
             [future_psy_attempts] INT NOT NULL DEFAULT 0,
@@ -97,11 +78,9 @@ TABLES = {
             CONSTRAINT [uq_nama_assignment_student] UNIQUE ([stu_user_id]),
             CONSTRAINT [fk_nama_assignment_student] FOREIGN KEY ([stu_user_id]) REFERENCES {schema}.[stu]([user_id]),
             CONSTRAINT [fk_nama_assignment_owner] FOREIGN KEY ([owner_user_id]) REFERENCES {schema}.[users]([user_id]),
-            CONSTRAINT [fk_nama_assignment_credit]
-                FOREIGN KEY ([legacy_credit_id]) REFERENCES {schema}.[nama_legacy_credit]([id]),
             CONSTRAINT [fk_nama_assignment_request] FOREIGN KEY ([request_id]) REFERENCES {schema}.[nama_request]([id]),
             CONSTRAINT [ck_nama_assignment_source]
-                CHECK ([source] IN ('ordinary', 'legacy_credit', 'legacy_migrated')),
+                CHECK ([source] IN ('ordinary', 'legacy_migrated')),
             CONSTRAINT [ck_nama_assignment_future] CHECK ([future_psy_attempts] >= 0),
             CONSTRAINT [ck_nama_assignment_snapshot] CHECK (ISJSON([snapshot_json]) = 1)
         )
@@ -180,7 +159,6 @@ TABLES = {
 }
 TABLE_ORDER = (
     "nama_account_policy",
-    "nama_legacy_credit",
     "nama_request",
     "nama_assignment",
     "nama_entitlement",

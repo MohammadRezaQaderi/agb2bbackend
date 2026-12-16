@@ -35,7 +35,6 @@ from helper.db.sqlalchemy.models import (
     NamaAccountPolicy,
     NamaAssignment,
     NamaEntitlement,
-    NamaLegacyCredit,
     NamaRequest,
     QuizAttempt,
     Student,
@@ -52,8 +51,6 @@ MANAGER_RELATION = {
 }
 CORE_ATTEMPTS = {"AG": 1, "SCL": 1}
 PSY_ATTEMPTS = 4
-LEGACY_SCOPES = {"AG+SCL": ("AG", "SCL"), "AG": ("AG",), "SCL": ("SCL",)}
-LEGACY_LEDGER_PREFIX = "NAMA_LEGACY:"
 MAX_CHARGE = 100_000
 REQUEST_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:\-]{8,100}")
 
@@ -70,8 +67,6 @@ MESSAGES = {
     "insufficient": "ظرفیت نمای شما کافی نیست.",
     "nothing_permitted": "سیاست دسترسی حساب شما هیچ آزمونی را مجاز نمی‌داند.",
     "legacy_unreconciled": "این دانش‌آموز دسترسی‌های قدیمی دارد و باید ابتدا توسط پشتیبانی تطبیق داده شود.",
-    "credit_not_found": "اعتبار محدود قدیمی یافت نشد.",
-    "credit_blocked": "این اعتبار شامل آزمونی است که سیاست فعلی حساب آن را مجاز نمی‌داند.",
     "not_entitled": "این دانش‌آموز مجوز این آزمون را ندارد.",
     "quota_exhausted": "سهمیه این آزمون برای دانش‌آموز تمام شده است.",
     "busy": "درخواست هم‌زمان دیگری در حال انجام است؛ لطفاً دوباره تلاش کنید.",
@@ -343,27 +338,6 @@ def _debit_ordinary(session: Session, owner_user_id: int) -> CapacityLog:
     )
 
 
-def _debit_legacy(session: Session, credit_row: NamaLegacyCredit) -> CapacityLog:
-    result = session.execute(
-        update(NamaLegacyCredit)
-        .where(NamaLegacyCredit.id == credit_row.id, NamaLegacyCredit.allowed >= 1)
-        .values(allowed=NamaLegacyCredit.allowed - 1, used=NamaLegacyCredit.used + 1)
-    )
-    if result.rowcount != 1:
-        raise NamaError("insufficient")
-    _refresh(session, credit_row)
-    return _log(
-        session,
-        user_id=credit_row.owner_user_id,
-        capacity_id=None,
-        package_id=None,
-        package_name=f"{LEGACY_LEDGER_PREFIX}{credit_row.scope}",
-        allowed=credit_row.allowed,
-        used=credit_row.used,
-        change=-1,
-    )
-
-
 def grant_registration(session: Session, user_id: int) -> bool:
     """One ordinary NAMA unit for a newly registered ins/sch/ocon account, exactly once."""
     if eligible_account(session, user_id) is None:
@@ -395,10 +369,9 @@ def grant_registration(session: Session, user_id: int) -> bool:
     return True
 
 
-def legacy_credit_composition(remaining_ag: int, remaining_scl: int) -> dict[str, int]:
-    """Exact restricted units for unused legacy AG/SCL balances (NAMA-04 conversion contract)."""
-    ag, scl = max(int(remaining_ag or 0), 0), max(int(remaining_scl or 0), 0)
-    return {"AG+SCL": min(ag, scl), "AG": max(ag - scl, 0), "SCL": max(scl - ag, 0)}
+def legacy_nama_units(remaining_ag: int, remaining_scl: int) -> int:
+    """Unused legacy AG/SCL capacity becomes ordinary NAMA: max(remaining AG, remaining SCL)."""
+    return max(int(remaining_ag or 0), int(remaining_scl or 0), 0)
 
 
 # --------------------------------------------------------------------------- idempotency
@@ -503,7 +476,6 @@ def allocate(
     request: NamaRequest,
     actor: Actor,
     stu_user_id: Any,
-    legacy_credit_id: Any = None,
 ) -> dict[str, Any]:
     if actor.kind != "user" or actor.role not in CAPACITY_ROLES:
         raise NamaError("forbidden")
@@ -520,32 +492,14 @@ def allocate(
     if has_legacy_entitlement(session, student.user_id):
         raise NamaError("legacy_unreconciled")
 
-    credit_row = None
-    if legacy_credit_id in (None, ""):
-        source = "ordinary"
-        packages = effective_scope(policy)
-        future = PSY_ATTEMPTS if policy["psy_default"] else 0
-        if not any(packages.values()):
-            raise NamaError("nothing_permitted")
-        entry = _debit_ordinary(session, owner_user_id)
-    else:
-        source = "legacy_credit"
-        try:
-            credit_id = int(legacy_credit_id)
-        except (TypeError, ValueError):
-            raise NamaError("invalid", "legacy_credit_id must be an integer") from None
-        credit_row = session.execute(
-            _locked(select(NamaLegacyCredit).where(NamaLegacyCredit.id == credit_id), NamaLegacyCredit)
-        ).scalars().first()
-        if credit_row is None or credit_row.owner_user_id != owner_user_id:
-            raise NamaError("credit_not_found")
-        scope = LEGACY_SCOPES[credit_row.scope]
-        blocked = [name for name in scope if not package_allowed(policy, name)]
-        if blocked:
-            raise NamaError("credit_blocked", {"blocked_by_policy": blocked})
-        packages = {name: (1 if name in scope else 0) for name in registry_packages()}
-        future = 0
-        entry = _debit_legacy(session, credit_row)
+    # One unified balance: the current policy at this moment decides the student's packages,
+    # whatever purchase or charge the unit came from.
+    source = "ordinary"
+    packages = effective_scope(policy)
+    future = PSY_ATTEMPTS if policy["psy_default"] else 0
+    if not any(packages.values()):
+        raise NamaError("nothing_permitted")  # nothing consumed
+    entry = _debit_ordinary(session, owner_user_id)
 
     snapshot = {
         "source": source,
@@ -559,7 +513,6 @@ def allocate(
         stu_user_id=student.user_id,
         owner_user_id=owner_user_id,
         source=source,
-        legacy_credit_id=credit_row.id if credit_row else None,
         request_id=request.id,
         snapshot_json=json.dumps(snapshot, sort_keys=True),
         future_psy_attempts=future,
@@ -777,33 +730,20 @@ def entitled_packages(session: Session, stu_user_id: int) -> set[str]:
 
 
 def balance_view(session: Session, owner_user_id: int) -> dict[str, Any]:
-    policy = get_policy(session, owner_user_id)
+    """The account's single NAMA inventory plus its current policy (kept separate).
+
+    granted   = every unit ever added (registration grant, admin charge, purchase, conversion)
+    allocated = units consumed by allocations to students
+    remaining = units available for the next allocation, under whatever the policy is then
+    Students migrated with historical access hold assignments without any debit; they are not
+    counted as allocated.
+    """
     row = nama_row(session, owner_user_id, create=False, lock=False)
-    ordinary = {
-        "allowed": int(row.allowed or 0) if row else 0,
-        "used": int(row.used or 0) if row else 0,
-        "total_allowed": int(row.total_allowed or 0) if row else 0,
-    }
-    credits = []
-    for credit_row in session.execute(
-        select(NamaLegacyCredit).where(NamaLegacyCredit.owner_user_id == owner_user_id).order_by(NamaLegacyCredit.id)
-    ).scalars():
-        blocked = [name for name in LEGACY_SCOPES[credit_row.scope] if not package_allowed(policy, name)]
-        credits.append(
-            {
-                "id": credit_row.id,
-                "scope": list(LEGACY_SCOPES[credit_row.scope]),
-                "allowed": credit_row.allowed,
-                "used": credit_row.used,
-                "total_allowed": credit_row.total_allowed,
-                "blocked_by_policy": blocked,
-            }
-        )
     return {
-        "ordinary": ordinary,
-        "legacy_credits": credits,
-        "available": ordinary["allowed"] + sum(item["allowed"] for item in credits if not item["blocked_by_policy"]),
-        "policy": policy,
+        "granted": int(row.total_allowed or 0) if row else 0,
+        "allocated": int(row.used or 0) if row else 0,
+        "remaining": int(row.allowed or 0) if row else 0,
+        "policy": get_policy(session, owner_user_id),
     }
 
 
@@ -818,7 +758,7 @@ def history(session: Session, owner_user_id: int, *, before_id: Any = None, limi
         .outerjoin(NamaRequest, NamaRequest.capacity_log_id == CapacityLog.id)
         .where(
             CapacityLog.user_id == owner_user_id,
-            (CapacityLog.package_name == NAMA_PACKAGE) | CapacityLog.package_name.like(f"{LEGACY_LEDGER_PREFIX}%"),
+            CapacityLog.package_name == NAMA_PACKAGE,
         )
         .order_by(CapacityLog.id.desc())
         .limit(limit)
@@ -831,9 +771,7 @@ def history(session: Session, owner_user_id: int, *, before_id: Any = None, limi
             {
                 "id": log.id,
                 "time": log.created_time,
-                "pool": "ordinary" if log.package_name == NAMA_PACKAGE else "legacy",
-                "scope": None if log.package_name == NAMA_PACKAGE else log.package_name[len(LEGACY_LEDGER_PREFIX):],
-                "action": action or ("legacy_conversion" if log.package_name != NAMA_PACKAGE else "adjustment"),
+                "action": action or "adjustment",
                 "actor": actor_kind,
                 "change": log.change,
                 "allowed_after": log.allowed,

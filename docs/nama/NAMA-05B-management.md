@@ -4,12 +4,37 @@ Backend changes that support the simplified management frontend. Everything stay
 `AG_NAMA_ENABLED`; legacy behaviour before the cutover is unchanged except for two
 corrections that apply in both modes (marked **both modes** below).
 
+## 0. Revision: one NAMA inventory (owner decision)
+
+Each INS/SCH/OCON account has exactly **one** NAMA balance and **one** current policy.
+
+* Purchases, admin charges, the signup grant and the legacy conversion all add to the same
+  balance. None of them records or depends on a policy.
+* Only allocation reads the policy current at that moment and stores it in the student's
+  immutable snapshot. Later policy changes affect later allocations only.
+* Example: buy 10, allocate 7 (3 left), buy 10 (13 left), the admin prohibits AG; the next
+  allocation leaves 12 and gives the student SCL and permitted PSY without AG, while the first
+  seven keep AG.
+* A policy that permits nothing makes allocation fail with `nothing_permitted` and consume
+  nothing; it never blocks purchasing or charging.
+* Unused legacy AG/SCL capacity converts to `max(remaining AG, remaining SCL)` ordinary units.
+  `legacy_migrated` assignments (students who already had AG and/or SCL) stay limited to
+  their historical access, carry no future PSY, and are not counted as allocated inventory.
+
+Removed (never deployed): the `nama_legacy_credit` table and DDL, `NamaAssignment.legacy_credit_id`,
+the `legacy_credit` assignment source, `legacy_credit_id` on `ag_nama_allocate` (ignored if
+still sent), `credit_not_found` / `credit_blocked`, `legacy_credit_composition`, the
+`NAMA_LEGACY:*` ledger rows, and `ordinary` / `legacy_credits` / `available` in balance
+responses.
+
+`ag_nama_get_balance` (management and admin) now returns
+`{granted, allocated, remaining, policy}`.
+
 ## 1. Student identity lock
 
 Module: `helper/student_lifecycle.py`.
 
-Once a student has **any** `nama_assignment` row (`ordinary`, `legacy_credit` or
-`legacy_migrated`):
+Once a student has **any** `nama_assignment` row (`ordinary` or `legacy_migrated`):
 
 | Operation | Result |
 |---|---|
@@ -67,7 +92,7 @@ five queries regardless of page size (`helper/nama_overview.list_summaries`):
 ```json
 "nama": {
   "assigned": true,
-  "source": "ordinary | legacy_credit | legacy_migrated | null",
+  "source": "ordinary | legacy_migrated | null",
   "packages": {
     "AG":  {"package": "AG", "allowed": 1, "used": 1, "remaining": 0, "completed": 1,
             "in_progress": 0, "start": 1, "report": 0, "report_status": "ready"},
@@ -104,9 +129,8 @@ Role-scoped by the stored relation. Only active (non-archived) students are coun
 * Student counts and attempt counts are separate. PSY counts are attempts; AG/SCL have one
   attempt each, so their numbers are also students.
 * `consultants` only for INS/SCH; `nama_available` only for INS/SCH/OCON (never CON). It is
-  `nama.balance_view(...)["available"]`: ordinary balance plus restricted credits that the
-  current policy does not block. Ordinary credits, restricted credits and the policy stay
-  separate internally; the policy/ledger/legacy-credit APIs remain for the admin frontend.
+  `nama.balance_view(...)["remaining"]`, the one NAMA balance, whatever the current policy.
+  The policy and ledger APIs remain for the admin frontend.
 * `reports_ready` counts attempts whose `report_status` is `ready` (NAMA attempts).
   Historical PDFs of migrated students are not scanned here.
 
@@ -146,8 +170,11 @@ of old orders/callbacks are unchanged.
 allocation, student self-edit, cross-tenant edits, deletion guard, no remove/refund action,
 edit/allocation race, archive authorization, idempotency and audit, archive keeps NAMA and
 permissions, archived allocation refused, active/archived/all filters, NAMA list summaries
-and their constant query count, restricted summaries, role-scoped dashboard and blocked
-credits, tier validation/boundaries/schedule version/order price.
+and their constant query count, historical-access summaries, role-scoped dashboard, the
+single balance under any policy, migrated assignments not counted as consumption, tier
+validation/boundaries/schedule version/order price. `tests/test_nama_core.py` covers the
+owner's buy-10 / allocate-7 / buy-10 / prohibit-AG example; `tests/test_nama_conversion.py`
+covers the `max(AG, SCL)` conversion.
 
 SQLite proves the rules and outcomes, not SQL Server locking; add "profile edit vs.
 allocation of the same student" to the physical SQL Server test plan.

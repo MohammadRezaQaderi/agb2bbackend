@@ -1,5 +1,7 @@
 # NAMA-02 — Core implementation and API contracts
 
+> **Revised in NAMA-05B (owner decision):** there is exactly one unallocated NAMA balance per INS/SCH/OCON account. Restricted legacy credits/lots no longer exist; unused legacy AG/SCL capacity converts to `max(remaining AG, remaining SCL)` ordinary units. Only allocation captures the current policy. Passages below that describe restricted inventory are superseded (see `NAMA-05B-management.md` §0).
+
 Code: `helper/nama.py` (domain, one transaction per call), `services/nama_service.py` (gateway
 handlers), `helper/db/nama_migration.py` (schema), `scripts/nama_sync_packages.py` (future
 packages). Tests: `tests/test_nama_core.py`.
@@ -24,11 +26,10 @@ The schema alters no existing table, so creating it early is harmless.
 | Table | Key constraints | Purpose |
 |---|---|---|
 | `capacity_package` row `package_name='NAMA'` (existing table) | existing unique (user, package) | ordinary balance: `allowed` (available), `used`, `total_allowed`; invariant `allowed + used = total_allowed` |
-| `capacity_logs` (existing) | — | ledger: `NAMA` rows for the ordinary pool, `NAMA_LEGACY:<scope>` rows for restricted credits |
+| `capacity_logs` (existing) | — | ledger: `NAMA` rows for the one balance |
 | `nama_account_policy` | PK owner | current policy: `ag_allowed`, `scl_allowed`, `psy_default_allowed`, `psy_rules_json` (exceptions), `version` |
-| `nama_legacy_credit` | UNIQUE (owner, scope); CHECK scope ∈ {AG+SCL, AG, SCL}; CHECK `total = allowed + used`, both ≥ 0 | restricted inventory from legacy AG/SCL (filled by NAMA-04 only) |
 | `nama_request` | UNIQUE (actor_kind, actor_id, request_key) | idempotency + audit: action, target, owner, student, ledger row, stored result |
-| `nama_assignment` | **UNIQUE (stu_user_id)**; CHECK source ∈ {ordinary, legacy_credit, legacy_migrated} | one NAMA per student, immutable `snapshot_json` |
+| `nama_assignment` | **UNIQUE (stu_user_id)**; CHECK source ∈ {ordinary, legacy_migrated} | one NAMA per student, immutable `snapshot_json` |
 | `nama_entitlement` | UNIQUE (stu, package); CHECK `0 ≤ used ≤ allowed` | package quota; start/report flags stay in `student_package_access` |
 
 `student_package_access` keeps its meaning: `permission` = may start, `limit` = may view reports.
@@ -72,7 +73,7 @@ Error codes:
 * `account_not_found`, `student_not_found` (also used for another tenant's student),
   `student_archived`;
 * `already_assigned`, `insufficient`, `nothing_permitted`, `legacy_unreconciled`;
-* `credit_not_found`, `credit_blocked`, `not_entitled`, `quota_exhausted`;
+* `not_entitled`, `quota_exhausted`;
 * `busy` (lock or concurrent conflict; retry with the same key).
 
 `request_key`: 8–100 characters of `A-Z a-z 0-9 . _ : -`. Generate one per user intent
@@ -83,7 +84,7 @@ Error codes:
 | action_type | request_data | data |
 |---|---|---|
 | `ag_nama_charge` | `{phone, count (1..100000), request_key}` | `{user_id, charged, balance:{allowed,used,total_allowed}[, replayed]}` |
-| `ag_nama_get_balance` | `{phone}` | `{user_id, role, ordinary, legacy_credits[], available, policy}` |
+| `ag_nama_get_balance` | `{phone}` | `{user_id, role, granted, allocated, remaining, policy}` |
 | `ag_nama_get_policy` | `{phone}` | `{user_id, policy:{ag, scl, psy_default, psy:{PKG:bool}, version}}` |
 | `ag_nama_set_policy` | `{phone, ag?, scl?, psy_default?, psy?:{PKG:0\|1}, request_key?}` | `{user_id, old, new}` |
 | `ag_nama_get_capacity_history` | `{phone, before_id?, limit? (≤200)}` | `{user_id, entries[]}` |
@@ -96,9 +97,9 @@ Error codes:
 
 | action_type | roles | request_data | data |
 |---|---|---|---|
-| `ag_nama_get_balance` | ins, sch, ocon | `{}` | `{ordinary, legacy_credits:[{id, scope, allowed, used, total_allowed, blocked_by_policy}], available, policy}` |
-| `ag_nama_get_capacity_history` | ins, sch, ocon | `{before_id?, limit?}` | `{entries:[{id, time, pool, scope, action, actor, change, allowed_after, used_after, stu_id}]}` |
-| `ag_nama_allocate` | ins, sch, ocon | `{stu_id, request_key, legacy_credit_id?}` | `{assignment_id, stu_id, source, packages:{PKG:attempts}[, replayed]}` |
+| `ag_nama_get_balance` | ins, sch, ocon | `{}` | `{granted, allocated, remaining, policy}` |
+| `ag_nama_get_capacity_history` | ins, sch, ocon | `{before_id?, limit?}` | `{entries:[{id, time, action, actor, change, allowed_after, used_after, stu_id}]}` |
+| `ag_nama_allocate` | ins, sch, ocon | `{stu_id, request_key}` | `{assignment_id, stu_id, source, packages:{PKG:attempts}[, replayed]}` |
 | `ag_nama_get_student` | ins, sch, ocon, con | `{stu_id}` | see student view below |
 | `ag_nama_set_student_permissions` | ins, sch, ocon, con | `{stu_id, updates:[{package, start?:0\|1, report?:0\|1}]}` | `{stu_id, packages:{PKG:{start, report}}}` |
 | `ag_change_student_access` (existing, NAMA mode) | ins, sch, ocon, con | `{stu_id, kind, permission, limit}` | as above |
@@ -107,8 +108,9 @@ Error codes:
 * **Relations:** ins/sch act on `stu.owner_user_id`; ocon and con act on
   `stu.consultant_user_id`. Everything is read from the database; no client-supplied ids are
   trusted.
-* **Available balance:** `available` counts the ordinary balance plus legacy credits not
-  blocked by the current policy. Nothing is counted twice.
+* **Balance:** one inventory per account: `granted` (all units ever added), `allocated`
+  (consumed by allocations) and `remaining`. The policy is returned beside it and never
+  changes it. Migrated students with historical access are not counted as allocated.
 
 ### Student — `POST /ags_api/select_request`
 
@@ -124,10 +126,9 @@ Error codes:
 * **Snapshot** (`snapshot_json`): source, policy version, the whole policy, resolved
   `packages`, the PSY `registry` at that moment, and the future rule. Policy edits never
   touch snapshots or entitlements.
-* **Legacy credit allocation:**
-  * the credit's packages get 1 attempt each, with no PSY and no future packages;
-  * it is refused with `credit_blocked` while the current policy prohibits any of them;
-  * the credit itself is kept, but leaves `available` until the conflict is resolved.
+* **Every allocation** uses the one balance and the policy current at that moment, whatever
+  purchase, charge or conversion the unit came from. A policy that permits nothing is refused
+  with `nothing_permitted` and consumes nothing.
 * **Legacy migrated student** (`create_legacy_migrated_assignment`, used by NAMA-04):
   * AG and/or SCL with 1 attempt each, where `attempts_used` carries the old consumption;
   * no debit and no ledger row, and existing flags, answers and reports are untouched.
@@ -140,7 +141,7 @@ Error codes:
   * Each package missing from the snapshot registry gets one entitlement row, 4 attempts,
     flags 0/0.
   * Existing rows are never changed, so a second run is a no-op.
-  * Restricted assignments are skipped. Nothing runs on start-up.
+  * Migrated (`legacy_migrated`) assignments are skipped. Nothing runs on start-up.
 
 ## 6. SQL Server verification (not done; needs an isolated test database)
 
@@ -158,7 +159,7 @@ They don't prove SQL Server locking. On an isolated SQL Server test database
 4. **Policy race:** alternate `ag_nama_set_policy scl=0/1` with allocations. Every
    snapshot's `policy.scl` must equal "the SCL entitlement exists".
 5. **Deadlocks:** watch `sys.dm_tran_locks` and the deadlock graph (extended events). The
-   lock order is policy → capacity/credit → student rows, so no cycle is expected.
+   lock order is policy → student row → NAMA capacity row, so no cycle is expected.
 6. **Reconciliation:** run `nama.ledger_totals` against `capacity_package` for every account.
 
 NAMA-03 adds steps 7–13 for package attempts: see `docs/nama/NAMA-03-attempts.md` §7.

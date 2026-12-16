@@ -393,14 +393,24 @@ def test_dashboard_is_role_scoped_and_separates_students_from_attempts(db):
     assert other["students"]["with_nama"] == 0 and other["attempts"]["completed"] == 0
 
 
-def test_dashboard_available_excludes_policy_blocked_legacy_credits(db):
-    from helper.db.sqlalchemy.models import NamaLegacyCredit
+def test_dashboard_shows_the_single_balance_whatever_the_policy(db):
+    data(charge(3))
+    service.admin_set_policy({"phone": "09110000001", "ag": 0, "scl": 0}, {"id": 7})
+    assert data(service.get_dashboard({}, actor("ins", INS)))["nama_available"] == 3
 
+
+def test_migrated_assignment_is_not_counted_as_consumption(db):
+    data(charge(2))
     with create_session() as session:
-        session.add(NamaLegacyCredit(owner_user_id=INS, scope="SCL", allowed=2, used=0, total_allowed=2))
+        nama.create_legacy_migrated_assignment(session, STU_INS, INS, {"AG": 1}, evidence="synthetic")
         session.commit()
-    service.admin_set_policy({"phone": "09110000001", "scl": 0}, {"id": 7})
-    assert data(service.get_dashboard({}, actor("ins", INS)))["nama_available"] == 0
+    view = data(service.get_balance({}, actor("ins", INS)))
+    assert (view["granted"], view["allocated"], view["remaining"]) == (2, 0, 2)
+    assert data(service.get_dashboard({}, actor("ins", INS)))["students"]["with_nama"] == 1
+    # Still protected: no second allocation, no edit.
+    assert allocate(STU_INS)["error_code"] == "already_assigned"
+    token, _, _ = edit(institute_service, STU_INS, (INS, "ins"))
+    assert token is None
 
 
 # ----------------------------------------------------------------------------- price tiers

@@ -233,10 +233,8 @@ def allocate(request_data: dict, user_info: dict) -> dict:
             actor,
             request_data.get("request_key"),
             "allocate",
-            f"student:{stu_id}:credit:{request_data.get('legacy_credit_id') or 'ordinary'}",
-            lambda session, request: nama.allocate(
-                session, request, actor, stu_id, request_data.get("legacy_credit_id")
-            ),
+            f"student:{stu_id}",
+            lambda session, request: nama.allocate(session, request, actor, stu_id),
             on_conflict=conflict,
         )
 

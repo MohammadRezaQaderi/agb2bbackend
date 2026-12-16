@@ -18,7 +18,7 @@ is exactly as before: attempt keys, outbox and history are not used.
 - Start permission (`student_package_access.permission`) gates starting **and** answering.
   Report permission (`student_package_access.limit`) gates the student's own report access.
   They are independent; managers keep report access whatever the student's flags are.
-- Migrated students keep restricted AG/SCL entitlements and get no PSY.
+- Migrated students keep their historical AG/SCL entitlements (no more) and get no PSY.
 
 ## 2. Schema (additive, staged)
 

@@ -1,5 +1,7 @@
 # NAMA-01 — Product unification: discovery and implementation design
 
+> **Revised in NAMA-05B (owner decision):** there is exactly one unallocated NAMA balance per INS/SCH/OCON account. Restricted legacy credits/lots no longer exist; unused legacy AG/SCL capacity converts to `max(remaining AG, remaining SCL)` ordinary units. Only allocation captures the current policy. Passages below that describe restricted inventory are superseded (see `NAMA-05B-management.md` §0).
+
 Read-only pass. No source, database, Redis or template changes were made.
 "Fact" = verified in source at the commits below. "Design" = proposal for NAMA-02..07.
 
@@ -11,9 +13,9 @@ Read-only pass. No source, database, Redis or template changes were made.
 | Signup | Each new ins/sch/ocon gets exactly **1 ordinary NAMA**, in the signup transaction and logged; con/stu get none; no AG/SCL/PSY rows under NAMA. Migrated accounts get no signup grant. | §17.2 |
 | Default policy | AG, SCL, all PSY and future PSY allowed. Only the admin edits policy. | §17.3 |
 | Legacy source | Production `AGB2B` has **AG and SCL only**; PSY never reached production and all earlier payments are tests. No PSY legacy rights exist. | §11 (PSY parts), §17.5 |
-| Unused legacy balance | Per account: AG+SCL units = `min(ag, scl)`, AG-only = `ag − scl` if positive, SCL-only = `scl − ag` if positive (total `max(ag, scl)`), held as **restricted legacy credits** with no PSY. Example: 3 AG, 5 SCL → 3 AG+SCL, 2 SCL-only. | §11 A (the layered algorithm) |
+| Unused legacy balance | Per account: `max(ag, scl)` units added to the one ordinary NAMA balance (NAMA-05B revision; the earlier restricted-credit split is withdrawn). Example: 3 AG, 5 SCL → 5 NAMA. No PSY rights are imported. | §11 A (the layered algorithm) |
 | Existing students | AG and/or SCL entitlement → `legacy_migrated` assignment for those packages with the old consumption carried over; no inventory debit, no fabricated ledger rows, no PSY, no new attempts, first cycle stays. Students with neither get nothing; ambiguous rows are reported, not guessed. | §11 B, §17.4 |
-| Policy conflict | A restricted credit that the current policy conflicts with is kept but cannot be allocated until an authorised resolution. | §11 D |
+| Policy conflict | None possible: unallocated NAMA carries no policy; the current policy applies at allocation. | §11 D |
 | Payments | Test payments may be cleaned from the destination in NAMA-04; nothing is deleted in NAMA-02; Mellat stays. | — |
 | Admin UI | Backend actions only now; a small separate admin frontend comes later. | §17.7 |
 
@@ -23,8 +25,8 @@ Read-only pass. No source, database, Redis or template changes were made.
   `nama_request`, not in new `capacity_logs` columns.
   *Reason:* the ORM maps every column, so altering a shared table would break the running
   application before the migration; additive tables keep it compatible until cutover.
-* **Legacy credits** are aggregated per account and scope (`nama_legacy_credit`) instead of
-  per conversion lot.
+* **Legacy inventory** is not a separate table: converted units join the ordinary balance
+  (NAMA-05B revision; `nama_legacy_credit` was removed before any deployment).
 * **Activation:** behaviour switches only with `AG_NAMA_ENABLED=1`. The schema migration is
   separate (`helper/db/nama_migration.py`) and is not part of the regular live-migration
   list.
