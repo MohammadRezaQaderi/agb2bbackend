@@ -151,6 +151,8 @@ bounded queries; nothing reads report files, answers or scores.
 | `consultants` | INS/SCH only: consultants whose `owner_user_id` is the account |
 | `nama_available` | INS/SCH/OCON only (never CON): the one NAMA balance, `balance_view()["remaining"]` |
 
+Report metrics count **attempts with a ready report set**, not PDF files: one AG attempt publishes two PDFs (three for second cycle), one SCL attempt four, one PSY attempt its package's set. The dashboard labels this «نوبت‌های با کارنامه آماده». No filesystem scan is performed.
+
 Packages a student is not entitled to are never counted as incomplete. AG/SCL counts are
 students; PSY counts are attempts. Clients must not mix the two units.
 
