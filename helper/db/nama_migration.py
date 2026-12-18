@@ -208,8 +208,90 @@ ADMIN_SESSION_SQL = """
 """
 
 
+PRICING_TABLES = {
+    "nama_price_schedule": """
+        CREATE TABLE {schema}.[nama_price_schedule] (
+            [id] INT IDENTITY(1, 1) PRIMARY KEY,
+            [created_by_admin_id] INT NOT NULL,
+            [note] NVARCHAR(200) NULL,
+            [created_time] DATETIME NOT NULL DEFAULT GETDATE(),
+            CONSTRAINT [fk_nama_price_schedule_admin] FOREIGN KEY ([created_by_admin_id]) REFERENCES {schema}.[admins]([id])
+        )
+    """,
+    "nama_price_tier": """
+        CREATE TABLE {schema}.[nama_price_tier] (
+            [id] INT IDENTITY(1, 1) PRIMARY KEY,
+            [schedule_id] INT NOT NULL,
+            [position] INT NOT NULL,
+            [min_quantity] INT NOT NULL,
+            [unit_price_toman] BIGINT NOT NULL,
+            CONSTRAINT [fk_nama_price_tier_schedule] FOREIGN KEY ([schedule_id]) REFERENCES {schema}.[nama_price_schedule]([id]),
+            CONSTRAINT [uq_nama_price_tier_position] UNIQUE ([schedule_id], [position]),
+            CONSTRAINT [uq_nama_price_tier_min] UNIQUE ([schedule_id], [min_quantity]),
+            CONSTRAINT [ck_nama_price_tier_min] CHECK ([min_quantity] >= 1),
+            CONSTRAINT [ck_nama_price_tier_price] CHECK ([unit_price_toman] > 0)
+        )
+    """,
+    "nama_price_state": """
+        CREATE TABLE {schema}.[nama_price_state] (
+            [id] INT NOT NULL PRIMARY KEY,
+            [active_schedule_id] INT NULL,
+            [revision] INT NOT NULL DEFAULT 0,
+            [updated_time] DATETIME NULL,
+            [updated_by_admin_id] INT NULL,
+            CONSTRAINT [ck_nama_price_state_singleton] CHECK ([id] = 1),
+            CONSTRAINT [fk_nama_price_state_schedule] FOREIGN KEY ([active_schedule_id]) REFERENCES {schema}.[nama_price_schedule]([id]),
+            CONSTRAINT [fk_nama_price_state_admin] FOREIGN KEY ([updated_by_admin_id]) REFERENCES {schema}.[admins]([id])
+        )
+    """,
+    "nama_price_activation": """
+        CREATE TABLE {schema}.[nama_price_activation] (
+            [id] INT IDENTITY(1, 1) PRIMARY KEY,
+            [request_key] VARCHAR(100) NOT NULL,
+            [revision] INT NOT NULL,
+            [previous_schedule_id] INT NULL,
+            [new_schedule_id] INT NULL,
+            [admin_id] INT NOT NULL,
+            [created_time] DATETIME NOT NULL DEFAULT GETDATE(),
+            CONSTRAINT [uq_nama_price_activation_key] UNIQUE ([request_key]),
+            CONSTRAINT [uq_nama_price_activation_revision] UNIQUE ([revision]),
+            CONSTRAINT [fk_nama_price_activation_previous] FOREIGN KEY ([previous_schedule_id]) REFERENCES {schema}.[nama_price_schedule]([id]),
+            CONSTRAINT [fk_nama_price_activation_new] FOREIGN KEY ([new_schedule_id]) REFERENCES {schema}.[nama_price_schedule]([id]),
+            CONSTRAINT [fk_nama_price_activation_admin] FOREIGN KEY ([admin_id]) REFERENCES {schema}.[admins]([id])
+        )
+    """,
+}
+
+
+def migration_nama_pricing(conn, cursor, dry_run: bool) -> None:
+    """Admin-managed NAMA pricing (NAMA-07.1). Additive. Seeds the state row unconfigured
+    (no active schedule, checkout closed); no price is ever inserted by the migration."""
+    schema = quote_identifier(get_table_schema(cursor, "admins"))
+    for table_name, ddl in PRICING_TABLES.items():
+        if table_exists(cursor, table_name):
+            print(f"SKIP: {table_name} already exists")
+            continue
+        sql = ddl.format(schema=schema)
+        if dry_run:
+            print(f"DRY RUN: create {table_name}")
+            print(sql.strip())
+            continue
+        cursor.execute(sql)
+        print(f"APPLIED: created {table_name}")
+    seed = f"""
+        INSERT INTO {schema}.[nama_price_state] ([id], [active_schedule_id], [revision])
+        SELECT 1, NULL, 0 WHERE NOT EXISTS (SELECT 1 FROM {schema}.[nama_price_state] WHERE [id] = 1)
+    """
+    if dry_run:
+        print("DRY RUN: seed nama_price_state (unconfigured)")
+        return
+    cursor.execute(seed)
+    conn.commit()
+    print("APPLIED: nama_price_state ready (unconfigured unless already set)")
+
+
 # Staged tables outside the NAMA readiness gate (created by their own migration step).
-EXTRA_TABLES = {"admin_session": ADMIN_SESSION_SQL}
+EXTRA_TABLES = {"admin_session": ADMIN_SESSION_SQL, **PRICING_TABLES}
 
 
 def migration_admin_session(conn, cursor, dry_run: bool) -> None:
@@ -296,6 +378,7 @@ NAMA_MIGRATIONS: tuple[Migration, ...] = (
     Migration("2027_02_01_create_nama_conversion_run", migration_nama_tables),
     Migration("2027_02_01_allow_nama_purchase_items", migration_allow_nama_order_items),
     Migration("2027_03_01_create_admin_session", migration_admin_session),
+    Migration("2027_03_10_create_nama_pricing", migration_nama_pricing),
 )
 
 

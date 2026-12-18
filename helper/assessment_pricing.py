@@ -141,16 +141,12 @@ NAMA_PRICE_SOURCE = "nama_price_config"
 
 
 def nama_price_tiers() -> tuple[tuple[int, int], ...] | None:
-    """Server-authoritative ``((min_quantity, unit_price_toman), ...)`` or ``None`` (closed)."""
-    import config
+    """Server-authoritative ``((min_quantity, unit_price_toman), ...)`` or ``None`` (closed).
+    Admin-published prices when pricing is database-managed, else the environment
+    (see helper/nama_pricing.py for the precedence rule)."""
+    from helper import nama_pricing
 
-    if config.NAMA_PRICE_TIERS_INVALID:
-        return None
-    if config.NAMA_PRICE_TIERS:
-        return tuple(config.NAMA_PRICE_TIERS)
-    if config.NAMA_UNIT_PRICE_TOMAN is not None:
-        return ((1, config.NAMA_UNIT_PRICE_TOMAN),)
-    return None
+    return nama_pricing.snapshot().tiers
 
 
 def nama_unit_price(quantity: int, tiers: tuple[tuple[int, int], ...]) -> tuple[int, int]:
@@ -162,7 +158,7 @@ def nama_unit_price(quantity: int, tiers: tuple[tuple[int, int], ...]) -> tuple[
     return chosen
 
 
-def quote_nama_cart(items: list[dict]) -> dict:
+def quote_nama_cart(items: list[dict], session=None) -> dict:
     """Under NAMA the only product is NAMA, priced by the configured quantity tiers
     (AG_NAMA_PRICE_TIERS, or the single AG_NAMA_UNIT_PRICE_TOMAN)."""
     import config
@@ -177,7 +173,10 @@ def quote_nama_cart(items: list[dict]) -> dict:
     quantity = item.get("quantity")
     if type(quantity) is not int or not 1 <= quantity <= config.NAMA_MAX_PURCHASE_QUANTITY:
         raise ValueError("تعداد نما معتبر نیست.")
-    tiers = nama_price_tiers()
+    from helper import nama_pricing
+
+    pricing = nama_pricing.snapshot(session)  # one read: prices and their version always match
+    tiers = pricing.tiers
     if tiers is None:
         raise ProductUnavailableError("قیمت نما هنوز تعیین نشده است؛ خرید نما فعلاً ممکن نیست.")
     tier_min, unit = nama_unit_price(quantity, tiers)
@@ -192,6 +191,7 @@ def quote_nama_cart(items: list[dict]) -> dict:
         "currency": PRICE_CURRENCY,
         "available": True,
         "price_source": NAMA_PRICE_SOURCE,
+        "price_schedule_version": pricing.version,
         "tier_min_quantity": tier_min,
     }
     return {
@@ -205,18 +205,17 @@ def quote_nama_cart(items: list[dict]) -> dict:
 
 
 def nama_price_schedule_version() -> str:
-    tiers = nama_price_tiers() or ()
-    if len(tiers) == 1 and tiers[0][0] == 1:
-        return f"nama-unit-{tiers[0][1]}"
-    return "nama-tiers-" + "-".join(f"{minimum}x{price}" for minimum, price in tiers)
+    from helper import nama_pricing
+
+    return nama_pricing.snapshot().version or "nama-unpriced"
 
 
-def quote_purchase_cart(items: list[dict]) -> dict:
+def quote_purchase_cart(items: list[dict], session=None) -> dict:
     """Quote legacy AG/SCL tiers and PSY assessments with existing server rules."""
     import config
 
     if config.NAMA_ENABLED:
-        return quote_nama_cart(items)
+        return quote_nama_cart(items, session)
     if not isinstance(items, list) or not items:
         raise ValueError("سبد خرید خالی است.")
 

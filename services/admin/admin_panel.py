@@ -52,14 +52,19 @@ PAGE_SIZES = (10, 20, 50, 100)
 MUTATION_ACTIONS = (
     "ag_nama_charge",
     "ag_nama_set_policy",
+    "ag_admin_save_pricing_draft",
+    "ag_admin_activate_pricing",
     "ag_change_capacity",
     "ag_admin_signin",
     "ag_admin_signout",
 )
 # Business operations shown on the dashboard (sign-ins stay on the audit page).
-DASHBOARD_ACTIONS = ("ag_nama_charge", "ag_nama_set_policy", "ag_change_capacity")
+DASHBOARD_ACTIONS = ("ag_nama_charge", "ag_nama_set_policy", "ag_change_capacity", "ag_admin_activate_pricing")
 # Only these request fields are ever shown back from the audit log.
-AUDIT_DETAIL_KEYS = ("count", "reason", "ag", "scl", "psy_default", "psy", "kind", "phone")
+AUDIT_DETAIL_KEYS = (
+    "count", "reason", "ag", "scl", "psy_default", "psy", "kind", "phone",
+    "tiers", "note", "schedule_id", "expected_revision",
+)
 REPORT_PENDING = ("pending", "queued", "generating")
 
 
@@ -644,77 +649,107 @@ def _json(raw: Any) -> dict:
 # --------------------------------------------------------------------------- pricing
 
 
+def _pricing_call(method_type: str, work) -> dict:
+    """Pricing actions: PricingError carries an error_code the panel acts on (conflict etc.)."""
+    from helper import nama_pricing
+
+    try:
+        return _ok(method_type, work())
+    except nama_pricing.PricingError as exc:
+        return {**business_error(method_type, exc.message), "error_code": exc.code}
+    except PanelError as exc:
+        return business_error(method_type, str(exc))
+
+
 def get_pricing(request_data, admin_context=None, action_type="ag_admin_get_pricing") -> dict:
-    from helper import assessment_pricing
+    """The active NAMA prices, their source, saved schedules and publication history."""
+    from helper import nama_pricing
 
     def work():
-        tiers = assessment_pricing.nama_price_tiers()
-        source = "tiers" if config.NAMA_PRICE_TIERS else "unit" if config.NAMA_UNIT_PRICE_TOMAN is not None else None
+        with session_scope() as session:
+            data = nama_pricing.overview(session)
         return {
-            "configured": tiers is not None,
-            "invalid": bool(config.NAMA_PRICE_TIERS_INVALID),
-            "source": None if config.NAMA_PRICE_TIERS_INVALID else source,
-            "checkout_open": bool(config.NAMA_ENABLED and tiers is not None),
+            **data,
+            "checkout_open": bool(config.NAMA_ENABLED and data["configured"]),
             "nama_enabled": bool(config.NAMA_ENABLED),
-            "tiers": _tier_rows(tiers or ()),
-            "price_schedule_version": assessment_pricing.nama_price_schedule_version() if tiers else None,
             "max_tiers": config.NAMA_MAX_PRICE_TIERS,
             "max_quantity": config.NAMA_MAX_PURCHASE_QUANTITY,
+            "max_unit_price": nama_pricing.MAX_UNIT_PRICE_TOMAN,
             "env": {"tiers": "AG_NAMA_PRICE_TIERS", "unit": "AG_NAMA_UNIT_PRICE_TOMAN"},
-            "editable": False,
         }
 
-    return _run("SELECT", work)
-
-
-def _tier_rows(tiers) -> list[dict]:
-    rows = []
-    for index, (minimum, price) in enumerate(tiers):
-        upper = tiers[index + 1][0] - 1 if index + 1 < len(tiers) else None
-        rows.append({"min_quantity": minimum, "max_quantity": upper, "unit_price_toman": price})
-    return rows
+    return _pricing_call("SELECT", work)
 
 
 def validate_pricing(request_data, admin_context=None, action_type="ag_admin_validate_pricing") -> dict:
-    """Check a proposed tier table with the exact server parser; changes nothing.
+    """Check a proposed tier table with the server rules; changes nothing."""
+    from helper import nama_pricing
 
-    Prices are environment configuration (``AG_NAMA_PRICE_TIERS``); the result carries the
-    value an operator would set. Orders keep their own price snapshot either way.
-    """
     data = request_data if isinstance(request_data, dict) else {}
 
     def work():
-        tiers = data.get("tiers")
-        errors = []
-        if not isinstance(tiers, list) or not 1 <= len(tiers) <= config.NAMA_MAX_PRICE_TIERS:
-            raise PanelError(f"بین ۱ تا {config.NAMA_MAX_PRICE_TIERS} پله قیمت لازم است.")
-        parsed = []
-        for index, tier in enumerate(tiers, start=1):
-            minimum = tier.get("min_quantity") if isinstance(tier, dict) else None
-            price = tier.get("unit_price_toman") if isinstance(tier, dict) else None
-            if type(minimum) is not int or not 1 <= minimum <= config.NAMA_MAX_PURCHASE_QUANTITY:
-                errors.append({"tier": index, "field": "min_quantity", "message": "حداقل تعداد باید عدد صحیح مثبت باشد."})
-            if type(price) is not int or not 0 < price <= 2_000_000_000:
-                errors.append({"tier": index, "field": "unit_price_toman", "message": "قیمت باید عدد صحیح مثبت (تومان) باشد."})
-            parsed.append((minimum, price))
-        if not errors:
-            if parsed[0][0] != 1:
-                errors.append({"tier": 1, "field": "min_quantity", "message": "پله اول باید از تعداد ۱ شروع شود."})
-            for index, (earlier, later) in enumerate(zip(parsed, parsed[1:]), start=2):
-                if later[0] <= earlier[0]:
-                    errors.append({"tier": index, "field": "min_quantity", "message": "حداقل هر پله باید از پله قبل بیشتر باشد."})
-        env_value = ",".join(f"{minimum}:{price}" for minimum, price in parsed) if not errors else None
-        if env_value is not None:
-            checked, invalid = config._nama_price_tiers(env_value)
-            if invalid or checked is None:  # the server parser is authoritative
-                errors.append({"tier": None, "field": None, "message": "جدول قیمت معتبر نیست."})
-                env_value = None
+        tiers, errors = nama_pricing.validate_tiers(data.get("tiers"))
         return {
             "valid": not errors,
-            "errors": errors,
-            "tiers": _tier_rows(parsed) if not errors else [],
-            "env_name": "AG_NAMA_PRICE_TIERS",
-            "env_value": env_value,
+            "errors": [
+                {"tier": index + 1, "field": field, "message": message}
+                for index, problems in sorted(errors.items())
+                for field, message in problems.items()
+            ],
+            "tiers": nama_pricing.tier_ranges(tiers) if not errors else [],
         }
 
-    return _run("SELECT", work)
+    return _pricing_call("SELECT", work)
+
+
+def _admin_id(admin_context) -> int:
+    admin_id = (admin_context or {}).get("id")
+    if not admin_id:
+        raise PanelError("مدیر شناسایی نشد.")
+    return admin_id
+
+
+def _require_pricing_schema(session) -> None:
+    from helper import nama_pricing
+
+    if not nama_pricing.tables_ready(session.get_bind()):
+        raise PanelError("جدول‌های قیمت‌گذاری هنوز ایجاد نشده‌اند (مرحله 2027_03_10_create_nama_pricing).")
+
+
+def save_pricing_draft(request_data, admin_context=None, action_type="ag_admin_save_pricing_draft") -> dict:
+    """Save a validated tier table as an immutable, inactive schedule."""
+    from helper import nama_pricing
+
+    data = request_data if isinstance(request_data, dict) else {}
+
+    def work():
+        admin_id = _admin_id(admin_context)
+        with session_scope() as session:
+            _require_pricing_schema(session)
+            schedule_id = nama_pricing.save_draft(session, admin_id, data.get("tiers"), data.get("note"))
+            tiers = nama_pricing.tier_ranges(nama_pricing._schedule_tiers(session, schedule_id))
+        return {"schedule_id": schedule_id, "version": nama_pricing.schedule_version(schedule_id), "tiers": tiers}
+
+    return _pricing_call("INSERT", work)
+
+
+def activate_pricing(request_data, admin_context=None, action_type="ag_admin_activate_pricing") -> dict:
+    """Publish a saved schedule, or close checkout with ``schedule_id: null``.
+
+    Requires ``expected_revision`` (the revision the admin reviewed) and a ``request_key``."""
+    from helper import nama_pricing
+
+    data = request_data if isinstance(request_data, dict) else {}
+
+    def work():
+        admin_id = _admin_id(admin_context)
+        if "schedule_id" not in data:
+            raise PanelError("پیکربندی مورد نظر مشخص نیست.")
+        with session_scope() as session:
+            _require_pricing_schema(session)
+            result = nama_pricing.activate(
+                session, admin_id, data.get("schedule_id"), data.get("expected_revision"), data.get("request_key")
+            )
+        return {**result, "checkout_open": bool(config.NAMA_ENABLED and result["active_schedule_id"] is not None)}
+
+    return _pricing_call("UPDATE", work)

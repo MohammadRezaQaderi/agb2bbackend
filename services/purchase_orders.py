@@ -165,7 +165,7 @@ def create_purchase_order(
         }
         for row in canonical
     ]
-    quote = quote_purchase_cart(quote_items)
+    quote = quote_purchase_cart(quote_items, session)  # priced inside the order's transaction
     if quote.get("currency") != PRICE_CURRENCY:
         raise ValueError("واحد پول قیمت‌گذاری برای ایجاد سفارش معتبر نیست.")
 
@@ -285,7 +285,8 @@ def _line_schedule_version(line: Mapping[str, Any]) -> str:
     if line["price_source"] == "assessment_price_schedule":
         return PRICE_SCHEDULE_VERSION
     if line["price_source"] == NAMA_PRICE_SOURCE:
-        return nama_price_schedule_version()
+        # Taken from the same pricing read as the line's unit price.
+        return line.get("price_schedule_version") or nama_price_schedule_version()
     return "legacy-package-catalog"
 
 

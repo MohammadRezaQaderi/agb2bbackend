@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -529,6 +530,61 @@ class AdminSession(Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class NamaPriceSchedule(Base):
+    """An immutable NAMA price configuration (draft until activated through NamaPriceState)."""
+
+    __tablename__ = "nama_price_schedule"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_by_admin_id: Mapped[int] = mapped_column(ForeignKey("admins.id"), nullable=False)
+    note: Mapped[str | None] = mapped_column(Unicode(200), nullable=True)
+    created_time: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+
+
+class NamaPriceTier(Base):
+    __tablename__ = "nama_price_tier"
+    __table_args__ = (
+        UniqueConstraint("schedule_id", "position", name="uq_nama_price_tier_position"),
+        UniqueConstraint("schedule_id", "min_quantity", name="uq_nama_price_tier_min"),
+        CheckConstraint("min_quantity >= 1", name="ck_nama_price_tier_min"),
+        CheckConstraint("unit_price_toman > 0", name="ck_nama_price_tier_price"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    schedule_id: Mapped[int] = mapped_column(ForeignKey("nama_price_schedule.id"), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    min_quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class NamaPriceState(Base):
+    """Singleton (id = 1): the active schedule (NULL = unconfigured, checkout closed) and a
+    revision that every activation must name, so conflicting updates cannot both apply."""
+
+    __tablename__ = "nama_price_state"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_nama_price_state_singleton"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    active_schedule_id: Mapped[int | None] = mapped_column(ForeignKey("nama_price_schedule.id"), nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_by_admin_id: Mapped[int | None] = mapped_column(ForeignKey("admins.id"), nullable=True)
+
+
+class NamaPriceActivation(Base):
+    """Audit trail of pricing publications (previous and new schedule, who, when)."""
+
+    __tablename__ = "nama_price_activation"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    previous_schedule_id: Mapped[int | None] = mapped_column(ForeignKey("nama_price_schedule.id"), nullable=True)
+    new_schedule_id: Mapped[int | None] = mapped_column(ForeignKey("nama_price_schedule.id"), nullable=True)
+    admin_id: Mapped[int] = mapped_column(ForeignKey("admins.id"), nullable=False)
+    created_time: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+
+
 class Notification(Base, TimestampMixin):
     __tablename__ = "notifications"
 
@@ -817,6 +873,10 @@ __all__ = [
     "Admin",
     "AdminLog",
     "AdminSession",
+    "NamaPriceActivation",
+    "NamaPriceSchedule",
+    "NamaPriceState",
+    "NamaPriceTier",
     "ApiLog",
     "Capacity",
     "CapacityLog",

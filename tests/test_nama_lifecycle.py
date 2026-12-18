@@ -421,6 +421,8 @@ def test_migrated_assignment_is_not_counted_as_consumption(db):
 
 @pytest.fixture()
 def nama_prices(monkeypatch):
+    # Environment pricing: the behaviour before the staged pricing step has run.
+    monkeypatch.setattr("helper.nama_pricing.tables_ready", lambda bind=None: False)
     monkeypatch.setattr(config, "NAMA_ENABLED", True)
     monkeypatch.setattr(config, "NAMA_UNIT_PRICE_TOMAN", None)
     monkeypatch.setattr(config, "NAMA_PRICE_TIERS", None)

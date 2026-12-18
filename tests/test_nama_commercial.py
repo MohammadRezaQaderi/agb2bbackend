@@ -17,6 +17,8 @@ AG_ITEM = [{"category": "AG", "product_id": "AG", "quantity": 10}]
 
 @pytest.fixture()
 def nama_on(monkeypatch):
+    # Environment pricing (before the staged pricing step); database pricing: test_admin_pricing.
+    monkeypatch.setattr("helper.nama_pricing.tables_ready", lambda bind=None: False)
     monkeypatch.setattr(config, "NAMA_ENABLED", True)
     monkeypatch.setattr(config, "NAMA_UNIT_PRICE_TOMAN", None)
 

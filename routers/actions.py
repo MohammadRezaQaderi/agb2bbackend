@@ -206,6 +206,9 @@ ADMIN_ACTIONS = {
     "ag_admin_list_audit": admin_gateway.admin_panel_list_audit,
     "ag_admin_get_pricing": admin_gateway.admin_panel_get_pricing,
     "ag_admin_validate_pricing": admin_gateway.admin_panel_validate_pricing,
+    # NAMA-07.1: admin-managed pricing (session only; recorded in admin_logs).
+    "ag_admin_save_pricing_draft": admin_gateway.admin_panel_save_pricing_draft,
+    "ag_admin_activate_pricing": admin_gateway.admin_panel_activate_pricing,
 }
 
 # Actions a legacy static admin token may call (pre-NAMA-07 operator tools). Every other admin

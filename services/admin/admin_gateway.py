@@ -100,6 +100,22 @@ admin_panel_get_pricing = _panel_read("get_pricing")
 admin_panel_validate_pricing = _panel_read("validate_pricing")
 
 
+def _panel_write(handler_name):
+    """Panel mutations: recorded in admin_logs with the acting admin (session only)."""
+
+    def run(request_data, admin_context=None, action_type=None):
+        from services.admin import admin_panel
+
+        response = getattr(admin_panel, handler_name)(request_data=request_data, admin_context=admin_context)
+        return _log_admin_response(admin_context, action_type, request_data, response)
+
+    return run
+
+
+admin_panel_save_pricing_draft = _panel_write("save_pricing_draft")
+admin_panel_activate_pricing = _panel_write("activate_pricing")
+
+
 def admin_signout(request_data, admin_context=None, action_type="ag_admin_signout"):
     from services.admin import admin_auth
 

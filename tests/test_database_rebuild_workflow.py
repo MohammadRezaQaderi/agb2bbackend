@@ -1692,7 +1692,7 @@ def test_fresh_creator_covers_all_model_tables():
             first or second
             for first, second in re.findall(
                 r"^\s*(?:\[([^]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s+"
-                r"(?:INT|INTEGER|VARCHAR|NVARCHAR|BIT|DATETIME|DATETIME2|FLOAT|TEXT|DECIMAL|DATE|VARBINARY)",
+                r"(?:BIGINT|INT|INTEGER|VARCHAR|NVARCHAR|BIT|DATETIME|DATETIME2|FLOAT|TEXT|DECIMAL|DATE|VARBINARY)",
                 definitions[table_name],
                 re.IGNORECASE | re.MULTILINE,
             )

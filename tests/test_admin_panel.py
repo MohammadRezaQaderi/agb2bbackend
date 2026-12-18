@@ -128,7 +128,7 @@ def test_real_user_tokens_never_reach_admin_actions(api, db):  # noqa: F811
 def test_static_token_reaches_only_legacy_operator_actions(api):
     assert data(call(api, ADMIN_TOKEN, "ag_nama_get_balance", {"phone": INS_PHONE}))
     panel_actions = set(actions.ADMIN_ACTIONS) - actions.ADMIN_STATIC_TOKEN_ACTIONS
-    assert {"ag_admin_dashboard", "ag_admin_me", "ag_admin_list_audit"} <= panel_actions
+    assert {"ag_admin_dashboard", "ag_admin_me", "ag_admin_activate_pricing"} <= panel_actions
     for action in sorted(panel_actions):
         assert call(api, ADMIN_TOKEN, action, {})["status"] == 404, action
     assert actions.ADMIN_STATIC_TOKEN_ACTIONS <= set(actions.ADMIN_ACTIONS)
@@ -361,14 +361,14 @@ def test_pricing_is_unconfigured_and_checkout_closed_by_default(api):
     token = session_token(api)
     pricing = data(call(api, token, "ag_admin_get_pricing"))
     assert pricing["configured"] is False and pricing["checkout_open"] is False and pricing["tiers"] == []
-    assert pricing["editable"] is False and pricing["max_tiers"] == 5
+    assert pricing["managed"] is False and pricing["max_tiers"] == 5  # no state row: environment mode
 
 
 def test_pricing_shows_configured_tier_boundaries(api, monkeypatch):
     monkeypatch.setattr(config, "NAMA_PRICE_TIERS", ((1, 900), (10, 800), (50, 700)))
     token = session_token(api)
     pricing = data(call(api, token, "ag_admin_get_pricing"))
-    assert pricing["configured"] is True and pricing["source"] == "tiers"
+    assert pricing["configured"] is True and pricing["source"] == "environment"
     assert pricing["tiers"] == [
         {"min_quantity": 1, "max_quantity": 9, "unit_price_toman": 900},
         {"min_quantity": 10, "max_quantity": 49, "unit_price_toman": 800},
@@ -396,5 +396,5 @@ def test_validate_pricing(api, tiers, valid):
     result = data(response)
     assert result["valid"] is valid
     if valid:
-        assert result["env_value"] == "1:500,20:450"
+        assert [tier["max_quantity"] for tier in result["tiers"]] == [19, None]
         assert config.NAMA_PRICE_TIERS is None  # validation never changes the live price
