@@ -371,10 +371,13 @@ def test_dashboard_is_role_scoped_and_separates_students_from_attempts(db):
     assert ins["students"]["archived"] == 1
     assert ins["students"]["with_nama"] == 1
     assert ins["students"]["without_nama"] == ins["students"]["active"] - 1
-    assert ins["attempts"] == {"completed": 2, "in_progress": 1, "reports_ready": 2}
+    assert ins["attempts"] == {"completed": 2, "in_progress": 1, "reports_ready": 2, "reports_historical": 0}
     assert ins["components"]["AG"] == {"entitled": 1, "completed": 1, "in_progress": 0, "not_started": 0}
     assert ins["components"]["SCL"]["not_started"] == 1
     assert ins["components"]["PSY"]["entitled"] == 1
+    psy_rows = len(nama.psy_packages())
+    assert ins["components"]["PSY"]["packages"] == psy_rows
+    assert ins["components"]["PSY"]["attempts_allowed"] == 4 * psy_rows
     assert ins["nama_available"] == 1 and ins["consultants"] == 1
 
     con = data(service.get_dashboard({}, actor("con", CON)))
@@ -520,3 +523,57 @@ def test_order_charges_the_server_tier_price(purchase_session, nama_prices):
     )
     assert order.total_amount_toman == 12 * 900
     assert order.price_schedule_version == "nama-tiers-1x1000-10x900"
+
+
+def test_dashboard_trend_activity_and_historical_reports(db):
+    from helper.db.sqlalchemy.models import RedisLog
+
+    data(charge(2))
+    data(allocate(STU_INS))
+    with create_session() as session:
+        _attempt(session, STU_INS, "AG", 1, "completed", "ready")
+        session.flush()
+        row = session.execute(select(NamaPackageAttempt).where(NamaPackageAttempt.stu_user_id == STU_INS)).scalars().one()
+        row.completed_at = row.report_updated_at = datetime.now()
+        # A migrated student whose old AG report job finished (no NAMA report status).
+        nama.create_legacy_migrated_assignment(session, STU_INS + 1, INS, {"AG": 1}, evidence="synthetic")
+        session.flush()
+        entitlement = session.execute(
+            select(NamaEntitlement).where(NamaEntitlement.stu_user_id == STU_INS + 1)
+        ).scalars().one()
+        session.add(
+            NamaPackageAttempt(
+                stu_user_id=STU_INS + 1, package_name="AG", attempt_no=1, storage_kind="AG",
+                entitlement_id=entitlement.id, origin="legacy_adopted", state="completed", report_status="none",
+            )
+        )
+        session.add(RedisLog(user_id=STU_INS + 1, kind="AG", status=1, result="started"))
+        session.add(RedisLog(user_id=STU_INS + 1, kind="AG", status=2, result="done"))
+        session.commit()
+
+    view = data(service.get_dashboard({"range_days": 7}, actor("ins", INS)))
+    assert view["attempts"]["reports_historical"] == 1
+    days = view["trend"]["days"]
+    assert view["trend"]["range_days"] == 7 and len(days) == 7
+    assert days[-1]["completed"] == 1 and days[-1]["reports_ready"] == 1 and days[-1]["allocations"] == 1
+    assert sum(day["allocations"] for day in days) == 1  # the migrated assignment is not an allocation
+    kinds = [event["type"] for event in view["activity"]]
+    assert {"allocated", "completed", "report_ready"} <= set(kinds)
+    assert all(set(event) == {"type", "time", "stu_id", "student", "package"} for event in view["activity"])
+    assert len(view["activity"]) <= 10
+    assert data(service.get_dashboard({"range_days": 99}, actor("ins", INS)))["trend"]["range_days"] == 30
+
+    other = data(service.get_dashboard({}, actor("ins", OTHER_INS)))
+    assert other["activity"] == [] and other["attempts"]["reports_historical"] == 0  # tenant isolation
+
+
+def test_dashboard_for_an_account_without_students(db):
+    view = data(service.get_dashboard({}, actor("ocon", OCON)))
+    assert view["students"]["active"] == 1  # the fixture's own OCON student
+    with create_session() as session:
+        session.execute(Student.__table__.update().where(Student.consultant_user_id == OCON).values(is_archived=1))
+        session.commit()
+    view = data(service.get_dashboard({}, actor("ocon", OCON)))
+    assert view["students"] == {"active": 0, "archived": 1, "with_nama": 0, "without_nama": 0}
+    assert view["activity"] == [] and all(day["completed"] == 0 for day in view["trend"]["days"])
+    assert "consultants" not in view and "nama_available" in view

@@ -110,29 +110,49 @@ details are not included; they load on demand (`ag_nama_get_student_history`,
 
 ## 4. Dashboard (`ag_nama_get_dashboard`, management `select_request`)
 
-Role-scoped by the stored relation. Only active (non-archived) students are counted.
+Request: `{range_days?: 7 | 30}` (anything else means 30). Role-scoped by the stored relation
+(`owner_user_id` for INS/SCH, `consultant_user_id` for OCON/CON). Only active (non-archived)
+students are counted unless a field says otherwise. Every value comes from grouped or
+bounded queries; nothing reads report files, answers or scores.
 
 ```json
 {
-  "students": {"active": 7, "archived": 1, "with_nama": 4, "without_nama": 3},
-  "attempts": {"completed": 10, "in_progress": 2, "reports_ready": 8},
+  "account_name": "…",
+  "students": {"active": 20, "archived": 2, "with_nama": 15, "without_nama": 5},
+  "attempts": {"completed": 25, "in_progress": 8, "reports_ready": 19, "reports_historical": 1},
   "components": {
-    "AG":  {"entitled": 3, "completed": 3, "in_progress": 0, "not_started": 0},
-    "SCL": {"entitled": 2, "completed": 1, "in_progress": 1, "not_started": 0},
-    "PSY": {"entitled": 3, "completed": 6, "in_progress": 1}
+    "AG":  {"entitled": 14, "completed": 8, "in_progress": 2, "not_started": 4},
+    "SCL": {"entitled": 13, "completed": 7, "in_progress": 1, "not_started": 5},
+    "PSY": {"entitled": 9, "completed": 10, "in_progress": 5, "not_started": 125, "packages": 36, "attempts_allowed": 144}
   },
+  "trend": {"range_days": 30, "days": [{"date": "2026-12-18", "completed": 2, "reports_ready": 1, "allocations": 1}]},
+  "activity": [{"type": "completed", "time": "…", "stu_id": 101, "student": "…", "package": "AG"}],
   "consultants": 1,
-  "nama_available": 5
+  "nama_available": 13
 }
 ```
 
-* Student counts and attempt counts are separate. PSY counts are attempts; AG/SCL have one
-  attempt each, so their numbers are also students.
-* `consultants` only for INS/SCH; `nama_available` only for INS/SCH/OCON (never CON). It is
-  `nama.balance_view(...)["remaining"]`, the one NAMA balance, whatever the current policy.
-  The policy and ledger APIs remain for the admin frontend.
-* `reports_ready` counts attempts whose `report_status` is `ready` (NAMA attempts).
-  Historical PDFs of migrated students are not scanned here.
+| Field | Exact meaning |
+|---|---|
+| `students.active` | students in scope with `is_archived = 0` |
+| `students.archived` | students in scope with `is_archived = 1` (never in the other counts) |
+| `students.with_nama` / `without_nama` | active students with / without any `nama_assignment` (ordinary or migrated) |
+| `attempts.completed` / `in_progress` | NAMA package attempts of active students in that state (AG/SCL one per student, PSY up to four per package) |
+| `attempts.reports_ready` | completed attempts whose `report_status = 'ready'` (set by the scheduler after publishing the PDF set) |
+| `attempts.reports_historical` | completed AG/SCL attempts adopted from the legacy system (`origin = 'legacy_adopted'`, `report_status = 'none'`) whose latest `redis_logs` job for that student and assessment has `status = 2` (generation finished). It is the job log, not a check of the files. |
+| `components.AG/SCL.entitled` | active students with an AG/SCL entitlement; `not_started = entitled − completed − in_progress` |
+| `components.PSY.entitled` | active students with at least one PSY entitlement |
+| `components.PSY.packages` / `attempts_allowed` | PSY entitlement rows and the sum of their allowed attempts |
+| `components.PSY.not_started` | allowed PSY attempts not yet reserved (`Σ allowed − Σ used`) |
+| `trend.days[].completed` | attempts completed that day (`completed_at`) |
+| `trend.days[].reports_ready` | attempts whose report became ready that day (`report_updated_at`, status `ready`) |
+| `trend.days[].allocations` | ordinary NAMA allocations that day (`nama_assignment.created_time`; migrated assignments excluded) |
+| `activity` | the 10 latest of: allocations, NAMA attempt starts, completions and ready reports, for students in scope; name and package only |
+| `consultants` | INS/SCH only: consultants whose `owner_user_id` is the account |
+| `nama_available` | INS/SCH/OCON only (never CON): the one NAMA balance, `balance_view()["remaining"]` |
+
+Packages a student is not entitled to are never counted as incomplete. AG/SCL counts are
+students; PSY counts are attempts. Clients must not mix the two units.
 
 ## 5. NAMA price tiers
 
