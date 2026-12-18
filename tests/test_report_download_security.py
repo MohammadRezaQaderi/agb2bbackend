@@ -184,6 +184,18 @@ def test_traversal_shaped_phones_never_reach_the_filesystem(client, phone, monke
     client.status.assert_not_called()
 
 
+@pytest.mark.parametrize("report", ["summary", "protocols", "family", "teacher", "parent"])
+def test_advisor_only_psy_reports_are_refused_on_the_student_route(client, report):
+    assert _post(client, f"/ags_api/get_psy_pdf/{A}/PSY_ANX/{report}", "stu-a").status_code == 321
+    assert _post(client, f"/ags_api/get_psy_pdf/{A}/PSY_ANX/{report}").status_code == 401
+
+
+def test_advisor_psy_reports_stay_available_to_managers(client):
+    name = REPORT_FILES["PSY_ANX"]["summary"]
+    response = _post(client, f"/ag_api/get_psy_pdf/{A}/PSY_ANX/summary", "ins-a")
+    assert response.status_code == 200 and response.content == f"%PDF-{A}-{name}".encode()
+
+
 def test_unknown_psy_package_or_report_is_refused_after_authentication(client):
     assert _post(client, f"/ags_api/get_psy_pdf/{A}/PSY_NOPE/report", "stu-a").status_code == 321
     assert _post(client, f"/ags_api/get_psy_pdf/{A}/PSY_ANX/../x", "stu-a").status_code in {404, 405}

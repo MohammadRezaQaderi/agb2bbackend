@@ -159,7 +159,14 @@ def load_student_dashboard_data(
     notification_role="stu",
     include_notifications=True,
     include_student_info=False,
+    require_report_permission=False,
 ):
+    """Dashboard data for one student.
+
+    ``require_report_permission`` is set on the student's own dashboard: AG/SCL results are then
+    returned only under the same rule the report download uses (package permitted, or entitled
+    under NAMA, *and* the report-view flag). Management callers keep the original behaviour.
+    """
     user_id = int(user_id)
     stu_access = _load_student_access(user_id)
     active_packages = [
@@ -176,19 +183,32 @@ def load_student_dashboard_data(
             user_ids=[user_id],
             package_names=active_packages,
         )
+        entitled = (
+            nama.entitled_packages(session, user_id)
+            if require_report_permission and config.NAMA_ENABLED
+            else set()
+        )
+
+        def results_visible(package_name):
+            permission, report_permission = _package_permission(stu_access, package_name)
+            if not require_report_permission:
+                return permission == 1
+            return (permission == 1 or package_name in entitled) and report_permission == 1
+
+        ag_visible = results_visible("AG")
         ag_score_row = (
             get_latest_ag_score_summary(session=session, user_id=user_id)
-            if _package_permission(stu_access, "AG")[0] == 1
+            if ag_visible
             else None
         )
         scl_score_row = (
             get_latest_scl_score_summary(session=session, user_id=user_id)
-            if _package_permission(stu_access, "SCL")[0] == 1
+            if results_visible("SCL")
             else None
         )
         result_state_row = (
             get_result_state(session=session, user_id=user_id)
-            if _package_permission(stu_access, "AG")[0] == 1
+            if ag_visible
             else None
         )
         notifications = (
@@ -339,6 +359,7 @@ def select_stu_dashboard(request_data, info):
             info["user_id"],
             notification_role=info.get("role", "stu"),
             include_notifications=True,
+            require_report_permission=True,
         )
         return get_tracking_code(), dashboard_info, ""
     except Exception as e:

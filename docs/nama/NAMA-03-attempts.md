@@ -128,6 +128,9 @@ attempts_reserved, attempts_completed, attempts_in_progress, attempts_remaining,
 report, attempts: [{attempt_id, attempt_no, state, started_at, completed_at, report_status,
 reports: [{report, file_name, download_action, attempt_no}]}]}]}`. `reports` is empty when the
 student's report flag is off or the attempt isn't completed; only files that exist are listed.
+The student API lists only the student report kind (`report`); advisor-only kinds
+(`summary`, `protocols`, `family`, `teacher`, `parent` — `PSY_REPORT_KINDS[...]["advisor"]`) are
+listed for managers only, as in the report catalog (NAMA-06).
 
 `ags_get_quiz_table_info` / `ags_get_quiz_info` accept an optional `attempt_id`; without it
 they show the unfinished attempt, else the latest one. Response shapes are unchanged.
@@ -141,6 +144,9 @@ report files regardless of the student's report flag. INS/SCH/OCON/CON within th
 relation only; anything else answers `student_not_found`.
 
 ### Downloads — `POST /ags_api/get_psy_pdf/{phone}/{package}/{report}` and `/ag_api/…`
+
+The student route (`/ags_api/`) refuses advisor-only report kinds after authentication, with the
+same 321 answer as an unknown report; managers (`/ag_api/`) keep them (NAMA-06).
 
 Body as before (`{"request_data": {"token", "user_id"}}`) plus optional `attempt_no`. Order:
 authenticate → object-level authorisation → report flag (student route) → the attempt is
@@ -181,3 +187,11 @@ On an isolated copy (`AG_DB_DATABASE=AGB2B_REHEARSAL_COPY`), after
     `(stu, package, attempt_no)` by hand. Both must fail on the constraints.
 13. **Outbox:** stop Redis, complete an attempt (row stays `pending`), start Redis; within
     about three minutes the scheduler queues it once.
+
+## NAMA-06 — student dashboard results
+
+`ags_get_dashboard` (the student's own dashboard) returns AG and SCL results under the same rule
+as the report download: the package is permitted, or entitled under NAMA (`AG_NAMA_ENABLED`), **and**
+its report-view flag is on. With the start flag on and the report flag off, results are withheld;
+with the start flag off and the report flag on, an entitled student still sees them. Management
+views of a student (`load_student_dashboard_data` without `require_report_permission`) are unchanged.

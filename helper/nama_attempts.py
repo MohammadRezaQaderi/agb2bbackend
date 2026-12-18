@@ -618,8 +618,13 @@ def history(
     file_exists: Callable[[str, str, str], bool],
     student_api: bool,
 ) -> dict[str, Any]:
-    """Per-package attempts with their report files; files only for authorised viewers."""
+    """Per-package attempts with their report files; files only for authorised viewers.
+
+    The student API lists only the student's own report kinds; advisor-only kinds (summary,
+    protocols, family, teacher, parent) are for managers, as in the report catalog.
+    """
     from helper.psy_reports import REPORT_FILES
+    from helper.report_catalog import PSY_REPORT_KINDS
 
     entitlements = {
         row.package_name: row
@@ -639,6 +644,8 @@ def history(
             reports = []
             if report_allowed and attempt.state == "completed" and name in REPORT_FILES:
                 for report_key, file_name in REPORT_FILES[name].items():
+                    if student_api and PSY_REPORT_KINDS.get(report_key, {}).get("advisor", True):
+                        continue
                     if file_exists(attempt.storage_kind, file_name, phone):
                         reports.append(
                             {

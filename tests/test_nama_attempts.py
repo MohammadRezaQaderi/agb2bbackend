@@ -391,7 +391,12 @@ def test_history_lists_each_attempt_and_respects_the_report_flag(env, scheduler)
     package = _history(service.student_get_history({"package": PKG}, student()))
     assert (package["attempts_allowed"], package["attempts_reserved"], package["attempts_completed"]) == (4, 3, 2)
     assert package["attempts_in_progress"] == 1 and package["attempts_remaining"] == 1
-    assert [len(item["reports"]) for item in package["attempts"]] == [4, 4, 0]
+    # The student sees only the student report kind; advisor-only kinds are for managers.
+    assert [[report["report"] for report in item["reports"]] for item in package["attempts"]] == [
+        ["report"],
+        ["report"],
+        [],
+    ]
     # Report flag off: the student sees attempts but no report files; managers still do.
     permissions(STU_INS, PKG, start=1, report=0)
     package = _history(service.student_get_history({"package": PKG}, student()))

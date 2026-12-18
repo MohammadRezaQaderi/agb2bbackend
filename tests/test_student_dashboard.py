@@ -128,3 +128,74 @@ def test_management_student_detail_checks_relation(monkeypatch):
         include_notifications=False,
         include_student_info=True,
     )
+
+
+def _dashboard_with_access(monkeypatch, access, *, nama_enabled=False, entitled=()):
+    monkeypatch.setattr(student_service, "_load_student_access", lambda _user_id: access)
+    monkeypatch.setattr(student_service, "get_package_quiz_counts", lambda _packages: {"AG": 7, "SCL": 4})
+    monkeypatch.setattr(student_service, "list_quiz_attempts_for_users", lambda **_kwargs: [])
+    monkeypatch.setattr(
+        student_service,
+        "get_latest_ag_score_summary",
+        lambda **_kwargs: {"brain_categories": json.dumps({"c": 1}), "brain_branches": json.dumps({"b": 2})},
+    )
+    monkeypatch.setattr(
+        student_service,
+        "get_latest_scl_score_summary",
+        lambda **_kwargs: {"scl_date": json.dumps({"adhd": {"name": "x", "value": 0.5}})},
+    )
+    monkeypatch.setattr(student_service, "get_result_state", lambda **_kwargs: {"edited_time": None})
+    monkeypatch.setattr(student_service, "session_scope", lambda: nullcontext(Mock()))
+    monkeypatch.setattr(student_service.config, "NAMA_ENABLED", nama_enabled)
+    monkeypatch.setattr(student_service.nama, "entitled_packages", lambda _session, _uid: set(entitled))
+
+
+def test_student_dashboard_hides_results_without_report_permission(monkeypatch):
+    _dashboard_with_access(
+        monkeypatch,
+        {"AG": {"permission": 1, "limit": 0}, "SCL": {"permission": 1, "limit": 0}},
+    )
+    dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False, require_report_permission=True)
+    assert dashboard["scores"] is None
+    assert dashboard["result_state"] is None
+    # The start flag still drives assessment progress.
+    assert dashboard["access_state"]["AG"]["permission"] == 1
+
+
+def test_student_dashboard_shows_results_with_report_permission_only_for_entitled_nama(monkeypatch):
+    _dashboard_with_access(
+        monkeypatch,
+        {"AG": {"permission": 0, "limit": 1}, "SCL": {"permission": 0, "limit": 1}},
+        nama_enabled=True,
+        entitled={"AG"},
+    )
+    dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False, require_report_permission=True)
+    assert dashboard["scores"]["AG"]["brain_branches"] == {"b": 2}
+    assert dashboard["result_state"] is not None
+    # SCL is not entitled, so its report flag alone does not expose results.
+    assert "SCL" not in dashboard["scores"]
+
+
+def test_student_dashboard_legacy_requires_both_flags(monkeypatch):
+    _dashboard_with_access(
+        monkeypatch,
+        {"AG": {"permission": 0, "limit": 1}, "SCL": {"permission": 1, "limit": 1}},
+        nama_enabled=False,
+        entitled={"AG"},
+    )
+    dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False, require_report_permission=True)
+    assert "AG" not in dashboard["scores"]
+    assert dashboard["scores"]["SCL"]["scl_date"]["adhd"]["value"] == 0.5
+
+
+def test_management_dashboard_keeps_start_permission_rule(monkeypatch):
+    _dashboard_with_access(monkeypatch, {"AG": {"permission": 1, "limit": 0}})
+    dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False)
+    assert dashboard["scores"]["AG"]["brain_categories"] == {"c": 1}
+
+
+def test_student_dashboard_action_requests_report_rule(monkeypatch):
+    loader = Mock(return_value={"quiz": {}})
+    monkeypatch.setattr(student_service, "load_student_dashboard_data", loader)
+    student_service.select_stu_dashboard({}, {"user_id": 9324, "role": "stu"})
+    assert loader.call_args.kwargs["require_report_permission"] is True

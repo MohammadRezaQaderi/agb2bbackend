@@ -274,9 +274,16 @@ async def get_psy_pdf(request: Request, phone: str, kind: str, report: str):
     from helper.psy_reports import REPORT_FILES
     from quiz_packages.psy.provider import load_packages
 
+    from helper.report_catalog import PSY_REPORT_KINDS
+
     kind = kind.upper()
     report_filename = REPORT_FILES.get(kind, {}).get(report.lower())
     package = load_packages().PACKAGES.get(kind)
+    # Advisor-only kinds are not offered to students by the catalog or attempt history; the
+    # student route refuses them the same way as an unknown report (after authentication).
+    advisor_only = PSY_REPORT_KINDS.get(report.lower(), {}).get("advisor", True)
+    if request.url.path.startswith("/ags_api/") and advisor_only:
+        report_filename = None
     if report_filename is None or package is None:
         # Unknown package or report: authentication still runs first, then this is refused as invalid.
         report_filename, expected_kind, quiz_count = "", None, 0
