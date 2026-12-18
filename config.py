@@ -256,3 +256,15 @@ def _admin_session_hours(raw: str) -> int:
 
 # Admin panel sessions (NAMA-07): lifetime in hours, 1..24, default 8.
 ADMIN_SESSION_HOURS = _admin_session_hours(_env("AG_ADMIN_SESSION_HOURS", "8"))
+
+# Static personal admin tokens on /ag_api/admin_request (pre-NAMA-07 operator tools). While
+# enabled they reach only the legacy operator actions (routers.actions.ADMIN_STATIC_TOKEN_ACTIONS);
+# the panel's actions always require an expiring session. Set AG_ADMIN_LEGACY_TOKENS=0 at the
+# coordinated cutover, once operator scripts sign in instead.
+ADMIN_LEGACY_TOKENS = _env("AG_ADMIN_LEGACY_TOKENS", "1").strip().lower() in {"1", "true", "on", "yes"}
+
+# Admin sign-in throttling: after this many failures for one admin name (or one client address
+# per process) within the window, further sign-ins are refused until the window passes.
+ADMIN_SIGNIN_MAX_FAILURES = 5
+ADMIN_SIGNIN_CLIENT_MAX_FAILURES = 20
+ADMIN_SIGNIN_WINDOW_MINUTES = 15

@@ -26,28 +26,31 @@ def _admin_token_hash(token: str) -> str:
 
 
 def authenticate_admin_token(token: str | None) -> dict | None:
-    if not token:
+    """Resolve an admin token. Returns the admin context with ``auth`` = ``"session"`` (panel
+    session, expiring and revocable) or ``"static"`` (legacy personal token), else None."""
+    if not token or not isinstance(token, str) or len(token) > 500:
         return None
 
     from services.admin import admin_auth
 
-    try:
-        # Admin panel session token (NAMA-07); expires and is revoked on sign-out.
-        context = admin_auth.session_context(token)
-        if context is not None:
-            return context
-    except Exception:
-        logger.exception("Admin session lookup failed")
-    if str(token).startswith(admin_auth.SESSION_TOKEN_PREFIX):
+    if token.startswith(admin_auth.SESSION_TOKEN_PREFIX):
+        try:
+            # Admin panel session token (NAMA-07); expires and is revoked on sign-out.
+            context = admin_auth.session_context(token)
+        except Exception:
+            logger.exception("Admin session lookup failed")
+            return None
+        return {**context, "auth": "session"} if context is not None else None
+    if not config.ADMIN_LEGACY_TOKENS:
         return None
     token_hash = _admin_token_hash(token)
     try:
         with session_scope() as session:
             admin = get_active_admin_by_token_hash(session=session, token_hash=token_hash)
-        return admin
     except Exception:
         logger.exception("Admin authentication failed")
         return None
+    return {**admin, "auth": "static"} if admin else None
 
 
 def _json_value(value):

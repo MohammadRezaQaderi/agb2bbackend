@@ -23,6 +23,7 @@ from helper.db.sqlalchemy.models import (
     PaymentAttempt,
     PurchaseOrder,
     PurchaseOrderItem,
+    Token,
 )
 from helper.db.sqlalchemy.session import create_session
 from routers import actions
@@ -113,8 +114,88 @@ def test_non_admin_credentials_cannot_reach_admin_actions(api):
             assert call(api, token, action, {"phone": INS_PHONE, "count": 5})["status"] == 404
 
 
-def test_personal_token_still_works_for_operator_tools(api):
-    assert data(call(api, ADMIN_TOKEN, "ag_admin_me"))["session"] is False
+def test_real_user_tokens_never_reach_admin_actions(api, db):  # noqa: F811
+    session = create_session()
+    for user_id, value in ((INS, "ins-user-session-token-000001"), (STU_INS, "stu-user-session-token-000001")):
+        session.add(Token(user_id=user_id, token=value))
+    session.commit()
+    session.close()
+    for value in ("ins-user-session-token-000001", "stu-user-session-token-000001"):
+        for action in sorted(actions.ADMIN_ACTIONS):
+            assert call(api, value, action, {"phone": INS_PHONE, "count": 1})["status"] == 404, action
+
+
+def test_static_token_reaches_only_legacy_operator_actions(api):
+    assert data(call(api, ADMIN_TOKEN, "ag_nama_get_balance", {"phone": INS_PHONE}))
+    panel_actions = set(actions.ADMIN_ACTIONS) - actions.ADMIN_STATIC_TOKEN_ACTIONS
+    assert {"ag_admin_dashboard", "ag_admin_me", "ag_admin_list_audit"} <= panel_actions
+    for action in sorted(panel_actions):
+        assert call(api, ADMIN_TOKEN, action, {})["status"] == 404, action
+    assert actions.ADMIN_STATIC_TOKEN_ACTIONS <= set(actions.ADMIN_ACTIONS)
+
+
+def test_static_tokens_can_be_switched_off(api, monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_LEGACY_TOKENS", False)
+    assert call(api, ADMIN_TOKEN, "ag_nama_get_balance", {"phone": INS_PHONE})["status"] == 404
+    token = session_token(api)  # the panel session keeps working
+    assert data(call(api, token, "ag_nama_get_balance", {"phone": INS_PHONE}))
+
+
+def test_signin_is_throttled_per_admin_name(api, monkeypatch, db):  # noqa: F811
+    for _ in range(config.ADMIN_SIGNIN_MAX_FAILURES):
+        assert signin(api, token="wrong-key")["status"] == 404
+    throttled = signin(api)  # even the right key waits for the window
+    assert throttled["status"] == 429 and "session_token" not in json.dumps(throttled)
+    assert signin(api, name="nobody-else", token="wrong")["status"] == 404  # other names unaffected
+    # Once the window has passed, the right key works again and resets the count.
+    session = create_session()
+    session.execute(update(AdminLog).values(created_time=datetime.now() - timedelta(minutes=config.ADMIN_SIGNIN_WINDOW_MINUTES + 1)))
+    session.commit()
+    session.close()
+    assert signin(api)["status"] == 200
+    assert signin(api, token="wrong-key")["status"] == 404
+
+
+def test_signin_is_throttled_per_client_and_unknown_names_count_too(api, monkeypatch):
+    from services.admin import admin_auth
+
+    monkeypatch.setattr(admin_auth, "_client_failures", {})
+    for index in range(config.ADMIN_SIGNIN_CLIENT_MAX_FAILURES):
+        assert signin(api, name=f"probe-{index}", token="x")["status"] == 404
+    assert signin(api)["status"] == 429  # this client is paused for every name
+    # Unknown names are throttled exactly like real ones (no enumeration through the limit).
+    monkeypatch.setattr(admin_auth, "_client_failures", {})
+    for _ in range(config.ADMIN_SIGNIN_MAX_FAILURES):
+        signin(api, name="ghost", token="x")
+    assert signin(api, name="ghost", token="x")["status"] == 429
+
+
+def test_key_rotation_revokes_open_sessions(api, db):  # noqa: F811
+    from helper.db import create_admin
+
+    token = session_token(api)
+    with pytest.raises(ValueError):
+        create_admin.upsert_admin("panel_admin", "short", "active")
+    assert data(call(api, token, "ag_admin_me"))
+    create_admin.upsert_admin("panel_admin", "rotated-synthetic-admin-key-0002", "active")
+    assert call(api, token, "ag_admin_me")["status"] == 404
+    assert signin(api)["status"] == 404  # the old key is gone
+    assert signin(api, token="rotated-synthetic-admin-key-0002")["status"] == 200
+
+
+def test_tokens_never_reach_logs_or_audit(api, db, caplog):  # noqa: F811
+    from helper.log_sanitizer import sanitize_log_data
+
+    caplog.set_level("DEBUG")
+    token = session_token(api)
+    call(api, token, "ag_nama_charge", {"phone": INS_PHONE, "count": 2, "reason": "audit check", "request_key": "audit-check-0001"})
+    call(api, ADMIN_TOKEN, "ag_nama_get_balance", {"phone": INS_PHONE})
+    signin(api, token="wrong-secret-key-value")
+    call(api, token, "ag_admin_signout")
+    stored = json.dumps([list(row) for row in q(db, select(AdminLog.request_data, AdminLog.response_message))])
+    for secret in (token, ADMIN_TOKEN, "wrong-secret-key-value", token[4:]):
+        assert secret not in stored and secret not in caplog.text
+    assert sanitize_log_data({"session_token": token})["session_token"] != token
 
 
 # ----------------------------------------------------------------------------- capacity and policy

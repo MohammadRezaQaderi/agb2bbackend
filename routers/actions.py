@@ -208,6 +208,21 @@ ADMIN_ACTIONS = {
     "ag_admin_validate_pricing": admin_gateway.admin_panel_validate_pricing,
 }
 
+# Actions a legacy static admin token may call (pre-NAMA-07 operator tools). Every other admin
+# action, including all panel actions, needs a session from /ag_api/admin_signin.
+ADMIN_STATIC_TOKEN_ACTIONS = frozenset(
+    {
+        "ag_change_capacity",
+        "ag_get_user_info",
+        "ag_check_student_quiz_answer",
+        "ag_nama_charge",
+        "ag_nama_get_balance",
+        "ag_nama_get_policy",
+        "ag_nama_set_policy",
+        "ag_nama_get_capacity_history",
+    }
+)
+
 
 @router.post("/ags_api/signin")
 @api_metrics.monitor_endpoint("ags_api/signin")
@@ -352,7 +367,8 @@ async def admin_signin_api(request: Request):
         from services.admin import admin_auth
 
         data = await request.json()
-        return admin_auth.sign_in(data.get("request_data") if isinstance(data, dict) else None)
+        client = request.client.host if request.client else None
+        return admin_auth.sign_in(data.get("request_data") if isinstance(data, dict) else None, client=client)
 
     return await run_endpoint("ag_api/admin_signin", "admin_signin_api", "AUTH", handler)
 
@@ -388,5 +404,7 @@ async def _dispatch_admin_action(request: Request):
     handler = ADMIN_ACTIONS.get(action)
     if handler is None:
         return service_errors.not_method_access_return()
+    if admin_context.get("auth") != "session" and action not in ADMIN_STATIC_TOKEN_ACTIONS:
+        return service_errors.not_auth_return(message="شما به این سرویس دسترسی ندارید.", method_type=method_type)
 
     return handler(request_data=request_data, admin_context=admin_context, action_type=action)

@@ -13,6 +13,7 @@ SENSITIVE_LOG_KEYS = {
     "re_password",
     "refresh_token",
     "security_code",
+    "session_token",
     "token",
 }
 

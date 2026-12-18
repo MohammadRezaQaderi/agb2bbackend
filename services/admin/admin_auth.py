@@ -13,20 +13,28 @@ import hashlib
 import hmac
 import logging
 import secrets
+import threading
+from collections import deque
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 import config
 from helper.api_responses import api_error, api_success
 from helper.db.sqlalchemy import session_scope
-from helper.db.sqlalchemy.models import Admin, AdminSession
+from helper.db.sqlalchemy.models import Admin, AdminLog, AdminSession
 from helper.tracking import get_tracking_code
 
 logger = logging.getLogger(__name__)
 
 SIGNIN_FAILED = "نام کاربری یا کلید ورود مدیر نادرست است."
+SIGNIN_THROTTLED = "تلاش‌های ناموفق ورود زیاد بوده است؛ چند دقیقه بعد دوباره تلاش کنید."
 SESSION_TOKEN_PREFIX = "adm_"
+# Compared against when the admin name is unknown, so a miss costs the same as a wrong key.
+_DUMMY_HASH = hashlib.sha256(b"agb2b-admin-signin-dummy").hexdigest()
+
+_client_failures: dict[str, deque] = {}
+_client_lock = threading.Lock()
 
 
 def token_hash(token: str) -> str:
@@ -66,25 +74,82 @@ def session_context(token: str | None) -> dict | None:
         }
 
 
-def sign_in(request_data: dict) -> dict:
-    """Exchange (admin_name, personal token) for a session token. Same answer for every failure."""
+def _client_throttled(client: str | None, record: bool = False) -> bool:
+    """Per-process failure counter per client address (a first line; the per-name limit below
+    is shared by every process through the audit log)."""
+    if not client:
+        return False
+    window = timedelta(minutes=config.ADMIN_SIGNIN_WINDOW_MINUTES)
+    now = _now()
+    with _client_lock:
+        failures = _client_failures.setdefault(client, deque())
+        while failures and now - failures[0] > window:
+            failures.popleft()
+        if record:
+            failures.append(now)
+        if not failures:
+            _client_failures.pop(client, None)
+        return len(failures) >= config.ADMIN_SIGNIN_CLIENT_MAX_FAILURES
+
+
+def _name_throttled(session, name: str) -> bool:
+    """Failed sign-ins for this admin name (existing or not) since the window start or its
+    last successful sign-in, whichever is later, counted from the audit log."""
+    since = _now() - timedelta(minutes=config.ADMIN_SIGNIN_WINDOW_MINUTES)
+    last_ok = session.execute(
+        select(func.max(AdminLog.created_time)).where(
+            AdminLog.action_type == "ag_admin_signin",
+            AdminLog.admin_name == name,
+            AdminLog.response_status == "200",
+            AdminLog.created_time >= since,
+        )
+    ).scalar()
+    failures = session.execute(
+        select(func.count(AdminLog.id)).where(
+            AdminLog.action_type == "ag_admin_signin",
+            AdminLog.admin_name == name,
+            AdminLog.response_status == "404",
+            AdminLog.created_time >= (last_ok if last_ok and last_ok > since else since),
+        )
+    ).scalar_one()
+    return failures >= config.ADMIN_SIGNIN_MAX_FAILURES
+
+
+def sign_in(request_data: dict, client: str | None = None) -> dict:
+    """Exchange (admin_name, personal token) for a session token. Same answer for every failure;
+    repeated failures for one name or one client are throttled."""
     method_type = "AUTH"
     data = request_data if isinstance(request_data, dict) else {}
     name = str(data.get("admin_name") or "").strip()
     raw_token = str(data.get("token") or "")
     if not name or not raw_token or len(name) > 100 or len(raw_token) > 500:
         return api_error(404, method_type, SIGNIN_FAILED)
+    if _client_throttled(client):
+        _audit(None, name, "ag_admin_signin", "429", "throttled")
+        return api_error(429, method_type, SIGNIN_THROTTLED)
     with session_scope() as session:
-        admin = session.execute(
-            select(Admin).where(Admin.admin_name == name, Admin.status == "active").limit(1)
-        ).scalars().first()
-        if admin is None or not hmac.compare_digest(admin.token_hash, token_hash(raw_token)):
-            _audit(None, name, "ag_admin_signin", "404", "failed")
-            return api_error(404, method_type, SIGNIN_FAILED)
-        session_token = SESSION_TOKEN_PREFIX + secrets.token_urlsafe(32)
-        expires_at = _now() + timedelta(hours=config.ADMIN_SESSION_HOURS)
-        session.add(AdminSession(admin_id=admin.id, token_hash=token_hash(session_token), expires_at=expires_at))
-        admin_id, admin_name = admin.id, admin.admin_name
+        if _name_throttled(session, name):
+            throttled = True
+        else:
+            throttled = False
+            admin = session.execute(
+                select(Admin).where(Admin.admin_name == name, Admin.status == "active").limit(1)
+            ).scalars().first()
+            matches = hmac.compare_digest(admin.token_hash if admin else _DUMMY_HASH, token_hash(raw_token))
+            if admin is not None and matches:
+                session_token = SESSION_TOKEN_PREFIX + secrets.token_urlsafe(32)
+                expires_at = _now() + timedelta(hours=config.ADMIN_SESSION_HOURS)
+                session.add(AdminSession(admin_id=admin.id, token_hash=token_hash(session_token), expires_at=expires_at))
+                admin_id, admin_name = admin.id, admin.admin_name
+            else:
+                admin_id = None
+    if throttled:
+        _audit(None, name, "ag_admin_signin", "429", "throttled")
+        return api_error(429, method_type, SIGNIN_THROTTLED)
+    if admin_id is None:
+        _client_throttled(client, record=True)
+        _audit(None, name, "ag_admin_signin", "404", "failed")
+        return api_error(404, method_type, SIGNIN_FAILED)
     _audit(admin_id, admin_name, "ag_admin_signin", "200", "ok")
     return api_success(
         method_type,
@@ -92,6 +157,16 @@ def sign_in(request_data: dict) -> dict:
         {"session_token": session_token, "admin_name": admin_name, "expires_at": expires_at},
         "",
     )
+
+
+def revoke_sessions(session, admin_id: int) -> int:
+    """Revoke every open session of an admin (key rotation, disabling)."""
+    result = session.execute(
+        update(AdminSession)
+        .where(AdminSession.admin_id == admin_id, AdminSession.revoked_at.is_(None))
+        .values(revoked_at=_now())
+    )
+    return result.rowcount or 0
 
 
 def sign_out(request_data, admin_context=None, action_type="ag_admin_signout") -> dict:
