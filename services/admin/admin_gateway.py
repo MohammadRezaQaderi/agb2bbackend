@@ -75,3 +75,38 @@ admin_nama_get_balance = _nama_admin_action("admin_get_balance", "ag_nama_get_ba
 admin_nama_get_policy = _nama_admin_action("admin_get_policy", "ag_nama_get_policy")
 admin_nama_set_policy = _nama_admin_action("admin_set_policy", "ag_nama_set_policy")
 admin_nama_get_history = _nama_admin_action("admin_get_history", "ag_nama_get_capacity_history")
+
+
+# --------------------------------------------------------------------------- admin panel (NAMA-07)
+
+
+def _panel_read(handler_name):
+    """Read-only panel actions; not written to admin_logs (they change nothing)."""
+
+    def run(request_data, admin_context=None, action_type=None):
+        from services.admin import admin_panel
+
+        return getattr(admin_panel, handler_name)(request_data=request_data, admin_context=admin_context)
+
+    return run
+
+
+admin_panel_dashboard = _panel_read("dashboard")
+admin_panel_list_accounts = _panel_read("list_accounts")
+admin_panel_get_account = _panel_read("get_account")
+admin_panel_list_transactions = _panel_read("list_transactions")
+admin_panel_list_audit = _panel_read("list_audit")
+admin_panel_get_pricing = _panel_read("get_pricing")
+admin_panel_validate_pricing = _panel_read("validate_pricing")
+
+
+def admin_signout(request_data, admin_context=None, action_type="ag_admin_signout"):
+    from services.admin import admin_auth
+
+    return admin_auth.sign_out(request_data, admin_context=admin_context, action_type=action_type)
+
+
+def admin_me(request_data, admin_context=None, action_type="ag_admin_me"):
+    from services.admin import admin_auth
+
+    return admin_auth.me(request_data, admin_context=admin_context, action_type=action_type)

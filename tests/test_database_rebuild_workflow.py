@@ -1677,8 +1677,10 @@ def test_fresh_creator_covers_all_model_tables():
         "capacity_allocation",
     }
     # NAMA tables are created by their own staged migration (helper/db/nama_migration.py).
+    from helper.db.nama_migration import EXTRA_TABLES
     from helper.db.nama_migration import TABLES as NAMA_TABLES
 
+    NAMA_TABLES = {**NAMA_TABLES, **EXTRA_TABLES}
     staged = purchase_tables | set(NAMA_TABLES)
     assert set(Base.metadata.tables) - staged == set(TABLE_DEFINITIONS)
     assert set(Base.metadata.tables) <= set(DEFAULT_TABLES) | staged

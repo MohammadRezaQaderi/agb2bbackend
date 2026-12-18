@@ -193,6 +193,40 @@ def migration_nama_tables(conn, cursor, dry_run: bool) -> None:
         conn.commit()
 
 
+ADMIN_SESSION_SQL = """
+    CREATE TABLE {schema}.[admin_session] (
+        [id] INT IDENTITY(1, 1) PRIMARY KEY,
+        [admin_id] INT NOT NULL,
+        [token_hash] VARCHAR(64) NOT NULL,
+        [created_time] DATETIME NOT NULL DEFAULT GETDATE(),
+        [expires_at] DATETIME NOT NULL,
+        [revoked_at] DATETIME NULL,
+        [last_seen_at] DATETIME NULL,
+        CONSTRAINT [uq_admin_session_token] UNIQUE ([token_hash]),
+        CONSTRAINT [fk_admin_session_admin] FOREIGN KEY ([admin_id]) REFERENCES {schema}.[admins]([id])
+    )
+"""
+
+
+# Staged tables outside the NAMA readiness gate (created by their own migration step).
+EXTRA_TABLES = {"admin_session": ADMIN_SESSION_SQL}
+
+
+def migration_admin_session(conn, cursor, dry_run: bool) -> None:
+    """Admin panel sessions (NAMA-07). Additive; not part of the NAMA readiness gate."""
+    if table_exists(cursor, "admin_session"):
+        print("SKIP: admin_session already exists")
+        return
+    sql = ADMIN_SESSION_SQL.format(schema=quote_identifier(get_table_schema(cursor, "admins")))
+    if dry_run:
+        print("DRY RUN: create admin_session")
+        print(sql.strip())
+        return
+    cursor.execute(sql)
+    conn.commit()
+    print("APPLIED: created admin_session")
+
+
 def migration_nama_default_policies(conn, cursor, dry_run: bool) -> None:
     """Default policy (everything allowed, future PSY allowed) for each capacity account."""
     schema = quote_identifier(get_table_schema(cursor, "users"))
@@ -261,6 +295,7 @@ NAMA_MIGRATIONS: tuple[Migration, ...] = (
     Migration("2027_01_20_widen_redis_log_kind", migration_widen_redis_log_kind),
     Migration("2027_02_01_create_nama_conversion_run", migration_nama_tables),
     Migration("2027_02_01_allow_nama_purchase_items", migration_allow_nama_order_items),
+    Migration("2027_03_01_create_admin_session", migration_admin_session),
 )
 
 

@@ -196,6 +196,16 @@ ADMIN_ACTIONS = {
     "ag_nama_get_capacity_history": admin_gateway.admin_nama_get_history,
     "ag_get_user_info": admin_gateway.admin_get_user_info,
     "ag_check_student_quiz_answer": admin_gateway.admin_check_student_quiz_answer,
+    # Admin panel (NAMA-07): session, read-only overviews and pricing validation.
+    "ag_admin_me": admin_gateway.admin_me,
+    "ag_admin_signout": admin_gateway.admin_signout,
+    "ag_admin_dashboard": admin_gateway.admin_panel_dashboard,
+    "ag_admin_list_accounts": admin_gateway.admin_panel_list_accounts,
+    "ag_admin_get_account": admin_gateway.admin_panel_get_account,
+    "ag_admin_list_transactions": admin_gateway.admin_panel_list_transactions,
+    "ag_admin_list_audit": admin_gateway.admin_panel_list_audit,
+    "ag_admin_get_pricing": admin_gateway.admin_panel_get_pricing,
+    "ag_admin_validate_pricing": admin_gateway.admin_panel_validate_pricing,
 }
 
 
@@ -333,6 +343,18 @@ async def delete_api(request: Request):
         "DELETE",
         lambda: dispatch_authenticated_action(request, "DELETE", MANAGEMENT_DELETE_ACTIONS),
     )
+
+
+@router.post("/ag_api/admin_signin")
+@api_metrics.monitor_endpoint("ag_api/admin_signin")
+async def admin_signin_api(request: Request):
+    async def handler():
+        from services.admin import admin_auth
+
+        data = await request.json()
+        return admin_auth.sign_in(data.get("request_data") if isinstance(data, dict) else None)
+
+    return await run_endpoint("ag_api/admin_signin", "admin_signin_api", "AUTH", handler)
 
 
 @router.post("/ag_api/admin_request")

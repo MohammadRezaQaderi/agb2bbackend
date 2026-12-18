@@ -101,6 +101,10 @@ def _account(phone: Any) -> dict:
 
 def admin_charge(request_data: dict, admin_context=None) -> dict:
     def work():
+        reason = request_data.get("reason")
+        if reason is not None and (not isinstance(reason, str) or len(reason.strip()) > 300):
+            # The reason is kept in the admin audit log with the request (NAMA-07).
+            raise nama.NamaError("invalid", "reason must be text of at most 300 characters")
         account = _account(request_data.get("phone"))
         result = run_idempotent(
             _admin(admin_context),

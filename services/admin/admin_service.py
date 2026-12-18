@@ -29,6 +29,17 @@ def authenticate_admin_token(token: str | None) -> dict | None:
     if not token:
         return None
 
+    from services.admin import admin_auth
+
+    try:
+        # Admin panel session token (NAMA-07); expires and is revoked on sign-out.
+        context = admin_auth.session_context(token)
+        if context is not None:
+            return context
+    except Exception:
+        logger.exception("Admin session lookup failed")
+    if str(token).startswith(admin_auth.SESSION_TOKEN_PREFIX):
+        return None
     token_hash = _admin_token_hash(token)
     try:
         with session_scope() as session:

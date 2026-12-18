@@ -247,3 +247,12 @@ def _nama_price_tiers(raw: str) -> tuple[tuple[tuple[int, int], ...] | None, boo
 # Quantity tiers take precedence over the single unit price. Neither value is assumed: with
 # nothing configured (or anything invalid) NAMA checkout stays closed.
 NAMA_PRICE_TIERS, NAMA_PRICE_TIERS_INVALID = _nama_price_tiers(_env("AG_NAMA_PRICE_TIERS", ""))
+
+
+def _admin_session_hours(raw: str) -> int:
+    raw = (raw or "").strip()
+    return min(max(int(raw), 1), 24) if raw.isdigit() else 8
+
+
+# Admin panel sessions (NAMA-07): lifetime in hours, 1..24, default 8.
+ADMIN_SESSION_HOURS = _admin_session_hours(_env("AG_ADMIN_SESSION_HOURS", "8"))

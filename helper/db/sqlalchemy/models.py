@@ -511,6 +511,24 @@ class AdminLog(Base):
     created_time: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.now, nullable=True)
 
 
+class AdminSession(Base):
+    """Short-lived admin panel session (NAMA-07). Only the SHA-256 of the session token is stored.
+
+    Issued by ``/ag_api/admin_signin`` in exchange for an admin's personal token; expires, and is
+    revoked on sign-out. Revoking or disabling the admin ends every session.
+    """
+
+    __tablename__ = "admin_session"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    admin_id: Mapped[int] = mapped_column(ForeignKey("admins.id"), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    created_time: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class Notification(Base, TimestampMixin):
     __tablename__ = "notifications"
 
@@ -798,6 +816,7 @@ class NamaConversionRun(Base, TimestampMixin):
 __all__ = [
     "Admin",
     "AdminLog",
+    "AdminSession",
     "ApiLog",
     "Capacity",
     "CapacityLog",
