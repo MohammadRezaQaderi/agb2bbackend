@@ -304,7 +304,10 @@ def student_get_entitlements(request_data: dict, user_info: dict) -> dict:
         if user_info.get("role") != "stu":
             raise nama.NamaError("forbidden")
         with session_scope() as session:
-            return nama.student_view(session, int(user_info["user_id"]))
+            view = nama.student_view(session, int(user_info["user_id"]))
+        # Students see only assessments whose start flag is on; nothing else is listed or counted.
+        view["packages"] = [package for package in view["packages"] if package["start"] == 1]
+        return view
 
     return _guarded("SELECT", work)
 

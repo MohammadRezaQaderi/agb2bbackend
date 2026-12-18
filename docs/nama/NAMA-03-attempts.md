@@ -188,10 +188,32 @@ On an isolated copy (`AG_DB_DATABASE=AGB2B_REHEARSAL_COPY`), after
 13. **Outbox:** stop Redis, complete an attempt (row stays `pending`), start Redis; within
     about three minutes the scheduler queues it once.
 
-## NAMA-06 — student dashboard results
+## NAMA-06 — student-facing visibility
 
-`ags_get_dashboard` (the student's own dashboard) returns AG and SCL results under the same rule
-as the report download: the package is permitted, or entitled under NAMA (`AG_NAMA_ENABLED`), **and**
-its report-view flag is on. With the start flag on and the report flag off, results are withheld;
-with the start flag off and the report flag on, an entitled student still sees them. Management
-views of a student (`load_student_dashboard_data` without `require_report_permission`) are unchanged.
+Applied per package (AG, SCL, every PSY package) on every student path; the two flags stay
+independent and nothing is deleted, reset, refunded or re-snapshotted when they change:
+
+| start | report | assessment (dashboard, assessment pages) | results and reports |
+|---|---|---|---|
+| off | off | hidden | hidden |
+| off | on | hidden | hidden |
+| on | off | visible | hidden (not on the reports page) |
+| on | on | visible | visible as completed / generated |
+
+"Visible" also requires the entitlement under NAMA (`AG_NAMA_ENABLED`; before NAMA the access row
+is the entitlement). `services.student.student_service.student_visible_packages` is the rule.
+
+- `ags_get_dashboard`: `access_state`/`quiz` list visible packages only; AG/SCL results only with
+  both flags.
+- `ags_get_report_catalog`: only visible packages with the report flag on; AG/SCL products are
+  omitted otherwise (no locked placeholders).
+- `ags_nama_get_entitlements`, `ags_nama_get_history`: packages with the start flag off are left
+  out (the assignment itself is still returned).
+- `ags_nama_start_attempt`, answers, `ags_get_quiz_table_info`, `ags_get_quiz_info`: refused while
+  the start flag is off (unchanged).
+- `/ags_api/…_pdf`: entitled, start on and report on; under NAMA the entitlement no longer stands in
+  for the start flag on the student route.
+- Managers (`/ag_api/…`, management history and catalog) are unchanged.
+
+Restoring the flags shows the same attempts, the same unfinished attempt (resumed, nothing
+reserved again) and the same reports.

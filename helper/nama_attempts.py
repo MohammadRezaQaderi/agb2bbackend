@@ -635,6 +635,9 @@ def history(
         entitlements = {name: row for name, row in entitlements.items() if name == package_name}
     packages = []
     for name, entitlement in sorted(entitlements.items()):
+        if student_api and _start_flag(session, stu_user_id, name) != 1:
+            # Hidden from the student while the start flag is off; the history is kept as is.
+            continue
         adopt_legacy_attempt(session, entitlement)
         attempts = attempts_of(session, stu_user_id, name)
         report_allowed = include_reports and (not student_api or _report_flag(session, stu_user_id, name) == 1)

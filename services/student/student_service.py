@@ -99,6 +99,31 @@ def _load_student_access(user_id):
     return _load_access_from_json(access)
 
 
+def student_visible_packages(user_id, stu_access=None):
+    """Packages a student may see, and the subset whose results/reports they may see.
+
+    Visible: entitled (under NAMA; before NAMA the access row is the entitlement) and the start
+    flag on. Results and reports: visible and the report-view flag on. Both flags stay independent
+    and nothing is deleted when they are off; turning them back on shows the same history again.
+    """
+    stu_access = _load_student_access(user_id) if stu_access is None else stu_access
+    entitled = None
+    if config.NAMA_ENABLED:
+        with session_scope() as session:
+            entitled = nama.entitled_packages(session, int(user_id))
+    visible = []
+    with_reports = set()
+    for name in stu_access:
+        package_name = str(name).upper()
+        permission, report_permission = _package_permission(stu_access, name)
+        if permission != 1 or (entitled is not None and package_name not in entitled):
+            continue
+        visible.append(package_name)
+        if report_permission == 1:
+            with_reports.add(package_name)
+    return list(dict.fromkeys(visible)), with_reports
+
+
 def _package_permission(access, kind):
     access_value = access.get(kind, {})
     if isinstance(access_value, dict):
@@ -163,18 +188,27 @@ def load_student_dashboard_data(
 ):
     """Dashboard data for one student.
 
-    ``require_report_permission`` is set on the student's own dashboard: AG/SCL results are then
-    returned only under the same rule the report download uses (package permitted, or entitled
-    under NAMA, *and* the report-view flag). Management callers keep the original behaviour.
+    ``require_report_permission`` is set on the student's own dashboard, which then shows only
+    what the student may see (see ``student_visible_packages``): assessments that are entitled
+    (under NAMA) with the start flag on, and AG/SCL results only when the report flag is on too.
+    Management callers keep the original behaviour.
     """
     user_id = int(user_id)
     stu_access = _load_student_access(user_id)
-    active_packages = [
-        str(package_name).upper()
-        for package_name in stu_access
-        if _package_permission(stu_access, package_name)[0] == 1
-    ]
-    package_names = list(dict.fromkeys(["AG", "SCL", *active_packages]))
+    student_view = bool(require_report_permission)
+    if student_view:
+        visible, with_reports = student_visible_packages(user_id, stu_access)
+        active_packages = visible
+        package_names = [name for name in ("AG", "SCL") if name in visible] + [
+            name for name in visible if name not in ("AG", "SCL")
+        ]
+    else:
+        active_packages = [
+            str(package_name).upper()
+            for package_name in stu_access
+            if _package_permission(stu_access, package_name)[0] == 1
+        ]
+        package_names = list(dict.fromkeys(["AG", "SCL", *active_packages]))
     quiz_counts = get_package_quiz_counts(package_names)
 
     with session_scope() as session:
@@ -183,17 +217,11 @@ def load_student_dashboard_data(
             user_ids=[user_id],
             package_names=active_packages,
         )
-        entitled = (
-            nama.entitled_packages(session, user_id)
-            if require_report_permission and config.NAMA_ENABLED
-            else set()
-        )
 
         def results_visible(package_name):
-            permission, report_permission = _package_permission(stu_access, package_name)
-            if not require_report_permission:
-                return permission == 1
-            return (permission == 1 or package_name in entitled) and report_permission == 1
+            if student_view:
+                return package_name in with_reports
+            return _package_permission(stu_access, package_name)[0] == 1
 
         ag_visible = results_visible("AG")
         ag_score_row = (
@@ -747,16 +775,13 @@ def select_student_access_info(request_data, info):
 
 def select_student_report_catalog(request_data, info):
     try:
-        access = _load_student_access(info["user_id"])
-        if config.NAMA_ENABLED:
-            with session_scope() as session:
-                access = nama.report_access(session, info["user_id"], access)
-        package_names = ["AG", "SCL"] + [
-            package_name
-            for package_name, package_access in access.items()
-            if package_name.startswith("PSY_")
-            and _package_permission(access, package_name)[0] == 1
-        ]
+        # Only assessments the student may see with their report flag on appear here; a
+        # start-disabled assessment is hidden even when its report flag is on.
+        _, with_reports = student_visible_packages(info["user_id"])
+        access = {name: {"permission": 1, "limit": 1} for name in with_reports}
+        package_names = [name for name in ("AG", "SCL") if name in with_reports] + sorted(
+            name for name in with_reports if name.startswith("PSY_")
+        )
         quiz_counts = {
             package_name: len(get_quiz_table_info(package_name) or [])
             for package_name in package_names
@@ -796,6 +821,12 @@ def select_student_report_catalog(request_data, info):
             file_available=_file_available,
             education_level=education[0],
         )
+        # The builder always lists AG and SCL; the student sees only their visible products.
+        catalog["products"] = [
+            product
+            for product in catalog["products"]
+            if product["code"] == "PSY" or product["code"] in with_reports
+        ]
         catalog["comment"] = comment_row.get("comment") if comment_row else None
         return get_tracking_code(), catalog, ""
     except Exception as e:

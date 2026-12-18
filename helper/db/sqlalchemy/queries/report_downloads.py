@@ -120,8 +120,12 @@ def get_report_download_status(
     if config.NAMA_ENABLED:
         from helper.nama import entitled_packages
 
-        if kind in entitled_packages(session, student["user_id"]):
-            # Under NAMA the entitlement, not the current start flag, makes reports available.
+        entitled = kind in entitled_packages(session, student["user_id"])
+        if require_report_permission:
+            # Student route: entitled *and* start flag on *and* report flag on (checked below).
+            permission = permission if entitled else 0
+        elif entitled:
+            # Managers: the entitlement, not the student's current start flag, makes reports available.
             permission = 1
     if permission != 1 or (require_report_permission and report_permission != 1):
         return {"status": "access_denied", "user_id": student["user_id"]}

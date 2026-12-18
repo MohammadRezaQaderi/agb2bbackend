@@ -162,18 +162,53 @@ def test_student_dashboard_hides_results_without_report_permission(monkeypatch):
     assert dashboard["access_state"]["AG"]["permission"] == 1
 
 
-def test_student_dashboard_shows_results_with_report_permission_only_for_entitled_nama(monkeypatch):
+def test_student_dashboard_start_off_hides_everything_even_with_report_on(monkeypatch):
     _dashboard_with_access(
         monkeypatch,
         {"AG": {"permission": 0, "limit": 1}, "SCL": {"permission": 0, "limit": 1}},
         nama_enabled=True,
-        entitled={"AG"},
+        entitled={"AG", "SCL"},
     )
     dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False, require_report_permission=True)
-    assert dashboard["scores"]["AG"]["brain_branches"] == {"b": 2}
-    assert dashboard["result_state"] is not None
-    # SCL is not entitled, so its report flag alone does not expose results.
-    assert "SCL" not in dashboard["scores"]
+    assert dashboard["scores"] is None
+    assert dashboard["result_state"] is None
+    assert dashboard["access_state"] == {} and dashboard["quiz"] == {}
+
+
+def test_student_dashboard_matrix_per_package(monkeypatch):
+    _dashboard_with_access(
+        monkeypatch,
+        {
+            "AG": {"permission": 1, "limit": 1},
+            "SCL": {"permission": 1, "limit": 0},
+            "PSY_ANX": {"permission": 1, "limit": 1},
+            "PSY_OCD": {"permission": 0, "limit": 1},
+            "PSY_DEP": {"permission": 1, "limit": 1},  # flags on but not entitled
+        },
+        nama_enabled=True,
+        entitled={"AG", "SCL", "PSY_ANX", "PSY_OCD"},
+    )
+    dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False, require_report_permission=True)
+    assert set(dashboard["access_state"]) == {"AG", "SCL", "PSY_ANX"}
+    assert "AG" in dashboard["scores"] and "SCL" not in dashboard["scores"]
+
+
+def test_student_visible_packages_requires_entitlement_under_nama(monkeypatch):
+    monkeypatch.setattr(student_service, "session_scope", lambda: nullcontext(Mock()))
+    monkeypatch.setattr(student_service.config, "NAMA_ENABLED", True)
+    monkeypatch.setattr(student_service.nama, "entitled_packages", lambda _s, _u: {"AG", "PSY_ANX"})
+    visible, with_reports = student_service.student_visible_packages(
+        1,
+        {
+            "AG": {"permission": 1, "limit": 0},
+            "SCL": {"permission": 1, "limit": 1},
+            "PSY_ANX": {"permission": 1, "limit": 1},
+        },
+    )
+    assert visible == ["AG", "PSY_ANX"] and with_reports == {"PSY_ANX"}
+    monkeypatch.setattr(student_service.config, "NAMA_ENABLED", False)
+    visible, with_reports = student_service.student_visible_packages(1, {"SCL": {"permission": 1, "limit": 1}})
+    assert visible == ["SCL"] and with_reports == {"SCL"}
 
 
 def test_student_dashboard_legacy_requires_both_flags(monkeypatch):
@@ -199,3 +234,23 @@ def test_student_dashboard_action_requests_report_rule(monkeypatch):
     monkeypatch.setattr(student_service, "load_student_dashboard_data", loader)
     student_service.select_stu_dashboard({}, {"user_id": 9324, "role": "stu"})
     assert loader.call_args.kwargs["require_report_permission"] is True
+
+
+def test_student_report_catalog_lists_only_visible_products_with_report_flag(monkeypatch):
+    monkeypatch.setattr(
+        student_service, "student_visible_packages", lambda _uid, *_a: (["AG", "SCL", "PSY_ANX"], {"SCL", "PSY_ANX"})
+    )
+    monkeypatch.setattr(student_service, "get_quiz_table_info", lambda name: [{"id": 1}])
+    monkeypatch.setattr(student_service.answer_store, "get_attempts", lambda _u, _k: [{"state": 2}])
+    monkeypatch.setattr(student_service, "get_latest_report_queue_status", lambda **_kw: None)
+    monkeypatch.setattr(student_service, "get_student_access_comment", lambda **_kw: None)
+    monkeypatch.setattr(student_service, "get_student_education", lambda *_a: ("first", None))
+    monkeypatch.setattr(student_service, "resolve_report_file", lambda *_a: "x.pdf")
+    monkeypatch.setattr(student_service, "session_scope", lambda: nullcontext(Mock()))
+
+    _, catalog, _ = student_service.select_student_report_catalog({}, {"user_id": 5, "phone": "00912000005"})
+
+    codes = [product["code"] for product in catalog["products"]]
+    assert codes == ["SCL", "PSY"]  # AG is visible but its report flag is off
+    assert {report["package_name"] for report in catalog["products"][1]["reports"]} == {"PSY_ANX"}
+    assert all(report["report_key"] == "report" for report in catalog["products"][1]["reports"])

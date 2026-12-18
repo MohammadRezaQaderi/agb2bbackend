@@ -443,12 +443,40 @@ def test_downloads_target_a_server_resolved_attempt(env, client):
     assert download(client, "other", attempt_no=1).status_code == 403
 
 
-def test_download_flags_are_independent(env, client):
-    permissions(STU_INS, PKG, start=0, report=1)  # start off, report on: allowed
-    assert download(client, "stu", attempt_no=2).status_code == 200
-    permissions(STU_INS, PKG, start=1, report=0)  # report off: refused to the student only
-    assert download(client, "stu", attempt_no=2).status_code == 403
-    assert download(client, "con", attempt_no=2, prefix="ag_api").status_code == 200
+def test_student_download_needs_both_flags_and_managers_keep_access(env, client):
+    for start, report, expected in ((0, 0, 403), (0, 1, 403), (1, 0, 403), (1, 1, 200)):
+        permissions(STU_INS, PKG, start=start, report=report)
+        assert download(client, "stu", attempt_no=2).status_code == expected, (start, report)
+        # Manager downloads do not depend on the student's flags.
+        assert download(client, "con", attempt_no=2, prefix="ag_api").status_code == 200
+    # Restoring the flags brings back the same, untouched attempt report.
+    permissions(STU_INS, PKG, start=0, report=0)
+    permissions(STU_INS, PKG, start=1, report=1)
+    assert download(client, "stu", attempt_no=1).status_code == 200
+
+
+def test_start_off_hides_package_from_student_history_and_entitlements(env, scheduler):
+    run_attempt(1)
+    drain(scheduler)
+    data(start())  # attempt 2 left unfinished
+    before = _history(service.student_get_history({"package": PKG}, student()))
+    permissions(STU_INS, PKG, start=0, report=1)
+    history = data(service.student_get_history({}, student()))
+    assert PKG not in {package["package"] for package in history["packages"]}
+    view = data(service.student_get_entitlements({}, student()))
+    assert PKG not in {package["package"] for package in view["packages"]}
+    assert view["assignment"] is not None
+    # Managers still see the package, its attempts and the unfinished one untouched.
+    managed = _history(service.get_student_history({"stu_id": STU_INS, "package": PKG}, actor("con", CON)))
+    assert [item["state"] for item in managed["attempts"]] == ["completed", "in_progress"]
+    # Restored: the same attempts (and the same unfinished one) come back, nothing reserved again.
+    permissions(STU_INS, PKG, start=1, report=1)
+    after = _history(service.student_get_history({"package": PKG}, student()))
+    assert [(item["attempt_id"], item["state"]) for item in after["attempts"]] == [
+        (item["attempt_id"], item["state"]) for item in before["attempts"]
+    ]
+    assert after["attempts_reserved"] == before["attempts_reserved"]
+    assert data(start())["resumed"] is True
 
 
 # ----------------------------------------------------------------------------- legacy and cutover
