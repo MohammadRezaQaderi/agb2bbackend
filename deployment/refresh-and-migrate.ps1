@@ -4,6 +4,7 @@ param(
     [string]$Mode = '',
     [switch]$InitializePolicy,
     [switch]$LockAfterCutover,
+    [switch]$BackupExistingCopy,
     [switch]$StartApplications,
     [switch]$TestMode,
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
@@ -77,7 +78,10 @@ function Assert-ApplicationEnvironment() {
         $actual = [Environment]::GetEnvironmentVariable($name, 'Process')
         if ([string]$actual -ine [string]$required[$name]) { throw "Required production COPY application setting $name differs from its verified value." }
     }
-    if ($env:AG_MELLAT_ENABLED -match '^(?i:true|yes|1|on)$') { throw 'Mellat must remain disabled.' }
+    # Earlier NAMA test activation in .env never blocks a COPY rebuild: every process this
+    # script starts runs with real payments and NAMA disabled.
+    if ($env:AG_MELLAT_ENABLED -match '^(?i:true|yes|1|on)$' -or $env:AG_NAMA_ENABLED -match '^(?i:true|yes|1|on)$') { Write-Host 'FLAGS_FORCED_OFF: AG_MELLAT_ENABLED and AG_NAMA_ENABLED are disabled for this run' }
+    $env:AG_MELLAT_ENABLED = 'false'; $env:AG_NAMA_ENABLED = '0'
     foreach ($name in @('AG_DB_SERVER', 'AG_DB_UID', 'AG_DB_PWD', 'AG_PASSWORD_SECRET_KEY', 'AG_KAVENEGAR_API_KEY', 'AG_REDIS_HOST', 'AG_REDIS_PORT', 'AG_REDIS_DB')) {
         if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name, 'Process'))) { throw "Required application setting $name is missing." }
     }
@@ -290,8 +294,8 @@ function Assert-StateSchema($State) {
         throw 'Durable restore checkpoint is missing exact SQL Server restore evidence.'
     }
     if ($State.stage -ne 'preflight' -and $null -eq $State.destination_existed) { throw 'Durable state does not record whether AGB2B_COPY existed before the refresh.' }
-    if ($State.stage -ne 'preflight' -and $State.destination_existed -and (-not $State.rollback_backup_path -or -not $State.rollback_backup_set_guid)) {
-        throw 'Durable state is missing the verified rollback backup of the previous AGB2B_COPY.'
+    if ([bool]$State.rollback_backup_path -ne [bool]$State.rollback_backup_set_guid -or ($State.rollback_backup_path -and -not $State.destination_existed)) {
+        throw 'Durable state has incomplete rollback backup evidence for the previous AGB2B_COPY.'
     }
     $known = @(Get-MigrationCheckpointNames); $recorded = @($State.checkpoints)
     if ($recorded.Count -gt $known.Count) { throw 'Durable state contains unknown migration checkpoints.' }
@@ -350,12 +354,14 @@ function Assert-VerifiedCopyBackup($Connection, $Policy, [string]$BackupPath, [s
 function Invoke-RollbackBackup($Connection, $Policy, $State) {
     $existing = Get-DatabaseIdentity $Connection $DestinationDatabase -AllowMissing
     $State.destination_existed = ($null -ne $existing)
-    if ($existing) {
+    if ($existing -and $BackupExistingCopy) {
         Write-Host 'STAGE_START previous_copy_rollback_backup'
         $rollback = New-VerifiedCopyBackup $Connection $Policy 'AGB2B_COPY_ROLLBACK_'
         $State.rollback_backup_path = $rollback.path
         $State.rollback_backup_set_guid = $rollback.guid
         Write-Host 'STAGE_PASS previous_copy_rollback_backup'
+    } elseif ($existing) {
+        Write-Host 'COPY_REPLACED_WITHOUT_ROLLBACK: the disposable AGB2B_COPY is rebuilt from scratch (add -BackupExistingCopy to keep a rollback backup)'
     } else {
         Write-Host 'COPY_ABSENT: the fresh AGB2B backup will be restored as a new AGB2B_COPY'
     }
@@ -618,13 +624,11 @@ function Invoke-PythonScript([string]$Python, [string]$Root, [string]$Script, [s
     if ($exitCode -ne 0) { throw "Python script $Script stopped (exit $exitCode)." }
 }
 
-function Assert-NoProductionCutover([string]$Python, [string]$Root, [bool]$DestinationExists) {
-    # A fresh refresh is valid only while AGB2B is the authoritative source.
-    if (Test-Path -LiteralPath $CutoverLockFile) { throw 'Production cutover lock is present: AGB2B_COPY is the production database and is never refreshed from AGB2B.' }
-    if ($env:AG_NAMA_ENABLED -match '^(?i:true|yes|1|on)$') { throw 'AG_NAMA_ENABLED is on: AGB2B_COPY serves production NAMA traffic and is never refreshed from AGB2B.' }
-    if (-not $DestinationExists) { return }
-    try { [void](Invoke-PythonModule $Python $Root 'helper.db.refresh_nama' @('--check-cutover-lock') -StreamOutput) }
-    catch { throw 'AGB2B_COPY already holds production NAMA data (or could not be checked); a destructive refresh from AGB2B is refused.' }
+function Assert-NoProductionCutover() {
+    # AGB2B_COPY is a disposable test database. Its NAMA test data (assignments, attempts,
+    # admin sessions, test orders, pricing) and any earlier test activation never block a
+    # refresh; only the explicit lock written at an approved production cutover does.
+    if (Test-Path -LiteralPath $CutoverLockFile) { throw 'Production cutover lock is present: AGB2B_COPY was declared the production database and is never refreshed from AGB2B. Remove the lock deliberately only if that decision is reversed.' }
 }
 
 function Assert-ReportQueueEmpty([string]$Python, [string]$Root) {
@@ -792,7 +796,7 @@ function Invoke-RefreshWorkflow() {
         Assert-PrivateAcl ([string]$policy.runtime_manifest_path)
         foreach ($d in @($policy.backup_directory,$policy.data_directory,$policy.log_directory)) { if (-not [IO.Path]::IsPathRooted([string]$d) -or -not (Test-Path $d -PathType Container)) { throw 'Private SQL directories must exist and be absolute.' } }
         $account=Read-JsonPrivate ([string]$policy.account_policy_path)
-        $env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false';$env:AG_FINAL_COPY_MODE='1';$env:AG_REBUILD_EXPECTED_DATABASE='AGB2B_COPY';$env:AG_REBUILD_EXPECTED_SERVER=[string]$policy.expected_server_name
+        $env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false';$env:AG_NAMA_ENABLED='0';$env:AG_FINAL_COPY_MODE='1';$env:AG_REBUILD_EXPECTED_DATABASE='AGB2B_COPY';$env:AG_REBUILD_EXPECTED_SERVER=[string]$policy.expected_server_name
         $env:AG_REHEARSAL_REDIS_HOST=[string]$policy.migration_redis.host;$env:AG_REHEARSAL_REDIS_PORT=[string]$policy.migration_redis.port;$env:AG_REHEARSAL_REDIS_DB=[string]$policy.migration_redis.database;$env:AG_REHEARSAL_REDIS_PASSWORD=[string]$policy.migration_redis.password;$env:AG_REHEARSAL_OTP_CACHE=[string]$policy.migration_redis.otp_namespace
         if ($env:AG_REHEARSAL_OTP_CACHE -ne 'AGB2B_REHEARSAL_OTP' -or $env:AG_REHEARSAL_OTP_CACHE -eq $env:AG_REDIS_CACHE_OTP) { throw 'Migration OTP namespace is not isolated.' }
         if (($env:AG_REHEARSAL_REDIS_HOST -ieq $env:AG_REDIS_HOST) -and [int]$env:AG_REHEARSAL_REDIS_PORT -eq [int]$env:AG_REDIS_PORT -and [int]$env:AG_REHEARSAL_REDIS_DB -eq [int]$env:AG_REDIS_DB) { throw 'Migration Redis endpoint overlaps application Redis.' }
@@ -802,7 +806,7 @@ function Invoke-RefreshWorkflow() {
         $sql=Open-Sql 'master';if ((Get-ServerIdentity $sql) -cne [string]$policy.expected_server_name) { throw 'Connected SQL Server identity differs from expected SERVERPROPERTY name.' }
         $source=Get-DatabaseIdentity $sql 'AGB2B';if ($null -eq $source) { throw 'Protected source AGB2B is unavailable.' }
         $dest=Get-DatabaseIdentity $sql 'AGB2B_COPY' -AllowMissing;Assert-SqlPermissions $sql
-        Assert-NoProductionCutover $Python $RepositoryRoot ($null -ne $dest)
+        Assert-NoProductionCutover
         if ($Mode -eq 'Resume') {
             if (-not (Test-Path $StateFile -PathType Leaf)) { throw 'No durable state; use -Mode Refresh.' };Assert-PrivateAcl $StateFile;$state=Get-Content $StateFile -Raw|ConvertFrom-Json;Assert-StateSchema $state
             if ($state.stage -notin @('backup_verified','restore_verified','restored','migration_in_progress','migration_verified','complete') -or
@@ -835,7 +839,7 @@ function Invoke-RefreshWorkflow() {
         if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed while collecting report.' }
         if (-not $alreadyComplete -and $state.stage -eq 'migration_in_progress') { Set-RefreshStage $state 'migration_verified';Save-State $state }
         foreach ($n in @('AG_REHEARSAL_REDIS_HOST','AG_REHEARSAL_REDIS_PORT','AG_REHEARSAL_REDIS_DB','AG_REHEARSAL_REDIS_PASSWORD','AG_REHEARSAL_OTP_CACHE','AG_FINAL_COPY_MODE','AG_REBUILD_EXPECTED_DATABASE','AG_REBUILD_EXPECTED_SERVER','AG_REBUILD_EXPECTED_GENERATION')) { Remove-Item -Path ("Env:\$n") -ErrorAction SilentlyContinue }
-        $env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
+        $env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false';$env:AG_NAMA_ENABLED='0'
         if ($StartApplications) {
             $apiStartAttempted=$true;Invoke-TargetedPm2 'start-fresh' $Python $RepositoryRoot
             foreach ($url in @('http://localhost:5559/ag_api/health','http://localhost:5560/ags_api/health')) { $ok=$false;for ($j=0;$j -lt 12;$j++) { try { if ((Invoke-RestMethod -Uri $url -TimeoutSec 5).status -eq 'healthy') {$ok=$true;break} } catch {Start-Sleep -Seconds 5} };if (-not $ok) {throw 'A target COPY API failed health verification.'} }
@@ -859,6 +863,6 @@ function Invoke-RefreshWorkflow() {
 
 if (-not $TestMode) {
     try { if ($InitializePolicy) { if ($Mode -or $LockAfterCutover) { throw '-InitializePolicy cannot be combined with a migration mode.' };Initialize-RefreshPolicy;exit 0 }
-          if ($LockAfterCutover) { if ($Mode -or $StartApplications) { throw '-LockAfterCutover cannot be combined with a migration mode.' };Set-CutoverLock;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, or -InitializePolicy.'};$rc=Invoke-RefreshWorkflow;if($rc -isnot [int]){throw 'Workflow returned an invalid non-integer result.'};if($rc -ne 0){exit $rc} }
+          if ($LockAfterCutover) { if ($Mode -or $StartApplications -or $BackupExistingCopy) { throw '-LockAfterCutover cannot be combined with a migration mode.' };Set-CutoverLock;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, or -InitializePolicy.'};$rc=Invoke-RefreshWorkflow;if($rc -isnot [int]){throw 'Workflow returned an invalid non-integer result.'};if($rc -ne 0){exit $rc} }
     catch {[Console]::Error.WriteLine('Refresh setup stopped safely: '+$_.Exception.Message);exit 1}
 }

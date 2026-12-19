@@ -87,6 +87,8 @@ function New-TestEnvironment([string]$Mode = 'Refresh') {
     $script:InterruptAfterDelete = $false
     $script:CopyMissing = $false
     $script:StartApplications = $false
+    $script:BackupExistingCopy = $false
+    $script:ChildFlags = New-Object 'System.Collections.Generic.List[string]'
     $script:WorkerStates = @{}
     $env:AG_NAMA_ENABLED = $null
     $script:CutoverLockFile = Join-Path $state 'production-cutover.lock'
@@ -205,13 +207,13 @@ function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [s
         return @(($states | ConvertTo-Json -Compress))
     }
     if ($Module -eq 'helper.db.refresh_nama') {
-        if ($Arguments -contains '--check-cutover-lock') { Add-Event 'cutover-check'; if ($script:Failure -eq 'cutover') { throw 'Python stage helper.db.refresh_nama failed.' } }
         if ($Arguments -contains '--check-report-queue') { Add-Event 'queue-check'; if ($script:Failure -eq 'queue-busy') { throw 'Python stage helper.db.refresh_nama failed.' } }
         if ($Arguments -contains '--completion-gates') { Add-Event 'completion-gates'; if ($script:Failure -eq 'gates') { throw 'Python stage helper.db.refresh_nama failed.' } }
         return @()
     }
     if ($Module -eq 'helper.db.nama_migration') { Add-Event 'nama-schema'; return @() }
     if ($Module -eq 'helper.db.nama_conversion') {
+        [void]$script:ChildFlags.Add("nama=$($env:AG_NAMA_ENABLED);mellat=$($env:AG_MELLAT_ENABLED)")
         Assert-True (($Arguments -join ' ') -match '--source-database AGB2B --target-database AGB2B_COPY --expected-server AFRANET-1HD5S7I') 'Conversion must name AGB2B as source and AGB2B_COPY as destination'
         if ($Arguments -contains '--preflight') { Add-Event 'conversion-preflight'; if ($script:Failure -eq 'preflight-blocked') { throw 'Python stage helper.db.nama_conversion failed.' } }
         if ($Arguments -contains '--apply') { Assert-True ($Arguments -contains '--confirm-verified-backup') 'Apply needs the verified backup confirmation'; Add-Event 'conversion-apply' }
@@ -268,18 +270,20 @@ function Invoke-TestCase([string]$Name, [scriptblock]$Body) {
     catch { Write-Error "FAIL $Name :: $($_.Exception.Message)"; throw }
 }
 
-Invoke-TestCase 'Refresh of an existing COPY runs the whole chain in order and leaves the APIs stopped' {
+Invoke-TestCase 'Refresh rebuilds an existing COPY from scratch, runs the whole chain in order and leaves the APIs stopped' {
     New-TestEnvironment
     $result=Invoke-RefreshWorkflow
     Assert-True ($result -is [int]) 'Workflow must return exactly an integer exit code'
     Assert-Equal $result 0 'Refresh should complete'
-    Assert-Order @('sql-permissions','cutover-check','queue-check','pm2-stop','rollback-backup','source-backup','single-user','restore','migration','nama-schema','conversion-preflight','pre-conversion-backup','conversion-apply','conversion-verify','reports','completion-gates','summary')
+    Assert-Order @('sql-permissions','queue-check','pm2-stop','source-backup','single-user','restore','migration','nama-schema','conversion-preflight','pre-conversion-backup','conversion-apply','conversion-verify','reports','completion-gates','summary')
     Assert-True ([Array]::IndexOf(@($script:Events),'redis-ping') -lt [Array]::IndexOf(@($script:Events),'restore')) 'Redis preflight must precede restore'
     Assert-True ($script:Events -notcontains 'pm2-start-fresh') 'APIs stay stopped until the cutover approval'
     $saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
     Assert-Equal $saved.stage 'complete' 'Complete state must persist'
     Assert-True ([bool]$saved.destination_existed) 'State must record that COPY existed'
-    Assert-True ([string]$saved.rollback_backup_path -match 'AGB2B_COPY_ROLLBACK_') 'A verified rollback backup of the previous COPY must be recorded'
+    Assert-True ($script:Events -notcontains 'rollback-backup') 'The disposable COPY is replaced without a rollback backup by default'
+    Assert-Equal $saved.rollback_backup_path $null 'No rollback backup by default'
+    Assert-True ([string]$saved.pre_conversion_backup_path -match 'AGB2B_COPY_PRE_NAMA_') 'The conversion safety backup is always kept'
     Assert-Equal (@($saved.checkpoints) -join ',') ((@('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied','conversion_verified','reports_verified','completion_gates')) -join ',') 'Every NAMA-09.0 stage must be checkpointed in order'
 }
 Invoke-TestCase 'Refresh restores a fresh COPY when none exists, without a rollback backup' {
@@ -288,7 +292,6 @@ Invoke-TestCase 'Refresh restores a fresh COPY when none exists, without a rollb
     Assert-Equal (Invoke-RefreshWorkflow) 0 'Refresh into a missing COPY should complete'
     Assert-True ($script:Events -notcontains 'rollback-backup') 'There is nothing to roll back to'
     Assert-True ($script:Events -notcontains 'single-user') 'A missing COPY is not switched to single-user'
-    Assert-True ($script:Events -notcontains 'cutover-check') 'No production check is possible on a missing COPY'
     Assert-Order @('source-backup','restore','migration','conversion-apply','reports')
     $saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
     Assert-True (-not [bool]$saved.destination_existed) 'State must record that COPY was absent'
@@ -300,6 +303,13 @@ Invoke-TestCase 'StartApplications starts the APIs only after every verification
     Assert-Equal (Invoke-RefreshWorkflow) 0 'Refresh with API start should complete'
     Assert-Order @('completion-gates','pm2-start-fresh','health')
 }
+Invoke-TestCase 'BackupExistingCopy keeps a verified rollback backup of the old COPY before replacing it' {
+    New-TestEnvironment
+    $script:BackupExistingCopy=$true
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Refresh with rollback backup should complete'
+    Assert-Order @('pm2-stop','rollback-backup','source-backup','restore')
+    Assert-True ([string](Get-Content $script:StateFile -Raw | ConvertFrom-Json).rollback_backup_path -match 'AGB2B_COPY_ROLLBACK_') 'Rollback backup recorded'
+}
 Invoke-TestCase 'A production cutover lock file refuses Refresh before anything is stopped' {
     New-TestEnvironment
     [IO.File]::WriteAllText($script:CutoverLockFile,'{}')
@@ -308,17 +318,13 @@ Invoke-TestCase 'A production cutover lock file refuses Refresh before anything 
     $script:Mode='Resume'
     Assert-Equal (Invoke-RefreshWorkflow) 1 'Locked COPY must refuse Resume too'
 }
-Invoke-TestCase 'Production NAMA data in COPY refuses a destructive refresh' {
-    New-TestEnvironment
-    $script:Failure='cutover'
-    Assert-Equal (Invoke-RefreshWorkflow) 1 'Production activity must refuse Refresh'
-    foreach ($e in @('pm2-stop','source-backup','restore')) { Assert-True ($script:Events -notcontains $e) "Must not reach $e" }
-}
-Invoke-TestCase 'AG_NAMA_ENABLED refuses a destructive refresh' {
+Invoke-TestCase 'Earlier NAMA test activation never blocks a rebuild and every stage runs with NAMA and Mellat off' {
     New-TestEnvironment
     $env:AG_NAMA_ENABLED='1'
-    try { Assert-Equal (Invoke-RefreshWorkflow) 1 'NAMA-enabled COPY must refuse Refresh' } finally { $env:AG_NAMA_ENABLED=$null }
-    Assert-True ($script:Events -notcontains 'restore') 'Must not restore'
+    try { Assert-Equal (Invoke-RefreshWorkflow) 0 'A COPY used for NAMA testing is rebuilt' } finally { $env:AG_NAMA_ENABLED=$null }
+    Assert-True ($script:Events -contains 'restore') 'COPY is restored from the fresh backup'
+    Assert-True ($script:ChildFlags.Count -ge 3) 'Conversion stages ran'
+    foreach ($flags in $script:ChildFlags) { Assert-Equal $flags 'nama=0;mellat=false' 'Migration processes run with NAMA and Mellat disabled' }
 }
 Invoke-TestCase 'Queued report jobs stop the refresh before the APIs are stopped' {
     New-TestEnvironment
@@ -423,10 +429,11 @@ Invoke-TestCase 'Completed-state Resume re-verifies the conversion, Reports and 
     Assert-Order @('nama-schema','conversion-verify','reports','completion-gates')
     Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'complete' 'Completed checkpoint must remain complete'
 }
-Invoke-TestCase 'State without the previous-COPY rollback evidence is not resumable' {
+Invoke-TestCase 'State with incomplete rollback backup evidence is not resumable' {
     New-TestEnvironment 'Resume'
     $state=New-StateAt 'backup_verified'
     $state.rollback_backup_path=$null
+    $ok=New-StateAt 'backup_verified';$ok.rollback_backup_path=$null;$ok.rollback_backup_set_guid=$null;Save-State $ok
     $failed=$false; try { Save-State $state } catch { $failed=$true }
     Assert-True $failed 'A state that lost its rollback backup must be rejected'
 }

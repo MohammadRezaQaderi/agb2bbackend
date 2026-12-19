@@ -1,7 +1,6 @@
 """NAMA-09.0 refresh gates (helper/db/refresh_nama.py) on synthetic data."""
 
 import json
-import sqlite3
 
 import pytest
 
@@ -10,69 +9,11 @@ from helper.db import refresh_nama
 ROOT = r"D:\WebSites\TestProjects\agb2bbackend"
 
 
-def _db(*statements):
-    conn = sqlite3.connect(":memory:")
-    for statement in statements:
-        conn.execute(statement)
-    cursor = conn.cursor()
-
-    def exists(table):
-        return (
-            cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
-        )
-
-    return cursor, exists
-
-
-def test_fresh_copy_without_nama_tables_has_no_production_activity():
-    cursor, exists = _db()
-    assert refresh_nama.production_activity(cursor, exists) == {
-        "nama_requests": 0,
-        "admin_sessions": 0,
-        "price_publications": 0,
-        "nama_orders": 0,
-    }
-    assert refresh_nama.cutover_lock_reasons(nama_enabled=False, activity={"x": 0}) == []
-
-
-def test_conversion_writes_alone_never_engage_the_lock():
-    cursor, exists = _db(
-        "CREATE TABLE nama_request (action TEXT)",
-        "INSERT INTO nama_request VALUES ('legacy_conversion'), ('legacy_conversion')",
-        "CREATE TABLE admin_session (id INT)",
-        "CREATE TABLE nama_price_activation (id INT)",
-        "CREATE TABLE purchase_order_item (category TEXT)",
-        "INSERT INTO purchase_order_item VALUES ('AG'), ('SCL')",
-    )
-    activity = refresh_nama.production_activity(cursor, exists)
-    assert not any(activity.values())
-
-
-@pytest.mark.parametrize(
-    "statement, key",
-    [
-        ("INSERT INTO nama_request VALUES ('allocate')", "nama_requests"),
-        ("INSERT INTO admin_session VALUES (1)", "admin_sessions"),
-        ("INSERT INTO nama_price_activation VALUES (1)", "price_publications"),
-        ("INSERT INTO purchase_order_item VALUES ('NAMA')", "nama_orders"),
-    ],
-)
-def test_any_production_write_engages_the_lock(statement, key):
-    cursor, exists = _db(
-        "CREATE TABLE nama_request (action TEXT)",
-        "CREATE TABLE admin_session (id INT)",
-        "CREATE TABLE nama_price_activation (id INT)",
-        "CREATE TABLE purchase_order_item (category TEXT)",
-        statement,
-    )
-    activity = refresh_nama.production_activity(cursor, exists)
-    assert activity[key] == 1
-    assert refresh_nama.cutover_lock_reasons(nama_enabled=False, activity=activity) == [f"{key}=1"]
-
-
-def test_nama_enabled_alone_engages_the_lock():
-    reasons = refresh_nama.cutover_lock_reasons(nama_enabled=True, activity={})
-    assert reasons and "AG_NAMA_ENABLED" in reasons[0]
+def test_test_data_in_the_copy_is_never_a_production_signal():
+    """AGB2B_COPY is disposable: only the explicit cutover lock file stops a refresh."""
+    assert not hasattr(refresh_nama, "production_activity")
+    with pytest.raises(SystemExit):
+        refresh_nama.main(["--check-cutover-lock"], printer=lambda _: None)
 
 
 def test_completion_gates_require_verified_conversion_and_unconfigured_pricing():

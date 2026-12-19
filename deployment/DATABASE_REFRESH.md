@@ -9,7 +9,7 @@
 - The COPY report queue (`AG_REDIS_QUEUE_NAME`) must be empty before and after the writers stop. Queued jobs are never discarded; the run refuses until they finish.
 - NAMA conversion preflight compares `AGB2B` and the restored `AGB2B_COPY`. A busy source can change between the backup and preflight and make preflight report blocking drift; run the refresh in a quiet window.
 - No operator or automation may issue an external `RESTORE DATABASE` against `AGB2B_COPY` from the start of Refresh through final verification. The file lock and SQL application lock coordinate cooperating refresh runners; a SQL administrator can bypass them. The destination's restore history and database generation are checked on each guarded connection, between child stages, and during quiz batches. Any mismatch fails closed.
-- Do not use the script to modify `AGB2B`, the previous application directory, other PM2 applications, SQL Agent, Nginx, shared Redis keys, or the report scheduler. Mellat remains disabled.
+- Do not use the script to modify `AGB2B`, the previous application directory, unrelated PM2 applications, SQL Agent, Nginx, or shared Redis keys. Mellat and NAMA stay disabled.
 - Maintain a private local `.env` with the repository's existing runtime configuration. At minimum the migration process needs `AG_DB_SERVER`, `AG_DB_UID`, `AG_DB_PWD`, and `AG_DB_TRUST_CERT`. The existing application runtime keys (including Fernet, SMS, and Redis settings) remain loaded as configured. Do not copy the secrets into this repository.
 - Provision `C:\ProgramData\AGB2B\refresh-policy.json` and its `account_policy_path` as owner-controlled files. `-InitializePolicy` creates them from the exact prior approved preview and manifest after validating that approval, the configured SQL connection address, actual `SERVERPROPERTY('ServerName')`, SQL permissions, private input ACLs, application configuration, and isolated Redis PING. The parent policy records `sql_connection_address` separately from `expected_server_name`, source=`AGB2B`, destination=`AGB2B_COPY`, derived backup/data/log directories, private account/runtime-manifest paths, and the isolated migration Redis endpoint and OTP namespace. The directories must exist; destination MDF/LDF paths cannot belong to another database. Both generated files and `.env` must have restrictive ACLs.
 - The generated account policy remains private and retains the approved account removals, merge and retirement decisions, unresolved phone groups, phone corrections, ownership/reference fingerprints, capacity transfer and audit decisions, setting decisions, and approved inventory fingerprints. It is the reusable reviewed policy; each refresh still creates a fresh snapshot-bound approval. The runner compares current data to the reviewed policy and stops before reconciliation when accounts, references, capacity, or settings fall outside it. Do not put phone values or these policy files in Git, logs, public backups, or tickets.
@@ -33,11 +33,11 @@ Set-Location <repository-checkout>
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deployment\refresh-and-migrate.ps1 -Mode Refresh
 ```
 
-`Refresh` always rebuilds `AGB2B_COPY` from a fresh backup of the authoritative `AGB2B`; it never migrates an old development copy incrementally. In order:
+`AGB2B_COPY` is a disposable test database; `AGB2B` is the authoritative production source. `Refresh` rebuilds `AGB2B_COPY` from scratch from a fresh backup of `AGB2B` every time; it never migrates an old copy incrementally. NAMA test data already in the COPY (assignments, attempts, admin sessions, test orders, pricing) and any earlier NAMA test activation never block a refresh; production status is never inferred from data. In order:
 
-1. Refuses if the production cutover lock is present (see below), if `AG_NAMA_ENABLED` is on, or if the existing `AGB2B_COPY` already holds production NAMA writes (non-conversion `nama_request` rows, admin sessions, price publications, or NAMA purchase items).
+1. Refuses only if the explicit production cutover lock file is present (see below). `AG_NAMA_ENABLED` and `AG_MELLAT_ENABLED` are forced off for every process the script runs or starts, whatever `.env` says (`FLAGS_FORCED_OFF` is printed when it overrode them).
 2. Checks the report queue, stops the two COPY APIs and every affected COPY worker, and checks the queue again.
-3. If `AGB2B_COPY` exists: a COPY_ONLY/CHECKSUM rollback backup `AGB2B_COPY_ROLLBACK_<timestamp>.bak` in the policy backup directory, verified with VERIFYONLY and HEADERONLY before anything is replaced. If it does not exist, the fresh backup is restored as a new `AGB2B_COPY` (no rollback backup is possible or needed).
+3. If `AGB2B_COPY` exists it is replaced wholesale and its data is lost (`COPY_REPLACED_WITHOUT_ROLLBACK`). Add `-BackupExistingCopy` to first take a verified COPY_ONLY/CHECKSUM rollback backup `AGB2B_COPY_ROLLBACK_<timestamp>.bak`. If it does not exist, the fresh backup is restored as a new `AGB2B_COPY`.
 4. A new unique COPY_ONLY/CHECKSUM backup of `AGB2B`, verified, then restored as `AGB2B_COPY` with explicit `MOVE` mappings. Existing physical files that do not belong to `AGB2B_COPY` stop the restore. `AGB2B` is only read and backed up.
 5. The migration chain, each stage a durable checkpoint in `refresh-state.json`, with the generation fingerprint checked after each:
    - `copy_migrated`: `helper.db.rebuild_database --final-copy` (all existing final-copy schema and data stages);
@@ -54,7 +54,7 @@ The conversion keeps the accepted rules: remaining capacity is `max(remaining AG
 
 **Applications stay stopped by default** (`apis=left_stopped_pending_cutover_approval`). Add `-StartApplications` to start the two COPY APIs in legacy mode (NAMA off, Mellat off) after all verification passes. The report scheduler, NAMA activation, real payments and production API startup stay gated by the cutover approval.
 
-Backups written per run: one rollback backup of the previous COPY (when it existed), one source backup, one pre-conversion COPY backup. They are kept for recovery; remove old ones manually once a later run is accepted.
+Backups written per run: the verified source backup and the pre-conversion COPY backup required by the conversion safety contract (`--confirm-verified-backup`), plus the old-COPY rollback backup only with `-BackupExistingCopy`. They are kept for recovery; remove old ones manually once a later run is accepted.
 
 ### Reports folder
 
@@ -78,7 +78,7 @@ The two accepted duplicate-phone groups remain explicitly reported COPY compatib
 
 - On any migration, conversion, Reports, gate, generation, policy, verification, or smoke failure, both target APIs stay stopped and the state is never marked complete.
 - A blocked conversion preflight or a Reports `needs_review` result needs review of the printed issues; fix the cause, then `-Mode Resume` (the same generation) or a new `Refresh`.
-- To return to the COPY that existed before the refresh, restore the recorded `rollback_backup_path` manually after authorization. To retry only the conversion, restore `pre_conversion_backup_path`, then run a new `Refresh` (the restored generation no longer matches the state). Preserve the ProgramData state, private policy, current preview, and the newly created source backup. Do not issue an ad hoc restore or manually insert markers.
+- The previous COPY is only recoverable if the run used `-BackupExistingCopy` (restore the recorded `rollback_backup_path` manually). A failed run is never repaired by hand: use `-Mode Resume` for the same generation, or a new `Refresh` to rebuild from scratch. Preserve the ProgramData state, private policy, current preview, and the newly created source backup. Do not issue an ad hoc restore or manually insert markers.
 - If the database generation still matches, rerun with `-Mode Resume`. Each migration marker and quiz batch is independently durable. Partial committed grant markers are validated against the pre-grant baseline; only the missing grant migration is run.
 - If generation or restore history differs, stop. The existing run is not resumable. Determine who/what restored COPY, then after authorization run a new `Refresh` from a newly generated source backup. Never restore into or write to `AGB2B`.
 - If the APIs fail health checks after migration passes, the database remains verified and APIs stay in their observed PM2 state. Diagnose only the two named COPY API processes; do not start the scheduler or restart unrelated PM2 apps.
@@ -94,4 +94,4 @@ Once the cutover is approved and before `AGB2B_COPY` takes production NAMA write
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deployment\refresh-and-migrate.ps1 -LockAfterCutover
 ```
 
-It requires a completed refresh and writes the ACL-restricted `C:\ProgramData\AGB2B\production-cutover.lock`. From then on `Refresh` and `Resume` refuse before stopping anything or taking any backup. Independently of the file, a refresh is refused whenever `AG_NAMA_ENABLED` is on or `AGB2B_COPY` already holds production NAMA writes. There is no unlock switch; removing the lock is a deliberate manual decision.
+This is an optional safeguard. It requires a completed refresh and writes the ACL-restricted `C:\ProgramData\AGB2B\production-cutover.lock`. From then on `Refresh` and `Resume` refuse before stopping anything or taking any backup. The lock file is the only thing that marks the COPY as production. There is no unlock switch; removing the lock is a deliberate manual decision.
