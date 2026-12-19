@@ -1,7 +1,8 @@
 # NAMA-08: Coordinated release manifest
 
-Status: **ready for review, not merged, not deployed.** Feature development is frozen. The four
-pull requests below form one release: merge them together, never one on its own.
+Status: **merged on 2026-12-20, not deployed.** Feature development is frozen. The four pull
+requests were merged together, as one release, with merge commits after their heads, mergeability
+and CI were verified (section 1a). No migration has been run and nothing has been deployed.
 
 Commercial NAMA pricing remains **unconfigured**. Checkout stays closed until an administrator
 publishes approved prices in the admin panel.
@@ -18,6 +19,20 @@ publishes approved prices in the admin panel.
 Every branch is ahead of its base and none is behind, so all four merge without conflicts.
 `develop` and `main` diverge in the three older repositories. Promoting `develop` to `main` is a
 separate, later step.
+
+## 1a. Merge result
+
+Each merge was pinned to the accepted head (`--match-head-commit`). No base branch had moved, so
+every merged tree is identical to its accepted feature tree. Feature branches are kept.
+
+| Repository | Target | Merge commit | Merged head | Post-merge CI |
+|---|---|---|---|---|
+| agb2bbackend | `develop` | `922191ea4966b1bc3c8cba0cf6ff0c257036bd5b` | `afc5be10a9e4` | Run 50537318691: pytest, python and refresh-workflow-powershell pass |
+| AGUB2BFrontend | `develop` | `d1867d586b2aec913c203a3fcb79b77449236976` | `40273065a50d` | No workflow in the repository |
+| AGSB2BFrontend | `develop` | `1159a9b899f373148dbae63cbfa2d12f96391d5d` | `0f9246f811d5` | No workflow in the repository |
+| AGAdminFrontend | `main` | `a98770461620d7e8ce77ccd8dcc8d7115381b5c9` | `3028d52a51b0` | Run 50537349677: lint, typecheck, test and build pass |
+
+This record itself is a docs-only commit on backend `develop`, on top of `922191e`.
 
 ## 2. CI and local verification
 
@@ -110,5 +125,5 @@ On an isolated rehearsal copy, never `AGB2B` or the live `AGB2B_COPY`:
 
 ## 7. Not done (by instruction)
 
-No merge, no branch deletion, no force push, no deployment, no production database or Redis
+No branch deletion, no force push, no deployment, no production database or Redis
 access, no migrations, no payments.
