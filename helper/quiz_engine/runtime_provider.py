@@ -15,6 +15,8 @@ class StaticQuizRuntimeProvider:
     scorer: Callable[[int], Any]
     report_handler: str
     report_calculator: Callable[[dict[str, Any]], Any] | None = None
+    # NAMA package attempt a report job is bound to (None: the package's only/first attempt).
+    attempt: Any = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "package_name", normalize_package_name(self.package_name))

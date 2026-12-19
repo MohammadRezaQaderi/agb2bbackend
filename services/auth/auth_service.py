@@ -1,3 +1,5 @@
+import config
+from helper import nama
 from helper.constants import PACKAGES_DATA
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.accounts import create_signup_account
@@ -156,14 +158,17 @@ def sign_up(redis_db, request_data):
             return None, None, "نقش کاربری معتبر نیست."
 
         with session_scope() as session:
-            create_signup_account(
+            user_id = create_signup_account(
                 session=session,
                 phone=phone,
                 encrypted_password=encrypt_password(password),
                 role=role,
                 request_data=request_data,
-                package_names=list(PACKAGES_DATA.keys()),
+                package_names=[] if config.NAMA_ENABLED else list(PACKAGES_DATA.keys()),
             )
+            if config.NAMA_ENABLED:
+                # Same transaction as the account: exactly one ordinary NAMA unit, logged.
+                nama.grant_registration(session, user_id)
 
         if not OtpGateway(redis_db).issue(phone, "verify"):
             return None, None, "حساب ثبت شد اما پیامک ارسال نشد؛ از بخش ارسال مجدد کد استفاده کنید."

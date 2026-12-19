@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -184,6 +185,7 @@ class CapacityLog(Base, TimestampMixin):
 
 class StudentPackageAccess(Base, TimestampMixin):
     __tablename__ = "student_package_access"
+    __table_args__ = (UniqueConstraint("stu_user_id", "package_name", name="uq_student_package_access"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
@@ -510,6 +512,79 @@ class AdminLog(Base):
     created_time: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.now, nullable=True)
 
 
+class AdminSession(Base):
+    """Short-lived admin panel session (NAMA-07). Only the SHA-256 of the session token is stored.
+
+    Issued by ``/ag_api/admin_signin`` in exchange for an admin's personal token; expires, and is
+    revoked on sign-out. Revoking or disabling the admin ends every session.
+    """
+
+    __tablename__ = "admin_session"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    admin_id: Mapped[int] = mapped_column(ForeignKey("admins.id"), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    created_time: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class NamaPriceSchedule(Base):
+    """An immutable NAMA price configuration (draft until activated through NamaPriceState)."""
+
+    __tablename__ = "nama_price_schedule"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_by_admin_id: Mapped[int] = mapped_column(ForeignKey("admins.id"), nullable=False)
+    note: Mapped[str | None] = mapped_column(Unicode(200), nullable=True)
+    created_time: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+
+
+class NamaPriceTier(Base):
+    __tablename__ = "nama_price_tier"
+    __table_args__ = (
+        UniqueConstraint("schedule_id", "position", name="uq_nama_price_tier_position"),
+        UniqueConstraint("schedule_id", "min_quantity", name="uq_nama_price_tier_min"),
+        CheckConstraint("min_quantity >= 1", name="ck_nama_price_tier_min"),
+        CheckConstraint("unit_price_toman > 0", name="ck_nama_price_tier_price"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    schedule_id: Mapped[int] = mapped_column(ForeignKey("nama_price_schedule.id"), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    min_quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class NamaPriceState(Base):
+    """Singleton (id = 1): the active schedule (NULL = unconfigured, checkout closed) and a
+    revision that every activation must name, so conflicting updates cannot both apply."""
+
+    __tablename__ = "nama_price_state"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_nama_price_state_singleton"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    active_schedule_id: Mapped[int | None] = mapped_column(ForeignKey("nama_price_schedule.id"), nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_by_admin_id: Mapped[int | None] = mapped_column(ForeignKey("admins.id"), nullable=True)
+
+
+class NamaPriceActivation(Base):
+    """Audit trail of pricing publications (previous and new schedule, who, when)."""
+
+    __tablename__ = "nama_price_activation"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    previous_schedule_id: Mapped[int | None] = mapped_column(ForeignKey("nama_price_schedule.id"), nullable=True)
+    new_schedule_id: Mapped[int | None] = mapped_column(ForeignKey("nama_price_schedule.id"), nullable=True)
+    admin_id: Mapped[int] = mapped_column(ForeignKey("admins.id"), nullable=False)
+    created_time: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+
+
 class Notification(Base, TimestampMixin):
     __tablename__ = "notifications"
 
@@ -591,7 +666,7 @@ class RedisLog(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    kind: Mapped[str | None] = mapped_column(Unicode(20), nullable=True)
+    kind: Mapped[str | None] = mapped_column(Unicode(50), nullable=True)  # widened by the NAMA migration
     result: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     phone: Mapped[str | None] = mapped_column(Unicode(12), nullable=True)
@@ -639,9 +714,169 @@ class HedayatField(Base, TimestampMixin):
     other: Mapped[str | None] = mapped_column(UnicodeText, nullable=True)
 
 
+# --- NAMA (unified product). Additive tables only; existing tables are not altered so the
+# current application keeps working until the coordinated cutover. See docs/nama/.
+
+NAMA_PACKAGE = "NAMA"
+
+
+class NamaAccountPolicy(Base, TimestampMixin):
+    """The single current access policy of an ins/sch/ocon account (admin-managed)."""
+
+    __tablename__ = "nama_account_policy"
+
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), primary_key=True)
+    ag_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    scl_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    psy_default_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Explicit per-package exceptions, e.g. {"PSY_ANX": false}. Unlisted packages use the default.
+    psy_rules_json: Mapped[str] = mapped_column(UnicodeText, nullable=False, default="{}")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+
+class NamaRequest(Base, TimestampMixin):
+    """Idempotency and audit record of every NAMA balance-changing request."""
+
+    __tablename__ = "nama_request"
+    __table_args__ = (
+        UniqueConstraint("actor_kind", "actor_id", "request_key", name="uq_nama_request_actor_key"),
+        CheckConstraint("actor_kind IN ('admin', 'user', 'system')", name="ck_nama_request_actor_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    actor_kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    actor_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    action: Mapped[str] = mapped_column(String(40), nullable=False)
+    target: Mapped[str] = mapped_column(String(100), nullable=False)
+    owner_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stu_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    capacity_log_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    result_json: Mapped[str | None] = mapped_column(UnicodeText, nullable=True)
+
+
+class NamaAssignment(Base, TimestampMixin):
+    """At most one per student (database-enforced); holds the immutable policy snapshot."""
+
+    __tablename__ = "nama_assignment"
+    __table_args__ = (
+        UniqueConstraint("stu_user_id", name="uq_nama_assignment_student"),
+        CheckConstraint(
+            "source IN ('ordinary', 'legacy_migrated')", name="ck_nama_assignment_source"
+        ),
+        CheckConstraint("future_psy_attempts >= 0", name="ck_nama_assignment_future"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), nullable=False)
+    source: Mapped[str] = mapped_column(String(20), nullable=False)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("nama_request.id"), nullable=True)
+    snapshot_json: Mapped[str] = mapped_column(UnicodeText, nullable=False)
+    future_psy_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class NamaEntitlement(Base, TimestampMixin):
+    """Package quota of an assigned student. Start/report flags stay in student_package_access."""
+
+    __tablename__ = "nama_entitlement"
+    __table_args__ = (
+        UniqueConstraint("stu_user_id", "package_name", name="uq_nama_entitlement_student_package"),
+        CheckConstraint(
+            "attempts_allowed >= 0 AND attempts_used >= 0 AND attempts_used <= attempts_allowed",
+            name="ck_nama_entitlement_attempts",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    assignment_id: Mapped[int] = mapped_column(ForeignKey("nama_assignment.id"), nullable=False)
+    stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
+    package_name: Mapped[str] = mapped_column(Unicode(50), nullable=False)
+    attempts_allowed: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempts_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    origin: Mapped[str] = mapped_column(String(20), nullable=False, default="allocation")
+
+
+
+class NamaPackageAttempt(Base, TimestampMixin):
+    """One pass through every questionnaire of a package; owns the attempt identity.
+
+    ``storage_kind`` is the key used in the existing quiz/label tables (see
+    helper/quiz/attempt_kind.py). Report generation state is separate from completion.
+    """
+
+    __tablename__ = "nama_package_attempt"
+    __table_args__ = (
+        UniqueConstraint("stu_user_id", "package_name", "attempt_no", name="uq_nama_package_attempt_no"),
+        UniqueConstraint("stu_user_id", "storage_kind", name="uq_nama_package_attempt_storage"),
+        Index(
+            "uq_nama_package_attempt_open",
+            "stu_user_id",
+            "package_name",
+            unique=True,
+            mssql_where=text("state = 'in_progress'"),
+            sqlite_where=text("state = 'in_progress'"),
+        ),
+        CheckConstraint("attempt_no >= 1", name="ck_nama_package_attempt_no"),
+        CheckConstraint("state IN ('in_progress', 'completed')", name="ck_nama_package_attempt_state"),
+        CheckConstraint(
+            "report_status IN ('none', 'pending', 'queued', 'generating', 'ready', 'failed')",
+            name="ck_nama_package_attempt_report",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
+    package_name: Mapped[str] = mapped_column(Unicode(50), nullable=False)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_kind: Mapped[str] = mapped_column(String(25), nullable=False)
+    entitlement_id: Mapped[int] = mapped_column(ForeignKey("nama_entitlement.id"), nullable=False)
+    origin: Mapped[str] = mapped_column(String(20), nullable=False, default="nama")
+    state: Mapped[str] = mapped_column(String(12), nullable=False, default="in_progress")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    report_status: Mapped[str] = mapped_column(String(12), nullable=False, default="none")
+    report_requested_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    report_enqueued_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    report_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+
+class NamaConversionRun(Base, TimestampMixin):
+    """The one legacy AG/SCL -> NAMA conversion of this database (NAMA-04).
+
+    ``state = 'verified'`` is the readiness marker NAMA requires before it can run.
+    """
+
+    __tablename__ = "nama_conversion_run"
+    __table_args__ = (
+        UniqueConstraint("singleton", name="uq_nama_conversion_run_singleton"),
+        UniqueConstraint("run_key", name="uq_nama_conversion_run_key"),
+        CheckConstraint("singleton = 1", name="ck_nama_conversion_run_singleton"),
+        CheckConstraint("state IN ('applied', 'verified')", name="ck_nama_conversion_run_state"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    singleton: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    run_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_database: Mapped[str] = mapped_column(Unicode(128), nullable=False)
+    target_database: Mapped[str] = mapped_column(Unicode(128), nullable=False)
+    source_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(12), nullable=False)
+    summary_json: Mapped[str] = mapped_column(UnicodeText, nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 __all__ = [
     "Admin",
     "AdminLog",
+    "AdminSession",
+    "NamaPriceActivation",
+    "NamaPriceSchedule",
+    "NamaPriceState",
+    "NamaPriceTier",
     "ApiLog",
     "Capacity",
     "CapacityLog",
@@ -657,6 +892,12 @@ __all__ = [
     "Discount",
     "HedayatField",
     "UsingDiscount",
+    "NamaAccountPolicy",
+    "NamaAssignment",
+    "NamaEntitlement",
+    "NamaPackageAttempt",
+    "NamaConversionRun",
+    "NamaRequest",
     "OtpLog",
     "Product",
     "QuizAttempt",

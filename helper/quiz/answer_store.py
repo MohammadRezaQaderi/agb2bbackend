@@ -14,6 +14,7 @@ from helper.db.sqlalchemy.queries.quiz import (
     save_attempt,
     save_question_answer,
 )
+from helper.quiz.attempt_kind import package_of
 from helper.quiz.quiz_data_extractor import get_definition_version, get_scoring_version
 
 
@@ -66,8 +67,9 @@ def get_attempt(user_id: int, quiz_kind: str, quiz_id: int):
 def upsert_attempt(user_id: int, quiz_kind: str, quiz_id: int, state: int,
                    owner_user_id: int | None, consultant_user_id: int | None, remain_time: int | None = None):
     quiz_kind = normalize_quiz_kind(quiz_kind)
-    definition_version = get_definition_version(quiz_kind)
-    scoring_version = get_scoring_version(quiz_kind)
+    # A later attempt (PSY_X@n) is versioned like its package.
+    definition_version = get_definition_version(package_of(quiz_kind))
+    scoring_version = get_scoring_version(package_of(quiz_kind))
     if not definition_version or not scoring_version:
         raise ValueError(f"unknown quiz package: {quiz_kind}")
     with session_scope() as session:

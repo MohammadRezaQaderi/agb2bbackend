@@ -137,6 +137,7 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch, tmp_path):
         package_name="PSY_ANX",
         definition_versions=("v1",),
         scoring_version="v1",
+        attempt=None,
     )
     runtime.score_user.return_value = ({"pen.worry": 10}, [3, 4])
     report_scheduler = scheduler_module.AGReportScheduler.__new__(scheduler_module.AGReportScheduler)
@@ -188,7 +189,7 @@ def test_psy_package_without_reports_only_stores_labels(monkeypatch):
     monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={}))
     monkeypatch.setattr("helper.quiz.answer_store.get_answers_for_user_kind", Mock(return_value={"1": 2}))
 
-    runtime = Mock(package_name="PSY_MBTI", definition_versions=("v1",), scoring_version="v1")
+    runtime = Mock(package_name="PSY_MBTI", definition_versions=("v1",), scoring_version="v1", attempt=None)
     runtime.score_user.return_value = ({"I": 3}, [])
     report_scheduler = scheduler_module.AGReportScheduler.__new__(scheduler_module.AGReportScheduler)
     report_scheduler._log_error = Mock()

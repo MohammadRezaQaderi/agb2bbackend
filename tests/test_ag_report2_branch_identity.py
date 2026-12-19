@@ -2,6 +2,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from zipfile import ZipFile
 
+import pytest
 from lxml import etree
 
 import scheduler.scheduler as scheduler_module
@@ -136,6 +137,7 @@ def test_workbook_field_ids_normalize_to_canonical_branches_independent_of_order
     ]
 
 
+@pytest.mark.private_docx
 def test_report2_docx_placeholder_bindings_match_canonical_ids_and_visual_order():
     assert report2.TEMPLATE_DISPLAY_ORDER == (2, 1, 3, 4, 6, 5, 7)
     assert scheduler_module.FIELDS_BENCHMARK_NAME[5][0][0] == "Reshteha_Modiriat"

@@ -5,6 +5,8 @@ import json
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+import config
+
 from helper.db.sqlalchemy.models import (
     QuizAttempt,
     RedisLog,
@@ -115,6 +117,16 @@ def get_report_download_status(
     else:
         permission, report_permission = _access_values(access_data, kind)
 
+    if config.NAMA_ENABLED:
+        from helper.nama import entitled_packages
+
+        entitled = kind in entitled_packages(session, student["user_id"])
+        if require_report_permission:
+            # Student route: entitled *and* start flag on *and* report flag on (checked below).
+            permission = permission if entitled else 0
+        elif entitled:
+            # Managers: the entitlement, not the student's current start flag, makes reports available.
+            permission = 1
     if permission != 1 or (require_report_permission and report_permission != 1):
         return {"status": "access_denied", "user_id": student["user_id"]}
 

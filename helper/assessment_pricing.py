@@ -136,8 +136,86 @@ def public_price_catalog() -> dict:
     }
 
 
-def quote_purchase_cart(items: list[dict]) -> dict:
+NAMA_PRODUCT = "NAMA"
+NAMA_PRICE_SOURCE = "nama_price_config"
+
+
+def nama_price_tiers() -> tuple[tuple[int, int], ...] | None:
+    """Server-authoritative ``((min_quantity, unit_price_toman), ...)`` or ``None`` (closed).
+    Admin-published prices when pricing is database-managed, else the environment
+    (see helper/nama_pricing.py for the precedence rule)."""
+    from helper import nama_pricing
+
+    return nama_pricing.snapshot().tiers
+
+
+def nama_unit_price(quantity: int, tiers: tuple[tuple[int, int], ...]) -> tuple[int, int]:
+    """``(tier_min_quantity, unit_price)`` of the highest tier whose minimum is <= quantity."""
+    chosen = tiers[0]
+    for tier in tiers:
+        if tier[0] <= quantity:
+            chosen = tier
+    return chosen
+
+
+def quote_nama_cart(items: list[dict], session=None) -> dict:
+    """Under NAMA the only product is NAMA, priced by the configured quantity tiers
+    (AG_NAMA_PRICE_TIERS, or the single AG_NAMA_UNIT_PRICE_TOMAN)."""
+    import config
+
+    if not isinstance(items, list) or not items:
+        raise ValueError("سبد خرید خالی است.")
+    if len(items) != 1 or not isinstance(items[0], dict):
+        raise ValueError("سبد خرید نما فقط یک قلم دارد.")
+    item = items[0]
+    if item.get("category") != NAMA_PRODUCT or item.get("product_id") != NAMA_PRODUCT:
+        raise ProductUnavailableError("خرید بسته‌های قبلی متوقف شده است؛ تنها محصول قابل خرید نما است.")
+    quantity = item.get("quantity")
+    if type(quantity) is not int or not 1 <= quantity <= config.NAMA_MAX_PURCHASE_QUANTITY:
+        raise ValueError("تعداد نما معتبر نیست.")
+    from helper import nama_pricing
+
+    pricing = nama_pricing.snapshot(session)  # one read: prices and their version always match
+    tiers = pricing.tiers
+    if tiers is None:
+        raise ProductUnavailableError("قیمت نما هنوز تعیین نشده است؛ خرید نما فعلاً ممکن نیست.")
+    tier_min, unit = nama_unit_price(quantity, tiers)
+    line = {
+        "key": NAMA_PRODUCT,
+        "category": NAMA_PRODUCT,
+        "product_id": NAMA_PRODUCT,
+        "product_name": "نما",
+        "quantity": quantity,
+        "unit_price_toman": unit,
+        "line_total_toman": unit * quantity,
+        "currency": PRICE_CURRENCY,
+        "available": True,
+        "price_source": NAMA_PRICE_SOURCE,
+        "price_schedule_version": pricing.version,
+        "tier_min_quantity": tier_min,
+    }
+    return {
+        "items": [line],
+        "total_amount_toman": line["line_total_toman"],
+        "currency": PRICE_CURRENCY,
+        "payment_enabled": True,
+        "tiers": [{"min_quantity": minimum, "unit_price_toman": price} for minimum, price in tiers],
+        "max_quantity": config.NAMA_MAX_PURCHASE_QUANTITY,
+    }
+
+
+def nama_price_schedule_version() -> str:
+    from helper import nama_pricing
+
+    return nama_pricing.snapshot().version or "nama-unpriced"
+
+
+def quote_purchase_cart(items: list[dict], session=None) -> dict:
     """Quote legacy AG/SCL tiers and PSY assessments with existing server rules."""
+    import config
+
+    if config.NAMA_ENABLED:
+        return quote_nama_cart(items, session)
     if not isinstance(items, list) or not items:
         raise ValueError("سبد خرید خالی است.")
 
@@ -150,6 +228,8 @@ def quote_purchase_cart(items: list[dict]) -> dict:
         category = item.get("category")
         product_id = item.get("product_id")
         quantity = item.get("quantity")
+        if category == NAMA_PRODUCT or product_id == NAMA_PRODUCT:
+            raise ProductUnavailableError("نما پیش از راه‌اندازی قابل خرید نیست.")
         if not isinstance(category, str):
             raise ValueError("دسته‌بندی محصول معتبر نیست.")
         if product_id is not None and not isinstance(product_id, str):

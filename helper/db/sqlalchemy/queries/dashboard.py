@@ -105,6 +105,7 @@ def list_quiz_attempts_for_scope(session: Session, scope: StudentScope, user_id:
         .join(Student, Student.user_id == QuizAttempt.user_id)
         .where(_quiz_scope_column(scope) == user_id)
         .where(Student.is_archived == 0)
+        .where(~QuizAttempt.quiz_kind.contains("@"))  # later NAMA attempts are not products
         .order_by(QuizAttempt.user_id.asc(), QuizAttempt.quiz_kind.asc(), QuizAttempt.quiz_id.asc())
     )
     return [dict(row) for row in session.execute(statement).mappings().all()]

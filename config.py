@@ -195,3 +195,76 @@ MELLAT_RETURN_URL = _env(
     "",
     required_in_prod=MELLAT_ENABLED,
 )
+
+# NAMA unified product. Off until the coordinated cutover: the NAMA tables may exist, but
+# signup, access changes, purchases and the NAMA actions keep the legacy behaviour until
+# AG_NAMA_ENABLED is set to 1 on every API and scheduler process at the same time.
+NAMA_ENABLED = _env("AG_NAMA_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}
+
+
+def _nama_unit_price(raw: str) -> int | None:
+    """Toman per NAMA unit; anything but a positive whole number keeps checkout closed."""
+    raw = (raw or "").strip()
+    if not raw.isdigit():
+        return None
+    value = int(raw)
+    return value if 0 < value <= 2_000_000_000 else None
+
+
+# Paid NAMA checkout opens only when the owner sets a valid price. Admin charges and the
+# signup grant never need a price. No price is assumed anywhere.
+NAMA_UNIT_PRICE_TOMAN = _nama_unit_price(_env("AG_NAMA_UNIT_PRICE_TOMAN", ""))
+NAMA_MAX_PURCHASE_QUANTITY = 100_000
+NAMA_MAX_PRICE_TIERS = 5
+
+
+def _nama_price_tiers(raw: str) -> tuple[tuple[tuple[int, int], ...] | None, bool]:
+    """Parse ``AG_NAMA_PRICE_TIERS`` = ``"min:price,min:price,..."`` (toman per unit).
+
+    1 to 5 tiers; the first starts at quantity 1; minimums strictly increase; every price is
+    a positive whole number. Returns ``(tiers, invalid)``: unset gives ``(None, False)``; any
+    malformed value gives ``(None, True)`` and keeps checkout closed (no silent fallback).
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None, False
+    tiers = []
+    for part in raw.split(","):
+        bits = part.strip().split(":")
+        if len(bits) != 2 or not bits[0].strip().isdigit() or not bits[1].strip().isdigit():
+            return None, True
+        minimum, price = int(bits[0]), int(bits[1])
+        if not (1 <= minimum <= NAMA_MAX_PURCHASE_QUANTITY and 0 < price <= 2_000_000_000):
+            return None, True
+        tiers.append((minimum, price))
+    if not 1 <= len(tiers) <= NAMA_MAX_PRICE_TIERS or tiers[0][0] != 1:
+        return None, True
+    if any(later[0] <= earlier[0] for earlier, later in zip(tiers, tiers[1:])):
+        return None, True
+    return tuple(tiers), False
+
+
+# Quantity tiers take precedence over the single unit price. Neither value is assumed: with
+# nothing configured (or anything invalid) NAMA checkout stays closed.
+NAMA_PRICE_TIERS, NAMA_PRICE_TIERS_INVALID = _nama_price_tiers(_env("AG_NAMA_PRICE_TIERS", ""))
+
+
+def _admin_session_hours(raw: str) -> int:
+    raw = (raw or "").strip()
+    return min(max(int(raw), 1), 24) if raw.isdigit() else 8
+
+
+# Admin panel sessions (NAMA-07): lifetime in hours, 1..24, default 8.
+ADMIN_SESSION_HOURS = _admin_session_hours(_env("AG_ADMIN_SESSION_HOURS", "8"))
+
+# Static personal admin tokens on /ag_api/admin_request (pre-NAMA-07 operator tools). While
+# enabled they reach only the legacy operator actions (routers.actions.ADMIN_STATIC_TOKEN_ACTIONS);
+# the panel's actions always require an expiring session. Set AG_ADMIN_LEGACY_TOKENS=0 at the
+# coordinated cutover, once operator scripts sign in instead.
+ADMIN_LEGACY_TOKENS = _env("AG_ADMIN_LEGACY_TOKENS", "1").strip().lower() in {"1", "true", "on", "yes"}
+
+# Admin sign-in throttling: after this many failures for one admin name (or one client address
+# per process) within the window, further sign-ins are refused until the window passes.
+ADMIN_SIGNIN_MAX_FAILURES = 5
+ADMIN_SIGNIN_CLIENT_MAX_FAILURES = 20
+ADMIN_SIGNIN_WINDOW_MINUTES = 15

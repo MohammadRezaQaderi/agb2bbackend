@@ -1,3 +1,4 @@
+import config
 import hashlib
 import json
 import logging
@@ -25,17 +26,31 @@ def _admin_token_hash(token: str) -> str:
 
 
 def authenticate_admin_token(token: str | None) -> dict | None:
-    if not token:
+    """Resolve an admin token. Returns the admin context with ``auth`` = ``"session"`` (panel
+    session, expiring and revocable) or ``"static"`` (legacy personal token), else None."""
+    if not token or not isinstance(token, str) or len(token) > 500:
         return None
 
+    from services.admin import admin_auth
+
+    if token.startswith(admin_auth.SESSION_TOKEN_PREFIX):
+        try:
+            # Admin panel session token (NAMA-07); expires and is revoked on sign-out.
+            context = admin_auth.session_context(token)
+        except Exception:
+            logger.exception("Admin session lookup failed")
+            return None
+        return {**context, "auth": "session"} if context is not None else None
+    if not config.ADMIN_LEGACY_TOKENS:
+        return None
     token_hash = _admin_token_hash(token)
     try:
         with session_scope() as session:
             admin = get_active_admin_by_token_hash(session=session, token_hash=token_hash)
-        return admin
     except Exception:
         logger.exception("Admin authentication failed")
         return None
+    return {**admin, "auth": "static"} if admin else None
 
 
 def _json_value(value):
@@ -105,6 +120,9 @@ def change_capacity(request_data):
             return None, None, "نوع بسته الزامی است."
 
         kind = kind.upper()
+        if config.NAMA_ENABLED:
+            # After the NAMA cutover only ordinary NAMA is charged (ag_nama_charge).
+            return None, None, "پس از فعال شدن نما، ظرفیت فقط با عملیات ag_nama_charge افزوده می‌شود."
         if kind not in PACKAGES_DATA:
             valid_packages = "، ".join(f"{package} ({get_kind_name(package)})" for package in PACKAGES_DATA.keys())
             return None, None, f"نوع بسته معتبر نیست. بسته‌های معتبر: {valid_packages}"

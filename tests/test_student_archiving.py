@@ -165,7 +165,7 @@ def test_archived_student_login_profile_and_access_remain_available():
     assert access == '{"AG":{"permission":1,"limit":1}}'
 
 
-def test_archive_service_allows_only_ins_and_ocon(monkeypatch):
+def test_archive_service_allows_owners_and_independent_consultants(monkeypatch):
     set_state = Mock(
         return_value={
             "student_id": 30,
@@ -186,15 +186,20 @@ def test_archive_service_allows_only_ins_and_ocon(monkeypatch):
         {"student_id": 30},
         {"user_id": 10, "role": "ins"},
     )
-    denied = student_management_service.archive_student(
+    school = student_management_service.archive_student(
         {"student_id": 30},
         {"user_id": 10, "role": "sch"},
+    )
+    denied = student_management_service.archive_student(
+        {"student_id": 30},
+        {"user_id": 10, "role": "con"},
     )
 
     assert tracking_code
     assert data["is_archived"] is True
     assert message == "دانش‌آموز با موفقیت بایگانی شد."
     assert set_state.call_args.kwargs["scope"] == "owner"
+    assert school[0]  # NAMA-05B: schools own students too and may archive within their scope
     assert denied[0] is None
 
 
@@ -205,7 +210,7 @@ def test_archive_gateway_rejects_unauthorized_roles():
     )
     archived_list_response = management_gateway.get_students(
         {"archived": True},
-        {"user_id": 10, "role": "sch"},
+        {"user_id": 10, "role": "con"},
     )
     archived_alias_response = management_gateway.get_students(
         {"filters": {"is_archived": "true"}},

@@ -1676,8 +1676,15 @@ def test_fresh_creator_covers_all_model_tables():
         "payment_verification",
         "capacity_allocation",
     }
-    assert set(Base.metadata.tables) - purchase_tables == set(TABLE_DEFINITIONS)
-    assert set(Base.metadata.tables) <= set(DEFAULT_TABLES) | purchase_tables
+    # NAMA tables are created by their own staged migration (helper/db/nama_migration.py).
+    from helper.db.nama_migration import EXTRA_TABLES
+    from helper.db.nama_migration import TABLES as NAMA_TABLES
+
+    NAMA_TABLES = {**NAMA_TABLES, **EXTRA_TABLES}
+    staged = purchase_tables | set(NAMA_TABLES)
+    assert set(Base.metadata.tables) - staged == set(TABLE_DEFINITIONS)
+    assert set(Base.metadata.tables) <= set(DEFAULT_TABLES) | staged
+    definitions = {**TABLE_DEFINITIONS, **NAMA_TABLES}
     for table_name, table in Base.metadata.tables.items():
         if table_name in purchase_tables:
             continue
@@ -1685,8 +1692,8 @@ def test_fresh_creator_covers_all_model_tables():
             first or second
             for first, second in re.findall(
                 r"^\s*(?:\[([^]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s+"
-                r"(?:INT|INTEGER|VARCHAR|NVARCHAR|BIT|DATETIME|DATETIME2|FLOAT|TEXT|DECIMAL|DATE|VARBINARY)",
-                TABLE_DEFINITIONS[table_name],
+                r"(?:BIGINT|INT|INTEGER|VARCHAR|NVARCHAR|BIT|DATETIME|DATETIME2|FLOAT|TEXT|DECIMAL|DATE|VARBINARY)",
+                definitions[table_name],
                 re.IGNORECASE | re.MULTILINE,
             )
         }

@@ -1,3 +1,5 @@
+import config
+import services.nama_service as nama_service
 from helper.account_passwords import update_user_and_role_password
 from helper.constants import PACKAGES_DATA
 from helper.request_validation import validate_request_data_fields
@@ -103,6 +105,8 @@ def change_student_access(request_data, user_info):
     )
     if not is_valid:
         return validation_error
+    if config.NAMA_ENABLED:
+        return nama_service.set_permissions_legacy_shape(request_data, user_info)
     if user_info["role"] == "con":
         return error_response(method_type, ACCESS_DENIED_MESSAGE)
 
@@ -120,6 +124,8 @@ def change_student_access(request_data, user_info):
 
 def change_student_access_batch(request_data, user_info):
     method_type = "UPDATE"
+    if config.NAMA_ENABLED:
+        return nama_service.set_permissions_legacy_batch(request_data, user_info)
     if user_info["role"] == "con":
         return error_response(method_type, ACCESS_DENIED_MESSAGE)
 
@@ -128,11 +134,11 @@ def change_student_access_batch(request_data, user_info):
         "sch": ("sch", "owner_user_id", "ag_api/sch"),
         "ocon": ("ocon", "consultant_user_id", "ag_api/ocon"),
     }
-    config = role_config.get(user_info.get("role"))
-    if config is None:
+    relation = role_config.get(user_info.get("role"))
+    if relation is None:
         return not_method_access_return()
 
-    role_type, id_field, end_point = config
+    role_type, id_field, end_point = relation
     tracking_token, response_data, response_message = update_student_accesses_and_capacity(
         request_data=request_data,
         user_info=user_info,
@@ -257,6 +263,10 @@ def change_consultant(request_data, user_info):
     return service_response(method_type, tracking_token, response_data, response_message)
 
 
+# Accounts that own a student list may archive/restore within their stored relation.
+ARCHIVE_ROLES = frozenset({"ins", "sch", "ocon"})
+
+
 def get_students(request_data, user_info):
     method_type = "SELECT"
     column_filters = request_data.get("filters")
@@ -275,8 +285,13 @@ def get_students(request_data, user_info):
         "true",
         "yes",
     }
-    if archived_requested and user_info.get("role") not in {"ins", "ocon"}:
+    archive_state = request_data.get("archive_state", column_filters.get("archive_state"))
+    if archive_state in {"archived", "all"}:
+        archived_requested = True
+    if archived_requested and user_info.get("role") not in ARCHIVE_ROLES:
         return error_response(method_type, ACCESS_DENIED_MESSAGE)
+    if request_data.get("nama_state") and not config.NAMA_ENABLED:
+        return error_response(method_type, "فیلتر نما هنوز فعال نشده است.")
 
     result = role_handler(user_info, {
         "ins": lambda: institute_service.get_students(request_data=request_data, user_info=user_info),
@@ -300,7 +315,7 @@ def _change_student_archive_state(request_data, user_info, restore=False):
     )
     if not is_valid:
         return validation_error
-    if user_info.get("role") not in {"ins", "ocon"}:
+    if user_info.get("role") not in ARCHIVE_ROLES:
         return error_response(method_type, ACCESS_DENIED_MESSAGE)
 
     handler = (

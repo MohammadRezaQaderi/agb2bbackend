@@ -11,6 +11,17 @@ from routers.student_imports import router as student_imports_router
 from routers.uploads import router as uploads_router
 
 app = FastAPI()
+
+
+@app.on_event("startup")
+def _nama_readiness_gate() -> None:
+    # With AG_NAMA_ENABLED=1 the API refuses to start on a database whose legacy
+    # conversion is not verified (docs/nama/NAMA-04-migration.md, cutover gate).
+    from helper import nama_attempts
+    from helper.db.sqlalchemy import session as db_session
+
+    nama_attempts.require_ready(db_session.get_engine)
+
 app.middleware("http")(api_metrics.prometheus_http_middleware)
 app.include_router(actions_router)
 app.include_router(files_router)

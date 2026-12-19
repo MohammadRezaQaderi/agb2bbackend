@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 import config
-from helper.assessment_pricing import PURCHASER_ROLES
+from helper.assessment_pricing import PURCHASER_ROLES, nama_price_tiers
 from helper.db.sqlalchemy.models import PaymentAttempt, PaymentVerification, PurchaseOrder
 from helper.db.sqlalchemy.session import create_session, session_scope
 from helper.tracking import get_tracking_code
@@ -38,6 +38,10 @@ MELLAT_REDIRECT_HOSTS = {"mellat": {"bpm.shaparak.ir"}}
 def create_purchase_order_action(request_data, user_info):
     if user_info.get("role") not in PURCHASER_ROLES:
         return error_response("INSERT", "خریدار مجاز نیست.")
+    if config.NAMA_ENABLED and nama_price_tiers() is None:
+        # Old AG/SCL/PSY products are closed at the NAMA cutover; NAMA checkout opens only
+        # once the owner configures valid NAMA price tiers (the quote enforces NAMA-only).
+        return error_response("INSERT", "قیمت نما هنوز تعیین نشده است؛ خرید نما فعلاً ممکن نیست.")
     try:
         with session_scope() as session:
             order = create_purchase_order(

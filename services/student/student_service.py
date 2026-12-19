@@ -3,18 +3,20 @@ import logging
 
 import redis
 
+import config
 from config import REDIS_DB, REDIS_HOST, REDIS_PASSWORD, REDIS_PORT, REDIS_QUEUE_NAME
+from helper import nama
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.report_downloads import get_latest_report_queue_status
 from helper.db.sqlalchemy.queries.reports import list_quiz_attempts_for_users
 from helper.db.sqlalchemy.queries.students import (
-    get_student_education,
     create_redis_log,
     get_latest_ag_score_summary,
     get_latest_scl_score_summary,
     get_quiz_setting,
     get_result_state,
     get_student_access_comment,
+    get_student_education,
     get_student_legacy_access,
     get_student_owner_consultant_ids,
     get_student_owner_user_id,
@@ -25,6 +27,7 @@ from helper.db.sqlalchemy.queries.students import (
     update_user_password,
 )
 from helper.password_helper import encrypt_password
+from helper.psy_catalog import build_psy_catalog
 from helper.quiz import answer_store
 from helper.quiz.quiz_data_extractor import (
     get_last_question_id,
@@ -33,10 +36,10 @@ from helper.quiz.quiz_data_extractor import (
     get_quiz_table_info,
 )
 from helper.quiz_metadata import get_quiz_name
-from helper.psy_catalog import build_psy_catalog
 from helper.report_catalog import build_student_report_catalog
 from helper.report_output import resolve_report_file
 from helper.service_errors import service_exception_error_logging
+from helper.student_lifecycle import StudentLifecycleError, lock_student_for_profile_edit
 from helper.tracking import get_tracking_code
 
 AG_REPORT_INFO = {
@@ -94,6 +97,31 @@ def _load_student_access(user_id):
     with session_scope() as session:
         access = get_student_legacy_access(session=session, user_id=user_id)
     return _load_access_from_json(access)
+
+
+def student_visible_packages(user_id, stu_access=None):
+    """Packages a student may see, and the subset whose results/reports they may see.
+
+    Visible: entitled (under NAMA; before NAMA the access row is the entitlement) and the start
+    flag on. Results and reports: visible and the report-view flag on. Both flags stay independent
+    and nothing is deleted when they are off; turning them back on shows the same history again.
+    """
+    stu_access = _load_student_access(user_id) if stu_access is None else stu_access
+    entitled = None
+    if config.NAMA_ENABLED:
+        with session_scope() as session:
+            entitled = nama.entitled_packages(session, int(user_id))
+    visible = []
+    with_reports = set()
+    for name in stu_access:
+        package_name = str(name).upper()
+        permission, report_permission = _package_permission(stu_access, name)
+        if permission != 1 or (entitled is not None and package_name not in entitled):
+            continue
+        visible.append(package_name)
+        if report_permission == 1:
+            with_reports.add(package_name)
+    return list(dict.fromkeys(visible)), with_reports
 
 
 def _package_permission(access, kind):
@@ -156,15 +184,31 @@ def load_student_dashboard_data(
     notification_role="stu",
     include_notifications=True,
     include_student_info=False,
+    require_report_permission=False,
 ):
+    """Dashboard data for one student.
+
+    ``require_report_permission`` is set on the student's own dashboard, which then shows only
+    what the student may see (see ``student_visible_packages``): assessments that are entitled
+    (under NAMA) with the start flag on, and AG/SCL results only when the report flag is on too.
+    Management callers keep the original behaviour.
+    """
     user_id = int(user_id)
     stu_access = _load_student_access(user_id)
-    active_packages = [
-        str(package_name).upper()
-        for package_name in stu_access
-        if _package_permission(stu_access, package_name)[0] == 1
-    ]
-    package_names = list(dict.fromkeys(["AG", "SCL", *active_packages]))
+    student_view = bool(require_report_permission)
+    if student_view:
+        visible, with_reports = student_visible_packages(user_id, stu_access)
+        active_packages = visible
+        package_names = [name for name in ("AG", "SCL") if name in visible] + [
+            name for name in visible if name not in ("AG", "SCL")
+        ]
+    else:
+        active_packages = [
+            str(package_name).upper()
+            for package_name in stu_access
+            if _package_permission(stu_access, package_name)[0] == 1
+        ]
+        package_names = list(dict.fromkeys(["AG", "SCL", *active_packages]))
     quiz_counts = get_package_quiz_counts(package_names)
 
     with session_scope() as session:
@@ -173,19 +217,26 @@ def load_student_dashboard_data(
             user_ids=[user_id],
             package_names=active_packages,
         )
+
+        def results_visible(package_name):
+            if student_view:
+                return package_name in with_reports
+            return _package_permission(stu_access, package_name)[0] == 1
+
+        ag_visible = results_visible("AG")
         ag_score_row = (
             get_latest_ag_score_summary(session=session, user_id=user_id)
-            if _package_permission(stu_access, "AG")[0] == 1
+            if ag_visible
             else None
         )
         scl_score_row = (
             get_latest_scl_score_summary(session=session, user_id=user_id)
-            if _package_permission(stu_access, "SCL")[0] == 1
+            if results_visible("SCL")
             else None
         )
         result_state_row = (
             get_result_state(session=session, user_id=user_id)
-            if _package_permission(stu_access, "AG")[0] == 1
+            if ag_visible
             else None
         )
         notifications = (
@@ -336,6 +387,7 @@ def select_stu_dashboard(request_data, info):
             info["user_id"],
             notification_role=info.get("role", "stu"),
             include_notifications=True,
+            require_report_permission=True,
         )
         return get_tracking_code(), dashboard_info, ""
     except Exception as e:
@@ -353,6 +405,7 @@ def update_stu_user_profile(request_data, info):
     # TODO log for update the profile with the some attribute
     try:
         with session_scope() as session:
+            lock_student_for_profile_edit(session, info["user_id"], role="stu", actor_user_id=info["user_id"])
             update_student_name(
                 session=session,
                 user_id=info["user_id"],
@@ -361,6 +414,8 @@ def update_stu_user_profile(request_data, info):
             )
         token = get_tracking_code()
         return token, {"first_name": request_data["first_name"], "last_name": request_data["last_name"]}, "اطلاعات شما با موفقیت تغییر یافت."
+    except StudentLifecycleError as e:
+        return None, None, e.message
     except Exception as e:
         service_exception_error_logging("ags_api/stu", "update_stu_user_profile", str(e), request_data,
                                         info)
@@ -402,7 +457,9 @@ def select_stu_quiz_table_info(request_data, info):
 
         # Use quiz_kind column (per-pack quizzes start from id 1)
         # Support legacy rows where quiz_kind might be NULL.
-        all_attempts = answer_store.get_attempts(info["user_id"], kind)
+        # Under NAMA the questionnaires of the selected (or current) attempt are shown.
+        storage_kind = _nama_storage_kind(info["user_id"], kind, request_data.get("attempt_id"))
+        all_attempts = answer_store.get_attempts(info["user_id"], storage_kind)
         student_quiz_info = []
 
         def _build_quiz_item(q, status=0, can_start=0):
@@ -464,7 +521,8 @@ def select_stu_quiz_info(request_data, info):
         if not has_access:
             return None, None, "شما به این محصول دسترسی ندارید."
         # Limit answers to this user and this quiz kind (support legacy NULL quiz_kind)
-        all_attempts = answer_store.get_attempts(info["user_id"], quiz_kind)
+        storage_kind = _nama_storage_kind(info["user_id"], quiz_kind, request_data.get("attempt_id"))
+        all_attempts = answer_store.get_attempts(info["user_id"], storage_kind)
 
         with session_scope() as session:
             res_quiz_setting = get_quiz_setting(
@@ -566,8 +624,43 @@ def _enqueue_result_generation(user_id, phone, kind: str):
         )
 
 
+def _nama_storage_kind(user_id, kind, attempt_id=None):
+    """Key of the attempt a quiz page reads: the package itself before NAMA."""
+    if not config.NAMA_ENABLED:
+        return kind
+    from helper import nama_attempts
+
+    with session_scope() as session:
+        attempt = nama_attempts.attempt_for_read(session, int(user_id), str(kind).upper(), attempt_id)
+        return attempt.storage_kind if attempt is not None else kind
+
+
+def _nama_submit_quiz_answer(request_data, info):
+    """NAMA answer path: bound to one package attempt; completion queues its report once."""
+    from sqlalchemy.exc import IntegrityError
+
+    from helper import nama_attempts
+
+    try:
+        with session_scope() as session:
+            result = nama_attempts.submit_answer(session, info, request_data)
+    except nama.NamaError as exc:
+        return None, None, exc.message
+    except IntegrityError:
+        # A concurrent request created the same attempt or answer row; the client retries.
+        return None, None, nama.MESSAGES["busy"]
+    message = "آزمون شما به علت اتمام زمان به پایان رسید." if result["timed_out"] else ""
+    if result["completed_now"]:
+        # After commit; if Redis is down the attempt stays 'pending' and the scheduler requeues it.
+        nama_attempts.enqueue_report(result["attempt_id"], session_scope)
+        message = "کارنامه شما در حال تولید است ، لطفا کمی صبور باشید."
+    return get_tracking_code(), None, message
+
+
 def submit_quiz_answer(request_data, info):
     try:
+        if config.NAMA_ENABLED:
+            return _nama_submit_quiz_answer(request_data, info)
         token = get_tracking_code()
         # example request_data ==> {"quiz_id": 1, "quiz_kind": "AG", "user_id": 5,
         # "question_Answer": [5, null], "question_Number": 1, "last_question_id": 61,
@@ -682,13 +775,13 @@ def select_student_access_info(request_data, info):
 
 def select_student_report_catalog(request_data, info):
     try:
-        access = _load_student_access(info["user_id"])
-        package_names = ["AG", "SCL"] + [
-            package_name
-            for package_name, package_access in access.items()
-            if package_name.startswith("PSY_")
-            and _package_permission(access, package_name)[0] == 1
-        ]
+        # Only assessments the student may see with their report flag on appear here; a
+        # start-disabled assessment is hidden even when its report flag is on.
+        _, with_reports = student_visible_packages(info["user_id"])
+        access = {name: {"permission": 1, "limit": 1} for name in with_reports}
+        package_names = [name for name in ("AG", "SCL") if name in with_reports] + sorted(
+            name for name in with_reports if name.startswith("PSY_")
+        )
         quiz_counts = {
             package_name: len(get_quiz_table_info(package_name) or [])
             for package_name in package_names
@@ -728,6 +821,12 @@ def select_student_report_catalog(request_data, info):
             file_available=_file_available,
             education_level=education[0],
         )
+        # The builder always lists AG and SCL; the student sees only their visible products.
+        catalog["products"] = [
+            product
+            for product in catalog["products"]
+            if product["code"] == "PSY" or product["code"] in with_reports
+        ]
         catalog["comment"] = comment_row.get("comment") if comment_row else None
         return get_tracking_code(), catalog, ""
     except Exception as e:

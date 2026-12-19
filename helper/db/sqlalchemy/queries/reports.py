@@ -24,6 +24,9 @@ def list_quiz_attempts_for_users(
             QuizAttempt.state.label("state"),
         )
         .where(QuizAttempt.user_id.in_(user_ids))
+        # Package views show each package once: a later NAMA attempt (PSY_X@n) is not a
+        # product of its own; its history is served by the NAMA attempt APIs.
+        .where(~QuizAttempt.quiz_kind.contains("@"))
     )
     if package_names is not None:
         statement = statement.where(QuizAttempt.quiz_kind.in_(package_names))

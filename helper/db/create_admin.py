@@ -27,7 +27,22 @@ def admin_token_hash(token: str) -> str:
     return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
 
 
+MIN_TOKEN_LENGTH = 24
+
+
+def _revoke_sessions(session, admin_id: int) -> None:
+    """A rotated or disabled key ends every panel session signed in with the old one."""
+    from sqlalchemy import inspect
+
+    from services.admin.admin_auth import revoke_sessions
+
+    if inspect(session.get_bind()).has_table("admin_session"):
+        revoke_sessions(session, admin_id)
+
+
 def upsert_admin(name: str, token: str, status: str) -> str:
+    if len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(f"Admin tokens must be at least {MIN_TOKEN_LENGTH} characters (use a random value).")
     with session_scope() as session:
         admin = session.execute(
             select(Admin).where(Admin.admin_name == name).limit(1)
@@ -37,6 +52,7 @@ def upsert_admin(name: str, token: str, status: str) -> str:
             admin.token_hash = admin_token_hash(token)
             admin.status = status
             admin.edited_time = datetime.now()
+            _revoke_sessions(session, admin.id)
             return "updated"
 
         session.add(

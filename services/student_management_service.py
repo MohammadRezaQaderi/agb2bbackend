@@ -5,8 +5,10 @@ from helper.db.sqlalchemy.queries.students import (
     set_student_archive_state,
 )
 from helper.service_errors import service_exception_error_logging
+from helper.student_lifecycle import audit
 from helper.tracking import get_tracking_code
 from services.student.student_service import load_student_dashboard_data
+
 
 def _scope_for_role(role):
     if role in {"ins", "sch"}:
@@ -17,7 +19,7 @@ def _scope_for_role(role):
 
 
 def _archive_scope_for_role(role):
-    if role == "ins":
+    if role in {"ins", "sch"}:
         return "owner"
     if role == "ocon":
         return "consultant"
@@ -108,6 +110,14 @@ def _change_student_archive_state(request_data, user_info, archived):
                 actor_user_id=actor_user_id,
                 archived=archived,
             )
+            if result is not None and result["changed"]:
+                audit(
+                    session,
+                    actor_user_id=actor_user_id,
+                    action=action_name,
+                    stu_user_id=student_id,
+                    detail={"role": user_info.get("role"), "is_archived": result["is_archived"]},
+                )
 
         if result is None:
             return None, None, "دانش‌آموز یافت نشد یا به او دسترسی ندارید."

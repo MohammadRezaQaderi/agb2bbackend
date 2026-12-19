@@ -14,6 +14,7 @@ import services.accounts_gateway as accounts_gateway
 import services.admin.admin_gateway as admin_gateway
 import services.auth.auth_gateway as auth_gateway
 import services.management_gateway as management_gateway
+import services.nama_service as nama_service
 import services.other.other_gateway as other_gateway
 import services.purchase_gateway as purchase_gateway
 import services.quiz.quiz_gateway as quiz_gateway
@@ -97,11 +98,14 @@ STUDENT_SELECT_ACTIONS = {
     "ags_get_access_product": student_gateway.student_get_access_product,
     "ags_get_psy_catalog": student_gateway.student_get_psy_catalog,
     "ags_get_report_catalog": student_gateway.student_get_report_catalog,
+    "ags_nama_get_entitlements": nama_service.student_get_entitlements,
+    "ags_nama_get_history": nama_service.student_get_history,
     "ags_get_quiz_table_info": student_gateway.student_get_quiz_table_info,
     "ags_get_quiz_info": student_gateway.student_get_quiz_info,
 }
 
 STUDENT_INSERT_ACTIONS = {
+    "ags_nama_start_attempt": nama_service.student_start_attempt,
     "ags_mark_notification_read": other_gateway.mark_notification_read,
 }
 
@@ -127,6 +131,11 @@ MANAGEMENT_INSERT_ACTIONS = {
 MANAGEMENT_SELECT_ACTIONS = {
     "ag_get_dashboard": management_gateway.get_dashboard,
     "ag_get_capacity": management_gateway.get_capacity,
+    "ag_nama_get_balance": nama_service.get_balance,
+    "ag_nama_get_dashboard": nama_service.get_dashboard,
+    "ag_nama_get_capacity_history": nama_service.get_history,
+    "ag_nama_get_student": nama_service.get_student,
+    "ag_nama_get_student_history": nama_service.get_student_history,
     "ag_get_assessment_price_catalog": other_gateway.get_assessment_price_catalog,
     "ag_get_purchase_order": purchase_gateway.get_purchase_order_action,
     "ag_quote_assessment_price": other_gateway.quote_assessment_price,
@@ -157,6 +166,8 @@ MANAGEMENT_UPDATE_ACTIONS = {
     "ag_change_user_quiz_setting": management_gateway.change_user_quiz_setting,
     "ag_change_student_access": management_gateway.change_student_access,
     "ag_change_student_access_batch": management_gateway.change_student_access_batch,
+    "ag_nama_allocate": nama_service.allocate,
+    "ag_nama_set_student_permissions": nama_service.set_permissions,
     "ag_archive_student": management_gateway.archive_student,
     "ag_restore_student": management_gateway.restore_student,
 }
@@ -178,9 +189,42 @@ MANAGEMENT_SELECT_PRE_AUTH_ACTIONS = {
 
 ADMIN_ACTIONS = {
     "ag_change_capacity": admin_gateway.admin_change_capacity,
+    "ag_nama_charge": admin_gateway.admin_nama_charge,
+    "ag_nama_get_balance": admin_gateway.admin_nama_get_balance,
+    "ag_nama_get_policy": admin_gateway.admin_nama_get_policy,
+    "ag_nama_set_policy": admin_gateway.admin_nama_set_policy,
+    "ag_nama_get_capacity_history": admin_gateway.admin_nama_get_history,
     "ag_get_user_info": admin_gateway.admin_get_user_info,
     "ag_check_student_quiz_answer": admin_gateway.admin_check_student_quiz_answer,
+    # Admin panel (NAMA-07): session, read-only overviews and pricing validation.
+    "ag_admin_me": admin_gateway.admin_me,
+    "ag_admin_signout": admin_gateway.admin_signout,
+    "ag_admin_dashboard": admin_gateway.admin_panel_dashboard,
+    "ag_admin_list_accounts": admin_gateway.admin_panel_list_accounts,
+    "ag_admin_get_account": admin_gateway.admin_panel_get_account,
+    "ag_admin_list_transactions": admin_gateway.admin_panel_list_transactions,
+    "ag_admin_list_audit": admin_gateway.admin_panel_list_audit,
+    "ag_admin_get_pricing": admin_gateway.admin_panel_get_pricing,
+    "ag_admin_validate_pricing": admin_gateway.admin_panel_validate_pricing,
+    # NAMA-07.1: admin-managed pricing (session only; recorded in admin_logs).
+    "ag_admin_save_pricing_draft": admin_gateway.admin_panel_save_pricing_draft,
+    "ag_admin_activate_pricing": admin_gateway.admin_panel_activate_pricing,
 }
+
+# Actions a legacy static admin token may call (pre-NAMA-07 operator tools). Every other admin
+# action, including all panel actions, needs a session from /ag_api/admin_signin.
+ADMIN_STATIC_TOKEN_ACTIONS = frozenset(
+    {
+        "ag_change_capacity",
+        "ag_get_user_info",
+        "ag_check_student_quiz_answer",
+        "ag_nama_charge",
+        "ag_nama_get_balance",
+        "ag_nama_get_policy",
+        "ag_nama_set_policy",
+        "ag_nama_get_capacity_history",
+    }
+)
 
 
 @router.post("/ags_api/signin")
@@ -319,6 +363,19 @@ async def delete_api(request: Request):
     )
 
 
+@router.post("/ag_api/admin_signin")
+@api_metrics.monitor_endpoint("ag_api/admin_signin")
+async def admin_signin_api(request: Request):
+    async def handler():
+        from services.admin import admin_auth
+
+        data = await request.json()
+        client = request.client.host if request.client else None
+        return admin_auth.sign_in(data.get("request_data") if isinstance(data, dict) else None, client=client)
+
+    return await run_endpoint("ag_api/admin_signin", "admin_signin_api", "AUTH", handler)
+
+
 @router.post("/ag_api/admin_request")
 @api_metrics.monitor_endpoint("ag_api/admin_request")
 async def admin_api(request: Request):
@@ -350,5 +407,7 @@ async def _dispatch_admin_action(request: Request):
     handler = ADMIN_ACTIONS.get(action)
     if handler is None:
         return service_errors.not_method_access_return()
+    if admin_context.get("auth") != "session" and action not in ADMIN_STATIC_TOKEN_ACTIONS:
+        return service_errors.not_auth_return(message="شما به این سرویس دسترسی ندارید.", method_type=method_type)
 
     return handler(request_data=request_data, admin_context=admin_context, action_type=action)
