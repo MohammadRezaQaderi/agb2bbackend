@@ -196,6 +196,8 @@ Cutover order:
 
 ## 8. Windows operator commands (not run)
 
+> **NAMA-09.0:** the whole chain below (fresh `AGB2B` backup → restore → final-copy migrations → `nama_migration` → conversion preflight/apply/verify → Reports → completion gates) now runs from one entrypoint, `deployment\refresh-and-migrate.ps1 -Mode Refresh`. See `deployment/DATABASE_REFRESH.md`. The individual commands remain for diagnosis only.
+
 Run from `D:\WebSites\TestProjects\agb2bbackend` with the scheduler and API stopped. The plan file holds real IDs, so keep it in a private folder outside the repository and the web roots.
 
 ```bat

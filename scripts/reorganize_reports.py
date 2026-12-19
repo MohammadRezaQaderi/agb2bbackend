@@ -63,6 +63,9 @@ INTERMEDIATE_CHARTS = {
 }
 # Unzipped working copies of a filled report DOCX (Report1/2 then Report3-6 and Report4 PSSHI).
 INTERMEDIATE_FOLDERS = {"Tree", "Tree2", "Tree3", "Tree4", "Tree5", "TreeReport5", "TreeReport6", "StudySkillsTree"}
+# NAMA-03 attempt folders inside psy/<PACKAGE>/ (attempt 1 lives in the package folder itself).
+ATTEMPT_FOLDER = re.compile(r"attempt-(?:[2-9]|[1-9][0-9])")
+NOT_MOVED_YET = "not moved yet: "
 DRY_RUN_NAMES = {
     "moved": "would_move",
     "duplicate_source_quarantined": "would_quarantine_duplicate",
@@ -515,7 +518,20 @@ class Reorganizer:
                     self.totals.problems.append(f"unexpected folder: {self.relative(report_folder)}")
                 if report_folder.is_dir():
                     for entry in report_folder.iterdir():
-                        if not regular_file(entry) or entry.suffix.lower() != ".pdf":
+                        if (
+                            report_folder.parent.name == "psy"
+                            and ATTEMPT_FOLDER.fullmatch(entry.name)
+                            and entry.is_dir()
+                            and not is_link(entry)
+                        ):
+                            # NAMA-03: later PSY attempts keep their own PDFs in attempt-<n>/.
+                            for attempt_entry in entry.iterdir():
+                                if not regular_file(attempt_entry) or attempt_entry.suffix.lower() != ".pdf":
+                                    self.totals.problems.append(
+                                        f"not a PDF in a report folder: {self.relative(attempt_entry)}"
+                                    )
+                            self.totals.add("psy_attempt_folder_verified")
+                        elif not regular_file(entry) or entry.suffix.lower() != ".pdf":
                             self.totals.problems.append(f"not a PDF in a report folder: {self.relative(entry)}")
         for placed, digest in sorted(self.placed.items()):
             if only is not None and not placed.startswith(f"{only}/"):
@@ -584,6 +600,29 @@ def rollback(manifest_path: Path, state_dir: Path, *, apply: bool, out=print) ->
     return totals
 
 
+def ensure(root: Path, state_dir: Path, *, out=print) -> tuple[Totals, str]:
+    """Verify; move remaining flat historical PDFs only if the plan has no conflicts.
+
+    Returns the last totals and ``verified_only``, ``reorganized`` or ``needs_review``.
+    A tree that is already organized is only verified. Anything other than PDFs still
+    waiting in a flat student folder (a conflict, an unexpected folder, a changed recorded
+    move) stops before any move. Nothing is regenerated, overwritten or deleted.
+    """
+    first = Reorganizer(root, state_dir, write_manifest=False, out=out).verify()
+    if not first.problems:
+        return first, "verified_only"
+    if any(not problem.startswith(NOT_MOVED_YET) for problem in first.problems):
+        return first, "needs_review"
+    plan = Reorganizer(root, state_dir, out=out).run()
+    if plan.problems:
+        return plan, "needs_review"
+    applied = Reorganizer(root, state_dir, apply=True, out=out).run()
+    if applied.problems:
+        return applied, "needs_review"
+    final = Reorganizer(root, state_dir, write_manifest=False, out=out).verify()
+    return final, "needs_review" if final.problems else "reorganized"
+
+
 def default_state_dir(root: Path) -> Path:
     root = Path(os.path.abspath(root))
     return root.parent / f"{root.name}_reorganization"
@@ -591,8 +630,13 @@ def default_state_dir(root: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Move historical report PDFs into the categorized folders.")
-    parser.add_argument("--root", required=True, type=Path, help="the Reports folder")
+    parser.add_argument("--root", type=Path, help="the Reports folder (with --ensure: default AG_REPORTS_DIR)")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--ensure",
+        action="store_true",
+        help="verify; move remaining flat PDFs only when the plan is conflict-free, then verify again",
+    )
     mode.add_argument("--dry-run", action="store_true", help="show the plan only (default)")
     mode.add_argument("--verify", action="store_true", help="read-only check after --apply")
     mode.add_argument("--rollback", type=Path, metavar="MANIFEST", help="undo the moves of an --apply manifest")
@@ -610,6 +654,12 @@ def main(argv: list[str] | None = None) -> int:
         help="with --apply, PERMANENTLY delete confirmed generated leftovers and earlier quarantined ones",
     )
     args = parser.parse_args(argv)
+    if args.root is None:
+        if not args.ensure:
+            parser.error("--root is required")
+        args.root = Path(config.REPORTS_DIR)
+    if args.ensure and (args.apply or args.phone or args.quarantine_intermediates or args.delete_intermediates):
+        parser.error("--ensure works on the whole Reports folder and decides itself whether to move")
 
     root = Path(os.path.abspath(args.root))
     if not root.is_dir() or is_link(root):
@@ -621,7 +671,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--apply cannot be combined with --dry-run or --verify")
     config.REPORTS_DIR = str(root)  # the shared path and lock helpers work on this root
 
-    if args.verify:
+    if args.ensure:
+        totals, outcome = ensure(root, state_dir)
+        print(f"REPORTS_RESULT {outcome}")
+    elif args.verify:
         totals = Reorganizer(root, state_dir, write_manifest=False).verify(args.phone)
     elif args.rollback:
         totals = rollback(args.rollback, state_dir, apply=args.apply)

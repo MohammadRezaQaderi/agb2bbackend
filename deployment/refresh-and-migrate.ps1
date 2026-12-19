@@ -3,6 +3,8 @@ param(
     [ValidateSet('', 'Refresh', 'Resume')]
     [string]$Mode = '',
     [switch]$InitializePolicy,
+    [switch]$LockAfterCutover,
+    [switch]$StartApplications,
     [switch]$TestMode,
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$EnvironmentFile = (Join-Path (Split-Path -Parent $PSScriptRoot) '.env'),
@@ -21,6 +23,7 @@ $AllowedApiNames = @('ag-test-api-primary-1', 'ags-test-student-api-primary-1')
 $StateRoot = $StateDirectory
 $StateFile = Join-Path $StateRoot 'refresh-state.json'
 $LockFile = Join-Path $StateRoot 'refresh.lock'
+$CutoverLockFile = Join-Path $StateRoot 'production-cutover.lock'
 $HeldLock = $null
 $StoppedApis = $false
 $MigrationSucceeded = $false
@@ -200,7 +203,9 @@ function Get-RefreshStateProperties() {
         'sql_connection_address', 'expected_server_name', 'source_database_guid',
         'destination_database_guid', 'backup_path', 'backup_set_guid',
         'restore_history_baseline_id', 'restore_history_id', 'restore_date_utc', 'generation', 'generation_captured_utc',
-        'stage', 'previous_stage', 'started_utc', 'completed_utc', 'account_policy_path'
+        'stage', 'previous_stage', 'started_utc', 'completed_utc', 'account_policy_path',
+        'destination_existed', 'rollback_backup_path', 'rollback_backup_set_guid',
+        'conversion_plan_path', 'pre_conversion_backup_path', 'pre_conversion_backup_set_guid', 'checkpoints'
     )
 }
 
@@ -226,6 +231,13 @@ function New-RefreshState([string]$ModeValue, $Policy, [string]$AccountPolicyPat
         started_utc = [DateTime]::UtcNow.ToString('o')
         completed_utc = $null
         account_policy_path = $AccountPolicyPath
+        destination_existed = $null
+        rollback_backup_path = $null
+        rollback_backup_set_guid = $null
+        conversion_plan_path = $null
+        pre_conversion_backup_path = $null
+        pre_conversion_backup_set_guid = $null
+        checkpoints = [string[]]@()
     }
 }
 
@@ -277,9 +289,81 @@ function Assert-StateSchema($State) {
     if ($State.stage -eq 'restore_verified' -and (-not $State.restore_history_id -or -not $State.destination_database_guid)) {
         throw 'Durable restore checkpoint is missing exact SQL Server restore evidence.'
     }
+    if ($State.stage -ne 'preflight' -and $null -eq $State.destination_existed) { throw 'Durable state does not record whether AGB2B_COPY existed before the refresh.' }
+    if ($State.stage -ne 'preflight' -and $State.destination_existed -and (-not $State.rollback_backup_path -or -not $State.rollback_backup_set_guid)) {
+        throw 'Durable state is missing the verified rollback backup of the previous AGB2B_COPY.'
+    }
+    $known = @(Get-MigrationCheckpointNames); $recorded = @($State.checkpoints)
+    if ($recorded.Count -gt $known.Count) { throw 'Durable state contains unknown migration checkpoints.' }
+    for ($i = 0; $i -lt $recorded.Count; $i++) { if ([string]$recorded[$i] -cne $known[$i]) { throw 'Durable migration checkpoints are not the ordered NAMA-09.0 chain.' } }
+    if ($recorded.Count -gt 0 -and $State.stage -notin @('migration_in_progress', 'migration_verified', 'complete')) { throw 'Migration checkpoints exist before the migration stage.' }
+    if ((@($State.checkpoints) -contains 'conversion_applied') -and (-not $State.pre_conversion_backup_path -or -not $State.pre_conversion_backup_set_guid -or -not $State.conversion_plan_path)) {
+        throw 'Durable state records a NAMA conversion without its verified pre-conversion backup and plan.'
+    }
+}
+
+function Get-MigrationCheckpointNames() {
+    # The ordered NAMA-09.0 chain after the restore; each name is recorded once its stage passed.
+    return @('copy_migrated', 'nama_schema', 'conversion_preflight', 'pre_conversion_backup', 'conversion_applied',
+        'conversion_verified', 'reports_verified', 'completion_gates')
+}
+
+function Test-Checkpoint($State, [string]$Name) { return (@($State.checkpoints) -contains $Name) }
+
+function Add-Checkpoint($State, [string]$Name) {
+    if (Test-Checkpoint $State $Name) { return }
+    $names = @(Get-MigrationCheckpointNames)
+    $index = [Array]::IndexOf($names, $Name)
+    if ($index -lt 0) { throw 'Unknown migration checkpoint.' }
+    for ($i = 0; $i -lt $index; $i++) {
+        if (-not (Test-Checkpoint $State $names[$i])) { throw "Migration checkpoint $Name cannot precede $($names[$i])." }
+    }
+    $State.checkpoints = [string[]](@($State.checkpoints) + $Name)
+    Write-Host "CHECKPOINT $Name"
+}
+
+function New-VerifiedCopyBackup($Connection, $Policy, [string]$Prefix) {
+    # A COPY_ONLY, checksummed full backup of AGB2B_COPY that is verified before anything relies on it.
+    $destination = Get-DatabaseIdentity $Connection $DestinationDatabase
+    $backupPath = Join-Path $Policy.backup_directory ($Prefix + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.bak')
+    if (Test-Path -LiteralPath $backupPath) { throw 'AGB2B_COPY backup path already exists; refusing to overwrite.' }
+    Invoke-NonQuery $Connection ('BACKUP DATABASE ' + (Quote-SqlIdentifier $DestinationDatabase) + ' TO DISK=' + (Quote-SqlLiteral $backupPath) + ' WITH COPY_ONLY,CHECKSUM,COMPRESSION,INIT,STATS=5;')
+    $guid = Assert-VerifiedCopyBackup $Connection $Policy $backupPath $null
+    $after = Get-DatabaseIdentity $Connection $DestinationDatabase
+    if ([string]$after['database_guid'] -ine [string]$destination['database_guid']) { throw 'AGB2B_COPY identity changed while it was being backed up.' }
+    return @{ path = $backupPath; guid = $guid }
+}
+
+function Assert-VerifiedCopyBackup($Connection, $Policy, [string]$BackupPath, [string]$ExpectedGuid) {
+    if (-not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) { throw 'A recorded AGB2B_COPY backup file is missing.' }
+    Invoke-NonQuery $Connection ('RESTORE VERIFYONLY FROM DISK=' + (Quote-SqlLiteral $BackupPath) + ' WITH CHECKSUM;')
+    $header = Invoke-Reader $Connection ('RESTORE HEADERONLY FROM DISK=' + (Quote-SqlLiteral $BackupPath) + ';')
+    if ($header.Rows.Count -ne 1 -or [string]$header.Rows[0]['DatabaseName'] -ne $DestinationDatabase -or [int]$header.Rows[0]['BackupType'] -ne 1 -or
+        [string]$header.Rows[0]['ServerName'] -ine [string]$Policy.expected_server_name -or [string]$header.Rows[0]['BackupSetGUID'] -eq '' -or
+        -not [bool]$header.Rows[0]['IsCopyOnly'] -or -not [bool]$header.Rows[0]['HasBackupChecksums'] -or
+        ($ExpectedGuid -and [string]$header.Rows[0]['BackupSetGUID'] -ine $ExpectedGuid)) {
+        throw 'AGB2B_COPY backup header does not identify the expected verified full COPY_ONLY backup.'
+    }
+    return [string]$header.Rows[0]['BackupSetGUID']
+}
+
+function Invoke-RollbackBackup($Connection, $Policy, $State) {
+    $existing = Get-DatabaseIdentity $Connection $DestinationDatabase -AllowMissing
+    $State.destination_existed = ($null -ne $existing)
+    if ($existing) {
+        Write-Host 'STAGE_START previous_copy_rollback_backup'
+        $rollback = New-VerifiedCopyBackup $Connection $Policy 'AGB2B_COPY_ROLLBACK_'
+        $State.rollback_backup_path = $rollback.path
+        $State.rollback_backup_set_guid = $rollback.guid
+        Write-Host 'STAGE_PASS previous_copy_rollback_backup'
+    } else {
+        Write-Host 'COPY_ABSENT: the fresh AGB2B backup will be restored as a new AGB2B_COPY'
+    }
+    Save-State $State
 }
 
 function Invoke-RefreshRestore($Connection, $Policy, $State, [string]$Python, [string]$Root) {
+    Invoke-RollbackBackup $Connection $Policy $State
     $sourceIdentityBefore = Get-DatabaseIdentity $Connection $SourceDatabase
     $sourceFiles = Invoke-Reader $Connection ("SELECT physical_name FROM sys.master_files WHERE database_id=DB_ID(" + (Quote-SqlLiteral $SourceDatabase) + ")")
     $backupPath = Join-Path $Policy.backup_directory ("AGB2B_FINAL_" + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.bak')
@@ -495,7 +579,7 @@ function Get-DatabaseGeneration([string]$Python, [string]$Root) {
 }
 
 function Assert-SqlPermissions($Connection) {
-    $result = Invoke-Reader $Connection "SELECT ISNULL(HAS_PERMS_BY_NAME(N'AGB2B',N'DATABASE',N'BACKUP DATABASE'),0) AS source_backup, ISNULL(IS_SRVROLEMEMBER(N'sysadmin'),0) AS is_sysadmin, ISNULL(IS_SRVROLEMEMBER(N'dbcreator'),0) AS is_dbcreator, ISNULL(HAS_PERMS_BY_NAME(N'AGB2B_COPY',N'DATABASE',N'CONTROL'),0) AS copy_control"
+    $result = Invoke-Reader $Connection "SELECT ISNULL(HAS_PERMS_BY_NAME(N'AGB2B',N'DATABASE',N'BACKUP DATABASE'),0) AS source_backup, ISNULL(IS_SRVROLEMEMBER(N'sysadmin'),0) AS is_sysadmin, ISNULL(IS_SRVROLEMEMBER(N'dbcreator'),0) AS is_dbcreator, CASE WHEN DB_ID(N'AGB2B_COPY') IS NULL THEN 1 ELSE ISNULL(HAS_PERMS_BY_NAME(N'AGB2B_COPY',N'DATABASE',N'CONTROL'),0) END AS copy_control"
     if ($result.Rows.Count -ne 1) { throw 'Could not verify backup, restore, and migration permissions.' }
     $row = $result.Rows[0]
     if ([int]$row['source_backup'] -ne 1 -and [int]$row['is_sysadmin'] -ne 1) { throw 'SQL login lacks BACKUP DATABASE permission on AGB2B.' }
@@ -526,6 +610,124 @@ function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [s
     } finally { Pop-Location }
     if ($exitCode -ne 0) { throw "Python stage $Module failed." }
     if (-not $StreamOutput) { return $result }
+}
+
+function Invoke-PythonScript([string]$Python, [string]$Root, [string]$Script, [string[]]$Arguments) {
+    Push-Location $Root
+    try { & $Python -u (Join-Path $Root $Script) @Arguments | Out-Host; $exitCode = $LASTEXITCODE } finally { Pop-Location }
+    if ($exitCode -ne 0) { throw "Python script $Script stopped (exit $exitCode)." }
+}
+
+function Assert-NoProductionCutover([string]$Python, [string]$Root, [bool]$DestinationExists) {
+    # A fresh refresh is valid only while AGB2B is the authoritative source.
+    if (Test-Path -LiteralPath $CutoverLockFile) { throw 'Production cutover lock is present: AGB2B_COPY is the production database and is never refreshed from AGB2B.' }
+    if ($env:AG_NAMA_ENABLED -match '^(?i:true|yes|1|on)$') { throw 'AG_NAMA_ENABLED is on: AGB2B_COPY serves production NAMA traffic and is never refreshed from AGB2B.' }
+    if (-not $DestinationExists) { return }
+    try { [void](Invoke-PythonModule $Python $Root 'helper.db.refresh_nama' @('--check-cutover-lock') -StreamOutput) }
+    catch { throw 'AGB2B_COPY already holds production NAMA data (or could not be checked); a destructive refresh from AGB2B is refused.' }
+}
+
+function Assert-ReportQueueEmpty([string]$Python, [string]$Root) {
+    try { [void](Invoke-PythonModule $Python $Root 'helper.db.refresh_nama' @('--check-report-queue') -StreamOutput) }
+    catch { throw 'Report jobs for AGB2B_COPY are still queued (or the queue could not be read); let them finish before refreshing. Nothing was discarded.' }
+}
+
+function Get-AffectedWorkerStates([string]$Python, [string]$Root) {
+    $processJson = @(& pm2 jlist 2>$null) -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($processJson)) { throw 'Could not inspect PM2 processes for AGB2B_COPY workers.' }
+    $jsonPath = Join-Path $StateRoot 'pm2-workers.json'
+    [IO.File]::WriteAllText($jsonPath, $processJson, [Text.UTF8Encoding]::new($false))
+    Assert-PrivateAcl $jsonPath
+    try {
+        $listed = Invoke-PythonModule $Python $Root 'helper.db.refresh_nama' @('--affected-pm2-json', $jsonPath, '--repository-root', $Root)
+        return ([string]($listed -join '') | ConvertFrom-Json)
+    } finally { Remove-Item -LiteralPath $jsonPath -Force -ErrorAction SilentlyContinue }
+}
+
+function Stop-AffectedWorkers([string]$Python, [string]$Root) {
+    # Report schedulers and other writers bound to AGB2B_COPY or this checkout. They are stopped
+    # and verified stopped, and the workflow never restarts them (report generation waits for cutover).
+    $states = Get-AffectedWorkerStates $Python $Root
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($property in @($states.PSObject.Properties)) { $names.Add([string]$property.Name) }
+    foreach ($name in $names) {
+        if ([string]$states.$name -ne 'stopped') {
+            if ((Invoke-Pm2Native @('stop', $name)) -ne 0) { throw "PM2 could not stop the AGB2B_COPY worker $name." }
+        }
+    }
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $after = Get-AffectedWorkerStates $Python $Root
+        $running = @($after.PSObject.Properties | Where-Object { [string]$_.Value -ne 'stopped' })
+        if ($running.Count -eq 0) { Write-Host ('STAGE_PASS copy_workers_stopped count=' + $names.Count); return }
+        Start-Sleep -Seconds 1
+    }
+    throw 'AGB2B_COPY workers were not confirmed stopped.'
+}
+
+function Assert-GenerationUnchanged($State, [string]$Python, [string]$Root, [string]$Stage) {
+    if ((Get-DatabaseGeneration $Python $Root) -ne $State.generation) { throw "Database generation changed during $Stage." }
+}
+
+function Invoke-MigrationChain($Connection, $Policy, $State, [string]$Python, [string]$Root, [string]$ActivePolicy) {
+    # NAMA-09.0 order: final-copy migrations, the staged NAMA steps, conversion preflight,
+    # verified pre-conversion backup, apply, verify, Reports, completion gates. Each passed
+    # stage is a durable checkpoint, so Resume continues the same generation where it stopped.
+    if (-not (Test-Checkpoint $State 'copy_migrated')) {
+        $preview = Join-Path $StateRoot 'current-account-preview.json'; $approval = Join-Path $StateRoot 'current-account-approval.json'
+        Invoke-PythonModule $Python $Root 'helper.db.rebuild_database' @('--final-copy', '--target-database', 'AGB2B_COPY', '--expected-server', [string]$Policy.expected_server_name, '--confirm-offline-and-verified-backup', '--legacy-rehearsal-compatibility', '--runtime-manifest', [string]$Policy.runtime_manifest_path, '--approval-policy', $ActivePolicy, '--preview-file', $preview, '--approval-template', $approval) -StreamOutput
+        Assert-GenerationUnchanged $State $Python $Root 'the final-copy migrations'
+        Add-Checkpoint $State 'copy_migrated'; Save-State $State
+    }
+    Write-Host 'STAGE_START nama_schema_steps'
+    Invoke-PythonModule $Python $Root 'helper.db.nama_migration' @() -StreamOutput
+    Assert-GenerationUnchanged $State $Python $Root 'the NAMA schema steps'
+    Add-Checkpoint $State 'nama_schema'; Save-State $State
+    $conversion = @('--source-database', $SourceDatabase, '--target-database', $DestinationDatabase, '--expected-server', [string]$Policy.expected_server_name)
+    if (-not (Test-Checkpoint $State 'conversion_applied')) {
+        if (-not (Test-Checkpoint $State 'conversion_preflight')) {
+            $State.conversion_plan_path = Join-Path $StateRoot ('nama-conversion-plan-' + $State.workflow_id + '.json')
+            Write-Host 'STAGE_START nama_conversion_preflight'
+            Invoke-PythonModule $Python $Root 'helper.db.nama_conversion' (@('--preflight') + $conversion + @('--plan-file', [string]$State.conversion_plan_path)) -StreamOutput
+            Set-PrivateFileAcl ([string]$State.conversion_plan_path)
+            Add-Checkpoint $State 'conversion_preflight'; Save-State $State
+        }
+        if (-not (Test-Checkpoint $State 'pre_conversion_backup')) {
+            Write-Host 'STAGE_START pre_conversion_copy_backup'
+            $backup = New-VerifiedCopyBackup $Connection $Policy 'AGB2B_COPY_PRE_NAMA_'
+            $State.pre_conversion_backup_path = $backup.path; $State.pre_conversion_backup_set_guid = $backup.guid
+            Add-Checkpoint $State 'pre_conversion_backup'; Save-State $State
+        } else {
+            [void](Assert-VerifiedCopyBackup $Connection $Policy ([string]$State.pre_conversion_backup_path) ([string]$State.pre_conversion_backup_set_guid))
+        }
+        Assert-GenerationUnchanged $State $Python $Root 'the pre-conversion backup'
+        Write-Host 'STAGE_START nama_conversion_apply'
+        Invoke-PythonModule $Python $Root 'helper.db.nama_conversion' (@('--apply', '--confirm-verified-backup') + $conversion + @('--plan-file', [string]$State.conversion_plan_path)) -StreamOutput
+        Assert-GenerationUnchanged $State $Python $Root 'the NAMA conversion'
+        Add-Checkpoint $State 'conversion_applied'; Save-State $State
+    }
+    Write-Host 'STAGE_START nama_conversion_verify'
+    Invoke-PythonModule $Python $Root 'helper.db.nama_conversion' (@('--verify') + $conversion + @('--plan-file', [string]$State.conversion_plan_path)) -StreamOutput
+    Assert-GenerationUnchanged $State $Python $Root 'the NAMA conversion verification'
+    Add-Checkpoint $State 'conversion_verified'; Save-State $State
+    Write-Host 'STAGE_START reports_folder'
+    Invoke-PythonScript $Python $Root 'scripts\reorganize_reports.py' @('--ensure')
+    Add-Checkpoint $State 'reports_verified'; Save-State $State
+    Invoke-PythonModule $Python $Root 'helper.db.refresh_nama' @('--completion-gates') -StreamOutput
+    Assert-GenerationUnchanged $State $Python $Root 'the completion gates'
+    Add-Checkpoint $State 'completion_gates'; Save-State $State
+}
+
+function Set-CutoverLock() {
+    # Run once, at the approved production cutover, before AGB2B_COPY takes real NAMA writes.
+    New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null
+    if (Test-Path -LiteralPath $CutoverLockFile) { throw 'The production cutover lock already exists.' }
+    if (-not (Test-Path -LiteralPath $StateFile -PathType Leaf)) { throw 'No refresh state: the cutover lock needs a completed refresh.' }
+    $state = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json; Assert-StateSchema $state
+    if ($state.stage -ne 'complete') { throw 'The last refresh is not complete; finish it before locking the cutover.' }
+    $lock = [ordered]@{ locked_utc = [DateTime]::UtcNow.ToString('o'); workflow_id = [string]$state.workflow_id; destination_database = $DestinationDatabase; generation = [string]$state.generation; locked_by = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name }
+    [IO.File]::WriteAllText($CutoverLockFile, ($lock | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    Set-PrivateFileAcl $CutoverLockFile
+    Write-Host 'PRODUCTION_CUTOVER_LOCKED: Refresh and Resume now refuse to replace AGB2B_COPY.'
 }
 
 function Initialize-RefreshPolicy() {
@@ -599,7 +801,8 @@ function Invoke-RefreshWorkflow() {
         $lock=[IO.File]::Open($LockFile,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
         $sql=Open-Sql 'master';if ((Get-ServerIdentity $sql) -cne [string]$policy.expected_server_name) { throw 'Connected SQL Server identity differs from expected SERVERPROPERTY name.' }
         $source=Get-DatabaseIdentity $sql 'AGB2B';if ($null -eq $source) { throw 'Protected source AGB2B is unavailable.' }
-        $dest=Get-DatabaseIdentity $sql 'AGB2B_COPY' -AllowMissing;if ($null -eq $dest) { throw 'AGB2B_COPY must exist before replacement.' };Assert-SqlPermissions $sql
+        $dest=Get-DatabaseIdentity $sql 'AGB2B_COPY' -AllowMissing;Assert-SqlPermissions $sql
+        Assert-NoProductionCutover $Python $RepositoryRoot ($null -ne $dest)
         if ($Mode -eq 'Resume') {
             if (-not (Test-Path $StateFile -PathType Leaf)) { throw 'No durable state; use -Mode Refresh.' };Assert-PrivateAcl $StateFile;$state=Get-Content $StateFile -Raw|ConvertFrom-Json;Assert-StateSchema $state
             if ($state.stage -notin @('backup_verified','restore_verified','restored','migration_in_progress','migration_verified','complete') -or
@@ -611,7 +814,8 @@ function Invoke-RefreshWorkflow() {
             if ($h.Rows.Count -ne 1 -or [string]$h.Rows[0]['BackupSetGUID'] -ine [string]$state.backup_set_guid -or [string]$h.Rows[0]['ServerName'] -ine [string]$policy.expected_server_name) { throw 'Saved backup identity differs from durable state.' }
         } else { $state=New-RefreshState $Mode $policy ([string]$policy.account_policy_path);Save-State $state }
         $activePolicy=Join-Path $StateRoot ('active-policy-'+$state.workflow_id+'.json');[IO.File]::WriteAllText($activePolicy,($account|ConvertTo-Json -Depth 30 -Compress),[Text.UTF8Encoding]::new($false));Set-PrivateFileAcl $activePolicy
-        Assert-TargetedPm2Processes $Python $RepositoryRoot;Test-MigrationRedis $Python;$apiStopAttempted=$true;Invoke-TargetedPm2 'stop' $Python $RepositoryRoot
+        Assert-TargetedPm2Processes $Python $RepositoryRoot;Test-MigrationRedis $Python;Assert-ReportQueueEmpty $Python $RepositoryRoot
+        $apiStopAttempted=$true;Invoke-TargetedPm2 'stop' $Python $RepositoryRoot;Stop-AffectedWorkers $Python $RepositoryRoot;Assert-ReportQueueEmpty $Python $RepositoryRoot
         if ($Mode -eq 'Refresh') { Invoke-RefreshRestore $sql $policy $state $Python $RepositoryRoot }
         elseif ($state.stage -eq 'backup_verified') {
             $record=Get-VerifiedRestoreRecord $sql ([string]$state.backup_set_guid) ([long]$state.restore_history_baseline_id) -AllowMissing
@@ -625,19 +829,22 @@ function Invoke-RefreshWorkflow() {
         $alreadyComplete = $state.stage -eq 'complete'
         if ($state.stage -notin @('migration_verified', 'complete')) { Set-RefreshStage $state 'migration_in_progress' }
         Save-State $state
-        $preview=Join-Path $StateRoot 'current-account-preview.json';$approval=Join-Path $StateRoot 'current-account-approval.json'
-        Invoke-PythonModule $Python $RepositoryRoot 'helper.db.rebuild_database' @('--final-copy', '--target-database', 'AGB2B_COPY', '--expected-server', [string]$policy.expected_server_name, '--confirm-offline-and-verified-backup', '--legacy-rehearsal-compatibility', '--runtime-manifest', [string]$policy.runtime_manifest_path, '--approval-policy', $activePolicy, '--preview-file', $preview, '--approval-template', $approval) -StreamOutput
+        Invoke-MigrationChain $sql $policy $state $Python $RepositoryRoot $activePolicy
         if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed after final verification.' }
         $report=Get-TargetSummary ([string]$policy.expected_server_name)
         if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed while collecting report.' }
         if (-not $alreadyComplete -and $state.stage -eq 'migration_in_progress') { Set-RefreshStage $state 'migration_verified';Save-State $state }
         foreach ($n in @('AG_REHEARSAL_REDIS_HOST','AG_REHEARSAL_REDIS_PORT','AG_REHEARSAL_REDIS_DB','AG_REHEARSAL_REDIS_PASSWORD','AG_REHEARSAL_OTP_CACHE','AG_FINAL_COPY_MODE','AG_REBUILD_EXPECTED_DATABASE','AG_REBUILD_EXPECTED_SERVER','AG_REBUILD_EXPECTED_GENERATION')) { Remove-Item -Path ("Env:\$n") -ErrorAction SilentlyContinue }
-        $env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false';$apiStartAttempted=$true;Invoke-TargetedPm2 'start-fresh' $Python $RepositoryRoot
-        foreach ($url in @('http://localhost:5559/ag_api/health','http://localhost:5560/ags_api/health')) { $ok=$false;for ($j=0;$j -lt 12;$j++) { try { if ((Invoke-RestMethod -Uri $url -TimeoutSec 5).status -eq 'healthy') {$ok=$true;break} } catch {Start-Sleep -Seconds 5} };if (-not $ok) {throw 'A target COPY API failed health verification.'} }
-        if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed during health checks.' }
+        $env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
+        if ($StartApplications) {
+            $apiStartAttempted=$true;Invoke-TargetedPm2 'start-fresh' $Python $RepositoryRoot
+            foreach ($url in @('http://localhost:5559/ag_api/health','http://localhost:5560/ags_api/health')) { $ok=$false;for ($j=0;$j -lt 12;$j++) { try { if ((Invoke-RestMethod -Uri $url -TimeoutSec 5).status -eq 'healthy') {$ok=$true;break} } catch {Start-Sleep -Seconds 5} };if (-not $ok) {throw 'A target COPY API failed health verification.'} }
+            if ((Get-DatabaseGeneration $Python $RepositoryRoot) -ne $state.generation) { throw 'Database generation changed during health checks.' }
+            $apiResult='started_legacy_mode'
+        } else { $apiResult='left_stopped_pending_cutover_approval' }
         if (-not $alreadyComplete) { Set-RefreshStage $state 'complete';$state.completed_utc=[DateTime]::UtcNow.ToString('o');Save-State $state }
         $completed=$true
-        Write-Host 'FINAL_COPY_REFRESH_AND_MIGRATION_COMPLETE';Write-Host ('Report: '+($report|ConvertTo-Json -Compress)+" strict_phone_uniqueness=UNRESOLVED_REVIEWED_EXCEPTIONS Mellat=disabled report_scheduler=not_started")
+        Write-Host 'FINAL_COPY_REFRESH_AND_MIGRATION_COMPLETE';Write-Host ('Report: '+($report|ConvertTo-Json -Compress)+" strict_phone_uniqueness=UNRESOLVED_REVIEWED_EXCEPTIONS nama_conversion=verified reports=verified pricing=unconfigured nama=off Mellat=disabled report_scheduler=not_started apis=$apiResult")
     } catch { $errorText=$_.Exception.Message }
     finally {
         if (-not $completed -and ($apiStartAttempted -or $apiStopAttempted)) {
@@ -651,6 +858,7 @@ function Invoke-RefreshWorkflow() {
 }
 
 if (-not $TestMode) {
-    try { if ($InitializePolicy) { if ($Mode) { throw '-InitializePolicy cannot be combined with a migration mode.' };Initialize-RefreshPolicy;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, or -InitializePolicy.'};$rc=Invoke-RefreshWorkflow;if($rc -isnot [int]){throw 'Workflow returned an invalid non-integer result.'};if($rc -ne 0){exit $rc} }
+    try { if ($InitializePolicy) { if ($Mode -or $LockAfterCutover) { throw '-InitializePolicy cannot be combined with a migration mode.' };Initialize-RefreshPolicy;exit 0 }
+          if ($LockAfterCutover) { if ($Mode -or $StartApplications) { throw '-LockAfterCutover cannot be combined with a migration mode.' };Set-CutoverLock;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, or -InitializePolicy.'};$rc=Invoke-RefreshWorkflow;if($rc -isnot [int]){throw 'Workflow returned an invalid non-integer result.'};if($rc -ne 0){exit $rc} }
     catch {[Console]::Error.WriteLine('Refresh setup stopped safely: '+$_.Exception.Message);exit 1}
 }

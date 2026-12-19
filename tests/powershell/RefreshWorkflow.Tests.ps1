@@ -15,6 +15,8 @@ $script:InvokeTargetedPm2Original = $null
 $script:Pm2State = @{}
 $script:Pm2StatePath = $null
 $script:InterruptAfterDelete = $false
+$script:CopyMissing = $false
+$script:WorkerStates = @{}
 
 function Initialize-TestFiles() {
     $repo = Join-Path $script:Root 'repo'
@@ -83,6 +85,11 @@ function New-TestEnvironment([string]$Mode = 'Refresh') {
     $script:StartFailure = $false
     $script:FailCompleteSave = $false
     $script:InterruptAfterDelete = $false
+    $script:CopyMissing = $false
+    $script:StartApplications = $false
+    $script:WorkerStates = @{}
+    $env:AG_NAMA_ENABLED = $null
+    $script:CutoverLockFile = Join-Path $state 'production-cutover.lock'
     $script:Pm2State = @{}
     foreach ($name in @('ag-test-api-primary-1', 'ags-test-student-api-primary-1')) {
         $script:Pm2State[$name] = [pscustomobject]@{status='online';cwd=$repo;python=(Join-Path $venv 'python.exe');database='AGB2B_COPY'}
@@ -105,6 +112,9 @@ function Read-JsonPrivate([string]$Path) { if ($Path -like '*account-policy*') {
 function Open-Sql([string]$Catalog='master') { Add-Event 'sql-open'; return [pscustomobject]@{catalog=$Catalog} }
 function Get-ServerIdentity($Connection) { return 'AFRANET-1HD5S7I' }
 function Get-DatabaseIdentity($Connection, [string]$Database, [switch]$AllowMissing) {
+    if ($Database -eq 'AGB2B_COPY' -and $script:CopyMissing -and -not ($script:Events -contains 'restore')) {
+        if ($AllowMissing) { return $null }; throw 'Database identity/state validation failed for AGB2B_COPY.'
+    }
     return @{database_name=$Database;database_guid=if ($Database -eq 'AGB2B') {'source-guid'} else {'copy-guid'};create_date='2026-12-09';state_desc='ONLINE'}
 }
 function Assert-SqlPermissions($Connection) { Add-Event 'sql-permissions' }
@@ -115,9 +125,21 @@ function Invoke-TargetedPm2([string]$Action, [string]$Python, [string]$Root) {
     if ($Action -eq 'start-fresh' -and $script:StartFailure) { Add-Event 'pm2-partial-start'; throw 'synthetic partial startup failure' }
 }
 function Stop-TargetedApisBestEffort([string]$Python, [string]$Root) { Add-Event 'cleanup-stop' }
+function Get-AffectedWorkerStates([string]$Python, [string]$Root) { return ([pscustomobject]$script:WorkerStates) }
+function Invoke-PythonScript([string]$Python, [string]$Root, [string]$Script, [string[]]$Arguments) {
+    Assert-True ($Script -eq 'scripts\reorganize_reports.py' -and ($Arguments -join ' ') -eq '--ensure') 'Reports stage must run the existing reorganizer in --ensure mode'
+    Add-Event 'reports'
+    if ($script:Failure -eq 'reports-conflict') { throw 'Python script scripts\reorganize_reports.py stopped (exit 1).' }
+}
 function Invoke-NonQuery($Connection, [string]$Sql) {
     Add-Event 'sql-write-mock'
-    if ($Sql -match '^BACKUP DATABASE .* TO DISK=N''([^'']+)''') { [IO.File]::WriteAllText($Matches[1], 'synthetic verified backup') }
+    if ($Sql -match '^BACKUP DATABASE .* TO DISK=N''([^'']+)''') {
+        [IO.File]::WriteAllText($Matches[1], 'synthetic verified backup')
+        if ($Matches[1] -match 'AGB2B_COPY_ROLLBACK_') { Add-Event 'rollback-backup' }
+        elseif ($Matches[1] -match 'AGB2B_COPY_PRE_NAMA_') { Add-Event 'pre-conversion-backup' }
+        else { Add-Event 'source-backup' }
+    }
+    if ($Sql -match 'SET SINGLE_USER') { Add-Event 'single-user' }
     if ($Sql -match '^RESTORE DATABASE') { Add-Event 'restore' }
 }
 function Invoke-Reader($Connection, [string]$Sql) {
@@ -153,7 +175,8 @@ function Invoke-Reader($Connection, [string]$Sql) {
         [void]$table.Columns.Add('DatabaseName',[string]);[void]$table.Columns.Add('BackupType',[int])
         [void]$table.Columns.Add('BackupSetGUID',[string]);[void]$table.Columns.Add('ServerName',[string])
         [void]$table.Columns.Add('IsCopyOnly',[bool]);[void]$table.Columns.Add('HasBackupChecksums',[bool]);[void]$table.Columns.Add('DatabaseCreationDate',[datetime])
-        $row=$table.NewRow();$row['DatabaseName']='AGB2B';$row['BackupType']=1;$row['BackupSetGUID']='backup-guid'
+        $isCopy=($Sql -match 'AGB2B_COPY_(ROLLBACK|PRE_NAMA)_')
+        $row=$table.NewRow();$row['DatabaseName']=if ($isCopy) {'AGB2B_COPY'} else {'AGB2B'};$row['BackupType']=1;$row['BackupSetGUID']=if ($isCopy) {'copy-backup-guid'} else {'backup-guid'}
         $row['ServerName']='AFRANET-1HD5S7I';$row['IsCopyOnly']=$true;$row['HasBackupChecksums']=$true;$row['DatabaseCreationDate']=[datetime]'2026-12-09';$table.Rows.Add($row)
         return ,$table
     }
@@ -181,6 +204,20 @@ function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [s
         if ($processNames -contains 'B') { $states['ags-test-student-api-primary-1']='online' }
         return @(($states | ConvertTo-Json -Compress))
     }
+    if ($Module -eq 'helper.db.refresh_nama') {
+        if ($Arguments -contains '--check-cutover-lock') { Add-Event 'cutover-check'; if ($script:Failure -eq 'cutover') { throw 'Python stage helper.db.refresh_nama failed.' } }
+        if ($Arguments -contains '--check-report-queue') { Add-Event 'queue-check'; if ($script:Failure -eq 'queue-busy') { throw 'Python stage helper.db.refresh_nama failed.' } }
+        if ($Arguments -contains '--completion-gates') { Add-Event 'completion-gates'; if ($script:Failure -eq 'gates') { throw 'Python stage helper.db.refresh_nama failed.' } }
+        return @()
+    }
+    if ($Module -eq 'helper.db.nama_migration') { Add-Event 'nama-schema'; return @() }
+    if ($Module -eq 'helper.db.nama_conversion') {
+        Assert-True (($Arguments -join ' ') -match '--source-database AGB2B --target-database AGB2B_COPY --expected-server AFRANET-1HD5S7I') 'Conversion must name AGB2B as source and AGB2B_COPY as destination'
+        if ($Arguments -contains '--preflight') { Add-Event 'conversion-preflight'; if ($script:Failure -eq 'preflight-blocked') { throw 'Python stage helper.db.nama_conversion failed.' } }
+        if ($Arguments -contains '--apply') { Assert-True ($Arguments -contains '--confirm-verified-backup') 'Apply needs the verified backup confirmation'; Add-Event 'conversion-apply' }
+        if ($Arguments -contains '--verify') { Add-Event 'conversion-verify'; if ($script:Failure -eq 'verify-failed') { throw 'Python stage helper.db.nama_conversion failed.' } }
+        return @()
+    }
     if ($Module -eq 'helper.db.rebuild_database') {
         Add-Event 'migration'
         if ($script:Failure -eq 'migration') { throw 'synthetic migration failure' }
@@ -196,24 +233,140 @@ function Save-State($State) {
     & $script:SaveStateOriginal $State
 }
 
+function New-StateAt([string]$Stage, [string[]]$Checkpoints = @()) {
+    $state=New-RefreshState 'Refresh' $script:Policy $script:Policy.account_policy_path
+    $state.backup_path=Join-Path $script:Root 'verified-source.bak';[IO.File]::WriteAllText($state.backup_path,'synthetic')
+    $state.backup_set_guid='backup-guid';$state.source_database_guid='source-guid';$state.restore_history_baseline_id=[long]4
+    $state.destination_existed=$true
+    $state.rollback_backup_path=Join-Path $script:Root 'AGB2B_COPY_ROLLBACK_test.bak';[IO.File]::WriteAllText($state.rollback_backup_path,'synthetic')
+    $state.rollback_backup_set_guid='copy-backup-guid'
+    Set-RefreshStage $state 'backup_verified'
+    if ($Stage -eq 'backup_verified') { return $state }
+    $state.restore_history_id=[long]5;$state.restore_date_utc='2026-12-09T00:00:00.0000000Z';$state.destination_database_guid='copy-guid'
+    $state.generation=('a' * 64);$state.generation_captured_utc=[DateTime]::UtcNow.ToString('o')
+    Set-RefreshStage $state 'restore_verified';Set-RefreshStage $state 'restored';Set-RefreshStage $state 'migration_in_progress'
+    if ($Checkpoints -contains 'conversion_preflight') { $state.conversion_plan_path=Join-Path $script:Root 'plan.json' }
+    if ($Checkpoints -contains 'pre_conversion_backup') {
+        $state.pre_conversion_backup_path=Join-Path $script:Root 'AGB2B_COPY_PRE_NAMA_test.bak';[IO.File]::WriteAllText($state.pre_conversion_backup_path,'synthetic')
+        $state.pre_conversion_backup_set_guid='copy-backup-guid'
+    }
+    $state.checkpoints=[string[]]@($Checkpoints)
+    if ($Stage -eq 'complete') { Set-RefreshStage $state 'migration_verified';Set-RefreshStage $state 'complete';$state.completed_utc=[DateTime]::UtcNow.ToString('o') }
+    return $state
+}
+
+function Assert-Order([string[]]$Names) {
+    $events=@($script:Events)
+    for ($i=0;$i -lt $Names.Count;$i++) { Assert-True ($events -contains $Names[$i]) "Missing stage $($Names[$i])" }
+    for ($i=1;$i -lt $Names.Count;$i++) {
+        Assert-True ([Array]::IndexOf($events,$Names[$i-1]) -lt [Array]::IndexOf($events,$Names[$i])) "$($Names[$i-1]) must precede $($Names[$i])"
+    }
+}
+
 function Invoke-TestCase([string]$Name, [scriptblock]$Body) {
     try { & $Body; Write-Output "PASS $Name" }
     catch { Write-Error "FAIL $Name :: $($_.Exception.Message)"; throw }
 }
 
-Invoke-TestCase 'Refresh orders preflight, stopped APIs, restore, migration, and fresh ecosystem start' {
+Invoke-TestCase 'Refresh of an existing COPY runs the whole chain in order and leaves the APIs stopped' {
     New-TestEnvironment
-    $script:TestMode=$true
     $result=Invoke-RefreshWorkflow
     Assert-True ($result -is [int]) 'Workflow must return exactly an integer exit code'
     Assert-Equal $result 0 'Refresh should complete'
-    $names=@($script:Events)
-    Assert-True ([Array]::IndexOf($names, 'sql-permissions') -lt [Array]::IndexOf($names, 'pm2-stop')) 'SQL permission preflight must precede stop'
-    Assert-True ([Array]::IndexOf($names, 'redis-ping') -lt [Array]::IndexOf($names, 'restore')) 'Redis preflight must precede restore'
-    Assert-True ([Array]::IndexOf($names, 'pm2-stop') -lt [Array]::IndexOf($names, 'restore')) 'APIs must stop before restore'
-    Assert-True ([Array]::IndexOf($names, 'restore') -lt [Array]::IndexOf($names, 'migration')) 'Restore must precede migration'
-    Assert-True ([Array]::IndexOf($names, 'migration') -lt [Array]::IndexOf($names, 'pm2-start-fresh')) 'Migration must precede API start'
-    Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'complete' 'Complete state must persist'
+    Assert-Order @('sql-permissions','cutover-check','queue-check','pm2-stop','rollback-backup','source-backup','single-user','restore','migration','nama-schema','conversion-preflight','pre-conversion-backup','conversion-apply','conversion-verify','reports','completion-gates','summary')
+    Assert-True ([Array]::IndexOf(@($script:Events),'redis-ping') -lt [Array]::IndexOf(@($script:Events),'restore')) 'Redis preflight must precede restore'
+    Assert-True ($script:Events -notcontains 'pm2-start-fresh') 'APIs stay stopped until the cutover approval'
+    $saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
+    Assert-Equal $saved.stage 'complete' 'Complete state must persist'
+    Assert-True ([bool]$saved.destination_existed) 'State must record that COPY existed'
+    Assert-True ([string]$saved.rollback_backup_path -match 'AGB2B_COPY_ROLLBACK_') 'A verified rollback backup of the previous COPY must be recorded'
+    Assert-Equal (@($saved.checkpoints) -join ',') ((@('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied','conversion_verified','reports_verified','completion_gates')) -join ',') 'Every NAMA-09.0 stage must be checkpointed in order'
+}
+Invoke-TestCase 'Refresh restores a fresh COPY when none exists, without a rollback backup' {
+    New-TestEnvironment
+    $script:CopyMissing=$true
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Refresh into a missing COPY should complete'
+    Assert-True ($script:Events -notcontains 'rollback-backup') 'There is nothing to roll back to'
+    Assert-True ($script:Events -notcontains 'single-user') 'A missing COPY is not switched to single-user'
+    Assert-True ($script:Events -notcontains 'cutover-check') 'No production check is possible on a missing COPY'
+    Assert-Order @('source-backup','restore','migration','conversion-apply','reports')
+    $saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
+    Assert-True (-not [bool]$saved.destination_existed) 'State must record that COPY was absent'
+    Assert-Equal $saved.rollback_backup_path $null 'No rollback backup path'
+}
+Invoke-TestCase 'StartApplications starts the APIs only after every verification' {
+    New-TestEnvironment
+    $script:StartApplications=$true
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Refresh with API start should complete'
+    Assert-Order @('completion-gates','pm2-start-fresh','health')
+}
+Invoke-TestCase 'A production cutover lock file refuses Refresh before anything is stopped' {
+    New-TestEnvironment
+    [IO.File]::WriteAllText($script:CutoverLockFile,'{}')
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Locked COPY must refuse Refresh'
+    foreach ($e in @('pm2-stop','rollback-backup','source-backup','restore','migration')) { Assert-True ($script:Events -notcontains $e) "Locked refresh must not reach $e" }
+    $script:Mode='Resume'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Locked COPY must refuse Resume too'
+}
+Invoke-TestCase 'Production NAMA data in COPY refuses a destructive refresh' {
+    New-TestEnvironment
+    $script:Failure='cutover'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Production activity must refuse Refresh'
+    foreach ($e in @('pm2-stop','source-backup','restore')) { Assert-True ($script:Events -notcontains $e) "Must not reach $e" }
+}
+Invoke-TestCase 'AG_NAMA_ENABLED refuses a destructive refresh' {
+    New-TestEnvironment
+    $env:AG_NAMA_ENABLED='1'
+    try { Assert-Equal (Invoke-RefreshWorkflow) 1 'NAMA-enabled COPY must refuse Refresh' } finally { $env:AG_NAMA_ENABLED=$null }
+    Assert-True ($script:Events -notcontains 'restore') 'Must not restore'
+}
+Invoke-TestCase 'Queued report jobs stop the refresh before the APIs are stopped' {
+    New-TestEnvironment
+    $script:Failure='queue-busy'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Pending jobs must stop Refresh'
+    foreach ($e in @('pm2-stop','source-backup','restore')) { Assert-True ($script:Events -notcontains $e) "Must not reach $e" }
+}
+Invoke-TestCase 'Affected COPY workers are stopped, verified and never restarted' {
+    New-TestEnvironment
+    $script:WorkerStates=@{ 'ag-report-scheduler'='online' }
+    $script:Pm2Stops=New-Object 'System.Collections.Generic.List[string]'
+    function Invoke-Pm2Native([string[]]$Arguments) { [void]$script:Pm2Stops.Add($Arguments -join ' '); if ($Arguments[0] -eq 'stop') { $script:WorkerStates[$Arguments[1]]='stopped' }; return 0 }
+    Stop-AffectedWorkers 'python' $script:RepositoryRoot
+    Assert-Equal ($script:Pm2Stops -join ';') 'stop ag-report-scheduler' 'Only the affected worker is stopped'
+}
+Invoke-TestCase 'A blocked conversion preflight stops before the backup and apply' {
+    New-TestEnvironment
+    $script:Failure='preflight-blocked'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Blocked preflight must fail'
+    foreach ($e in @('pre-conversion-backup','conversion-apply','reports','pm2-start-fresh')) { Assert-True ($script:Events -notcontains $e) "Must not reach $e" }
+    Assert-True ($script:Events -contains 'cleanup-stop') 'APIs must be left stopped'
+    Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'migration_in_progress' 'Never marked complete'
+}
+Invoke-TestCase 'Resume after a failed conversion verification continues the same generation without re-applying' {
+    New-TestEnvironment
+    $script:Failure='verify-failed'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Failed verification must fail'
+    $saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
+    Assert-True (@($saved.checkpoints) -contains 'conversion_applied') 'Apply was checkpointed'
+    Assert-True (@($saved.checkpoints) -notcontains 'conversion_verified') 'Verification was not checkpointed'
+    $script:Failure='';$script:Events.Clear();$script:Mode='Resume'
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Resume should finish'
+    foreach ($e in @('restore','source-backup','rollback-backup','migration','conversion-preflight','pre-conversion-backup','conversion-apply')) { Assert-True ($script:Events -notcontains $e) "Resume must not repeat $e" }
+    Assert-Order @('conversion-verify','reports','completion-gates')
+    Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'complete' 'Resume completes the same run'
+}
+Invoke-TestCase 'A Reports conflict stops the workflow before completion' {
+    New-TestEnvironment
+    $script:Failure='reports-conflict'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Reports conflict must fail'
+    Assert-True ($script:Events -notcontains 'completion-gates') 'Gates are not reached'
+    Assert-True ((Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage -ne 'complete') 'Never marked complete'
+}
+Invoke-TestCase 'Failed completion gates never report success' {
+    New-TestEnvironment
+    $script:Failure='gates'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Gate failure must fail'
+    Assert-True ((Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage -ne 'complete') 'Never marked complete'
 }
 Invoke-TestCase 'Migration failure stops APIs and never reports success' {
     New-TestEnvironment
@@ -221,15 +374,16 @@ Invoke-TestCase 'Migration failure stops APIs and never reports success' {
     Assert-Equal (Invoke-RefreshWorkflow) 1 'Migration failure must return failure'
     Assert-True ($script:Events -contains 'cleanup-stop') 'Failure cleanup must stop both target APIs'
     Assert-True ($script:Events -notcontains 'pm2-start-fresh') 'Failed migration must not start APIs'
+    Assert-True ($script:Events -notcontains 'nama-schema') 'NAMA steps never run on a failed final-copy migration'
 }
 Invoke-TestCase 'Partial API startup is stopped during failure cleanup' {
     New-TestEnvironment
-    $script:StartFailure=$true
+    $script:StartApplications=$true;$script:StartFailure=$true
     Assert-Equal (Invoke-RefreshWorkflow) 1 'Partial API start must fail workflow'
     Assert-True ($script:Events -contains 'pm2-partial-start') 'Test must reach partial startup'
     Assert-True ($script:Events -contains 'cleanup-stop') 'Partial startup cleanup must stop target APIs'
 }
-Invoke-TestCase 'Generation drift during health checks stops the target APIs' {
+Invoke-TestCase 'Generation drift stops the workflow and the target APIs' {
     New-TestEnvironment
     $script:Failure='generation-drift'
     Assert-Equal (Invoke-RefreshWorkflow) 1 'Generation drift must fail workflow'
@@ -237,7 +391,7 @@ Invoke-TestCase 'Generation drift during health checks stops the target APIs' {
 }
 Invoke-TestCase 'Final state persistence failure stops already restarted APIs' {
     New-TestEnvironment
-    $script:FailCompleteSave=$true
+    $script:StartApplications=$true;$script:FailCompleteSave=$true
     Assert-Equal (Invoke-RefreshWorkflow) 1 'State persistence failure must fail workflow'
     Assert-True ($script:Events -contains 'cleanup-stop') 'State persistence failure must stop APIs'
 }
@@ -245,42 +399,55 @@ Invoke-TestCase 'Resume after RESTORE but before generation capture binds the ex
     New-TestEnvironment 'Resume'
     $script:Mode='Resume'
     $env:AG_DB_SERVER='server-alias';$env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
-    $state=New-RefreshState 'Refresh' $script:Policy $script:Policy.account_policy_path
-    $state.backup_path=Join-Path $script:Root 'verified-source.bak';[IO.File]::WriteAllText($state.backup_path,'synthetic')
-    $state.backup_set_guid='backup-guid';$state.source_database_guid='source-guid';$state.restore_history_baseline_id=[long]4
-    Set-RefreshStage $state 'backup_verified';Save-State $state
+    Save-State (New-StateAt 'backup_verified')
     Assert-Equal (Invoke-RefreshWorkflow) 0 'Resume should finish committed checkpoint'
     Assert-True ($script:Events -notcontains 'restore') 'Resume must not restore again'
     Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).generation ('a' * 64) 'Resume must capture the generation after verified restore'
-    Assert-True ($script:Events -contains 'migration') 'Resume must call the idempotent central migration runner'
+    Assert-Order @('migration','conversion-apply','reports','completion-gates')
 }
 Invoke-TestCase 'Resume rejects a second restore of the same backup before generation capture' {
     New-TestEnvironment 'Resume'
     $env:AG_DB_SERVER='server-alias';$env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
     $script:RestoreCount=2
-    $state=New-RefreshState 'Refresh' $script:Policy $script:Policy.account_policy_path
-    $state.backup_path=Join-Path $script:Root 'verified-source.bak';[IO.File]::WriteAllText($state.backup_path,'synthetic')
-    $state.backup_set_guid='backup-guid';$state.source_database_guid='source-guid';$state.restore_history_baseline_id=[long]4
-    Set-RefreshStage $state 'backup_verified';Save-State $state
+    Save-State (New-StateAt 'backup_verified')
     Assert-Equal (Invoke-RefreshWorkflow) 1 'Repeated restore of the same backup must stop Resume'
     Assert-True ($script:Events -notcontains 'migration') 'Unexpected restore must block migration'
     Assert-True ($script:Events -contains 'cleanup-stop') 'Unexpected restore cleanup must leave APIs stopped'
 }
-Invoke-TestCase 'Completed-state Resume verifies idempotently without restoring' {
+Invoke-TestCase 'Completed-state Resume re-verifies the conversion, Reports and gates without migrating again' {
     New-TestEnvironment 'Resume'
     $env:AG_DB_SERVER='server-alias';$env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
-    $state=New-RefreshState 'Refresh' $script:Policy $script:Policy.account_policy_path
-    $state.backup_path=Join-Path $script:Root 'verified-source.bak';[IO.File]::WriteAllText($state.backup_path,'synthetic')
-    $state.backup_set_guid='backup-guid';$state.source_database_guid='source-guid';$state.restore_history_baseline_id=[long]4
-    $state.restore_history_id=[long]5;$state.restore_date_utc='2026-12-09T00:00:00.0000000Z';$state.destination_database_guid='copy-guid'
-    $state.generation=('a' * 64);$state.generation_captured_utc=[DateTime]::UtcNow.ToString('o')
-    Set-RefreshStage $state 'backup_verified';Set-RefreshStage $state 'restore_verified';Set-RefreshStage $state 'restored'
-    Set-RefreshStage $state 'migration_in_progress';Set-RefreshStage $state 'migration_verified'
-    Set-RefreshStage $state 'complete';$state.completed_utc=[DateTime]::UtcNow.ToString('o');Save-State $state
+    Save-State (New-StateAt 'complete' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied','conversion_verified','reports_verified','completion_gates'))
     Assert-Equal (Invoke-RefreshWorkflow) 0 'Completed-state Resume should independently verify'
-    Assert-True ($script:Events -notcontains 'restore') 'Completed-state Resume must not restore'
-    Assert-True ($script:Events -contains 'migration') 'Completed-state Resume must run idempotent final verification'
+    foreach ($e in @('restore','migration','conversion-apply','pre-conversion-backup')) { Assert-True ($script:Events -notcontains $e) "Completed-state Resume must not repeat $e" }
+    Assert-Order @('nama-schema','conversion-verify','reports','completion-gates')
     Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'complete' 'Completed checkpoint must remain complete'
+}
+Invoke-TestCase 'State without the previous-COPY rollback evidence is not resumable' {
+    New-TestEnvironment 'Resume'
+    $state=New-StateAt 'backup_verified'
+    $state.rollback_backup_path=$null
+    $failed=$false; try { Save-State $state } catch { $failed=$true }
+    Assert-True $failed 'A state that lost its rollback backup must be rejected'
+}
+Invoke-TestCase 'Checkpoints must follow the NAMA-09.0 order' {
+    New-TestEnvironment
+    $state=New-StateAt 'migration_in_progress' @('copy_migrated')
+    $failed=$false; try { Add-Checkpoint $state 'conversion_applied' } catch { $failed=$true }
+    Assert-True $failed 'Apply cannot be recorded before preflight and the pre-conversion backup'
+    Add-Checkpoint $state 'nama_schema'
+    Assert-Equal (@($state.checkpoints) -join ',') 'copy_migrated,nama_schema' 'In-order checkpoints are recorded'
+}
+Invoke-TestCase 'LockAfterCutover needs a completed refresh and then blocks every later refresh' {
+    New-TestEnvironment
+    $failed=$false; try { Set-CutoverLock } catch { $failed=$true }
+    Assert-True $failed 'No lock without a completed refresh'
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Refresh completes'
+    Set-CutoverLock
+    Assert-True (Test-Path $script:CutoverLockFile) 'Lock file written'
+    $script:Events.Clear()
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'A locked COPY is never refreshed again'
+    Assert-True ($script:Events -notcontains 'restore') 'No restore after cutover'
 }
 Invoke-TestCase 'PM2 helpers route native output to host and recover a delete/start interruption' {
     New-TestEnvironment
