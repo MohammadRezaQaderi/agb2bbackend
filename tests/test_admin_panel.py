@@ -149,7 +149,9 @@ def test_signin_is_throttled_per_admin_name(api, monkeypatch, db):  # noqa: F811
     assert signin(api, name="nobody-else", token="wrong")["status"] == 404  # other names unaffected
     # Once the window has passed, the right key works again and resets the count.
     session = create_session()
-    session.execute(update(AdminLog).values(created_time=datetime.now() - timedelta(minutes=config.ADMIN_SIGNIN_WINDOW_MINUTES + 1)))
+    session.execute(
+        update(AdminLog).values(created_time=datetime.now() - timedelta(minutes=config.ADMIN_SIGNIN_WINDOW_MINUTES + 1))
+    )
     session.commit()
     session.close()
     assert signin(api)["status"] == 200
@@ -188,7 +190,12 @@ def test_tokens_never_reach_logs_or_audit(api, db, caplog):  # noqa: F811
 
     caplog.set_level("DEBUG")
     token = session_token(api)
-    call(api, token, "ag_nama_charge", {"phone": INS_PHONE, "count": 2, "reason": "audit check", "request_key": "audit-check-0001"})
+    call(
+        api,
+        token,
+        "ag_nama_charge",
+        {"phone": INS_PHONE, "count": 2, "reason": "audit check", "request_key": "audit-check-0001"},
+    )
     call(api, ADMIN_TOKEN, "ag_nama_get_balance", {"phone": INS_PHONE})
     signin(api, token="wrong-secret-key-value")
     call(api, token, "ag_admin_signout")
@@ -336,13 +343,24 @@ def test_transactions_are_filterable_and_read_only(api):
 
 def test_audit_shows_whitelisted_details_only(api):
     token = session_token(api)
-    data(call(api, token, "ag_nama_charge", {"phone": INS_PHONE, "count": 1, "request_key": "panel-charge-0006", "reason": "r"}))
+    data(
+        call(
+            api,
+            token,
+            "ag_nama_charge",
+            {"phone": INS_PHONE, "count": 1, "request_key": "panel-charge-0006", "reason": "r"},
+        )
+    )
     data(call(api, token, "ag_admin_dashboard"))
     audit = data(call(api, token, "ag_admin_list_audit"))
     actions_seen = [item["action"] for item in audit["items"]]
     assert actions_seen == ["ag_nama_charge", "ag_admin_signin"]  # reads are not audit events
     charge = audit["items"][0]
-    assert charge["admin_name"] == "panel_admin" and charge["details"] == {"count": 1, "reason": "r", "phone": INS_PHONE}
+    assert charge["admin_name"] == "panel_admin" and charge["details"] == {
+        "count": 1,
+        "reason": "r",
+        "phone": INS_PHONE,
+    }
     assert ADMIN_TOKEN not in json.dumps(audit) and token not in json.dumps(audit)
     by_admin = data(call(api, token, "ag_admin_list_audit", {"q": "nobody"}))
     assert by_admin["total"] == 0

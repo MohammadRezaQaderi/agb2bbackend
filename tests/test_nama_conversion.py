@@ -377,9 +377,10 @@ def test_migrated_students_keep_their_state_and_get_no_psy(world, monkeypatch):
     with Session(world.engine) as session:
         assert nama.balance_view(session, 1)["remaining"] == 4
         # Migrated students hold limited historical assignments, not inventory, and no debit.
-        assert session.execute(
-            select(NamaAssignment.source).where(NamaAssignment.stu_user_id == 100)
-        ).scalar_one() == "legacy_migrated"
+        assert (
+            session.execute(select(NamaAssignment.source).where(NamaAssignment.stu_user_id == 100)).scalar_one()
+            == "legacy_migrated"
+        )
     with Session(world.engine) as session:
         assert nama.report_access(session, 105, {"AG": {"permission": 0, "limit": 1}})["AG"]["limit"] == 1
 

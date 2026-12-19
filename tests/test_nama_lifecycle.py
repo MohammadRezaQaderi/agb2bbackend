@@ -24,7 +24,6 @@ from helper.assessment_pricing import (
 from helper.db.sqlalchemy.listing import fetch_students_for_request
 from helper.db.sqlalchemy.models import (
     ApiLog,
-    CapacityPackage,
     NamaAssignment,
     NamaEntitlement,
     NamaPackageAttempt,
@@ -34,7 +33,6 @@ from helper.db.sqlalchemy.session import create_session
 from helper.student_lifecycle import StudentLifecycleError, assert_student_deletable
 from services import management_gateway, purchase_gateway
 from services import nama_service as service
-from services import student_management_service
 from services.consultant import consultant_service
 from services.institute import institute_service
 from services.school import school_service
@@ -78,7 +76,7 @@ def migrated(engine, stu, owner=INS):
 # ----------------------------------------------------------------------------- edit lock
 
 
-def test_profile_can_be_edited_before_allocation(db):
+def test_profile_can_be_edited_before_allocation(db):  # noqa: F811
     token, _, message = edit(institute_service, STU_INS, (INS, "ins"))
     assert token, message
     assert name_of(db, STU_INS) == "New"
@@ -91,7 +89,7 @@ def test_profile_can_be_edited_before_allocation(db):
         (consultant_service, STU_INS, (CON, "con")),
     ],
 )
-def test_profile_edit_is_rejected_after_ordinary_allocation(db, module, stu, who):
+def test_profile_edit_is_rejected_after_ordinary_allocation(db, module, stu, who):  # noqa: F811
     data(charge(1))
     data(allocate(stu))
     token, _, message = edit(module, stu, who)
@@ -100,14 +98,14 @@ def test_profile_edit_is_rejected_after_ordinary_allocation(db, module, stu, who
     assert name_of(db, stu) == "S"
 
 
-def test_profile_edit_is_rejected_for_migrated_restricted_assignment(db):
+def test_profile_edit_is_rejected_for_migrated_restricted_assignment(db):  # noqa: F811
     migrated(db, STU_SCH, owner=SCH)
     token, _, message = edit(school_service, STU_SCH, (SCH, "sch"))
     assert token is None and "نما" in message
     assert name_of(db, STU_SCH) == "S"
 
 
-def test_student_self_edit_is_rejected_after_allocation(db):
+def test_student_self_edit_is_rejected_after_allocation(db):  # noqa: F811
     data(charge(1))
     data(allocate(STU_INS))
     token, _, message = student_service.update_stu_user_profile(
@@ -117,7 +115,7 @@ def test_student_self_edit_is_rejected_after_allocation(db):
     assert name_of(db, STU_INS) == "S"
 
 
-def test_cross_tenant_profile_edit_is_rejected(db):
+def test_cross_tenant_profile_edit_is_rejected(db):  # noqa: F811
     token, _, message = edit(institute_service, STU_INS, (OTHER_INS, "ins"))
     assert token is None and "دسترسی" in message
     token, _, _ = edit(consultant_service, STU_OTHER, (CON, "con"))
@@ -125,7 +123,7 @@ def test_cross_tenant_profile_edit_is_rejected(db):
     assert name_of(db, STU_INS) == "S" and name_of(db, STU_OTHER) == "S"
 
 
-def test_permanent_deletion_is_refused_after_allocation(db):
+def test_permanent_deletion_is_refused_after_allocation(db):  # noqa: F811
     data(charge(1))
     data(allocate(STU_INS))
     with create_session() as session:
@@ -135,7 +133,7 @@ def test_permanent_deletion_is_refused_after_allocation(db):
         assert_student_deletable(session, STU_INS + 2)  # no NAMA: the guard does not object
 
 
-def test_assignment_cannot_be_removed_or_issued_twice(db):
+def test_assignment_cannot_be_removed_or_issued_twice(db):  # noqa: F811
     data(charge(2))
     data(allocate(STU_INS))
     second = allocate(STU_INS, key="alloc-second-try-1")
@@ -148,7 +146,7 @@ def test_assignment_cannot_be_removed_or_issued_twice(db):
     assert not {name for name in names if "nama" in name and ("remove" in name or "refund" in name)}
 
 
-def test_concurrent_edit_and_allocation_never_edit_after_issue(db):
+def test_concurrent_edit_and_allocation_never_edit_after_issue(db):  # noqa: F811
     data(charge(1))
     results = {}
     barrier = threading.Barrier(2)
@@ -191,14 +189,14 @@ def archive(stu, who, restore=False):
     return handler({"student_id": stu}, actor(who[1], who[0]))
 
 
-def test_archive_and_restore_authorization(db):
+def test_archive_and_restore_authorization(db):  # noqa: F811
     assert archive(STU_INS, (CON, "con"))["tracking_code"] is None
     assert archive(STU_INS, (OTHER_INS, "ins"))["tracking_code"] is None
     assert archive(STU_SCH, (SCH, "sch"))["tracking_code"]
     assert archive(STU_OCON, (OCON, "ocon"))["tracking_code"]
 
 
-def test_archive_is_idempotent_audited_and_keeps_nama(db):
+def test_archive_is_idempotent_audited_and_keeps_nama(db):  # noqa: F811
     data(charge(2))
     data(allocate(STU_INS))
     before = balance(db)
@@ -220,14 +218,14 @@ def test_archive_is_idempotent_audited_and_keeps_nama(db):
     assert q(db, select(NamaAssignment.stu_user_id))[0][0] == STU_INS
 
 
-def test_archived_student_cannot_receive_nama(db):
+def test_archived_student_cannot_receive_nama(db):  # noqa: F811
     data(charge(1))
     archive(STU_INS, (INS, "ins"))
     assert allocate(STU_INS)["error_code"] == "student_archived"
     assert balance(db) == (1, 0, 1)
 
 
-def test_archive_does_not_touch_permissions(db):
+def test_archive_does_not_touch_permissions(db):  # noqa: F811
     data(charge(1))
     data(allocate(STU_INS))
     service.set_permissions(
@@ -246,7 +244,7 @@ def listed(scope, user_id, **request):
         return rows
 
 
-def test_list_filters_active_archived_and_all(db):
+def test_list_filters_active_archived_and_all(db):  # noqa: F811
     archive(STU_INS + 2, (INS, "ins"))
     active = {row["user_id"] for row in listed("owner", INS)}
     archived = {row["user_id"] for row in listed("owner", INS, archive_state="archived")}
@@ -256,7 +254,7 @@ def test_list_filters_active_archived_and_all(db):
     assert {row["user_id"] for row in listed("owner", INS, archived=True)} == archived  # old flag still works
 
 
-def test_list_rows_carry_batch_nama_summaries(db):
+def test_list_rows_carry_batch_nama_summaries(db):  # noqa: F811
     data(charge(1))
     data(allocate(STU_INS))
     rows = {row["user_id"]: row for row in listed("owner", INS)}
@@ -285,7 +283,7 @@ def test_list_rows_carry_batch_nama_summaries(db):
     assert assigned == {STU_INS} and STU_INS not in unassigned and STU_INS + 1 in unassigned
 
 
-def test_list_summary_queries_do_not_grow_with_page_size(db):
+def test_list_summary_queries_do_not_grow_with_page_size(db):  # noqa: F811
     from sqlalchemy import event
 
     data(charge(3))
@@ -309,7 +307,7 @@ def test_list_summary_queries_do_not_grow_with_page_size(db):
     assert counts[0] == counts[1] == 5
 
 
-def test_restricted_assignment_summary_shows_only_entitled_packages(db):
+def test_restricted_assignment_summary_shows_only_entitled_packages(db):  # noqa: F811
     with create_session() as session:
         assignment = NamaAssignment(
             stu_user_id=STU_INS, owner_user_id=INS, source="legacy_migrated", snapshot_json="{}"
@@ -353,7 +351,7 @@ def _attempt(session, stu, package, number, state, report_status="none"):
     )
 
 
-def test_dashboard_is_role_scoped_and_separates_students_from_attempts(db):
+def test_dashboard_is_role_scoped_and_separates_students_from_attempts(db):  # noqa: F811
     data(charge(3))
     data(allocate(STU_INS))
     data(allocate(STU_INS + 2))
@@ -396,13 +394,13 @@ def test_dashboard_is_role_scoped_and_separates_students_from_attempts(db):
     assert other["students"]["with_nama"] == 0 and other["attempts"]["completed"] == 0
 
 
-def test_dashboard_shows_the_single_balance_whatever_the_policy(db):
+def test_dashboard_shows_the_single_balance_whatever_the_policy(db):  # noqa: F811
     data(charge(3))
     service.admin_set_policy({"phone": "09110000001", "ag": 0, "scl": 0}, {"id": 7})
     assert data(service.get_dashboard({}, actor("ins", INS)))["nama_available"] == 3
 
 
-def test_migrated_assignment_is_not_counted_as_consumption(db):
+def test_migrated_assignment_is_not_counted_as_consumption(db):  # noqa: F811
     data(charge(2))
     with create_session() as session:
         nama.create_legacy_migrated_assignment(session, STU_INS, INS, {"AG": 1}, evidence="synthetic")
@@ -527,7 +525,7 @@ def test_order_charges_the_server_tier_price(purchase_session, nama_prices):
     assert order.price_schedule_version == "nama-tiers-1x1000-10x900"
 
 
-def test_dashboard_trend_activity_and_historical_reports(db):
+def test_dashboard_trend_activity_and_historical_reports(db):  # noqa: F811
     from helper.db.sqlalchemy.models import RedisLog
 
     data(charge(2))
@@ -535,18 +533,26 @@ def test_dashboard_trend_activity_and_historical_reports(db):
     with create_session() as session:
         _attempt(session, STU_INS, "AG", 1, "completed", "ready")
         session.flush()
-        row = session.execute(select(NamaPackageAttempt).where(NamaPackageAttempt.stu_user_id == STU_INS)).scalars().one()
+        row = (
+            session.execute(select(NamaPackageAttempt).where(NamaPackageAttempt.stu_user_id == STU_INS)).scalars().one()
+        )
         row.completed_at = row.report_updated_at = datetime.now()
         # A migrated student whose old AG report job finished (no NAMA report status).
         nama.create_legacy_migrated_assignment(session, STU_INS + 1, INS, {"AG": 1}, evidence="synthetic")
         session.flush()
-        entitlement = session.execute(
-            select(NamaEntitlement).where(NamaEntitlement.stu_user_id == STU_INS + 1)
-        ).scalars().one()
+        entitlement = (
+            session.execute(select(NamaEntitlement).where(NamaEntitlement.stu_user_id == STU_INS + 1)).scalars().one()
+        )
         session.add(
             NamaPackageAttempt(
-                stu_user_id=STU_INS + 1, package_name="AG", attempt_no=1, storage_kind="AG",
-                entitlement_id=entitlement.id, origin="legacy_adopted", state="completed", report_status="none",
+                stu_user_id=STU_INS + 1,
+                package_name="AG",
+                attempt_no=1,
+                storage_kind="AG",
+                entitlement_id=entitlement.id,
+                origin="legacy_adopted",
+                state="completed",
+                report_status="none",
             )
         )
         session.add(RedisLog(user_id=STU_INS + 1, kind="AG", status=1, result="started"))
@@ -569,7 +575,7 @@ def test_dashboard_trend_activity_and_historical_reports(db):
     assert other["activity"] == [] and other["attempts"]["reports_historical"] == 0  # tenant isolation
 
 
-def test_dashboard_for_an_account_without_students(db):
+def test_dashboard_for_an_account_without_students(db):  # noqa: F811
     view = data(service.get_dashboard({}, actor("ocon", OCON)))
     assert view["students"]["active"] == 1  # the fixture's own OCON student
     with create_session() as session:

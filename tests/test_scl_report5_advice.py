@@ -1,6 +1,6 @@
-from pathlib import Path
 import re
 import shutil
+from pathlib import Path
 from zipfile import ZipFile
 
 from lxml import etree
@@ -55,9 +55,7 @@ def test_report5_advice_selection_preserves_chosen_nested_content_and_cleans_mar
             marker = f"{prefix}{level}"
             cell.append(_paragraph(marker))
             content = etree.SubElement(cell, _w("p"))
-            etree.SubElement(etree.SubElement(content, _w("r")), _w("t")).text = (
-                f"rtl-content-{factor_index}-{level}"
-            )
+            etree.SubElement(etree.SubElement(content, _w("r")), _w("t")).text = f"rtl-content-{factor_index}-{level}"
             if factor_index == 0 and level == chosen_level:
                 nested = etree.SubElement(cell, _w("tbl"))
                 nested_cell = etree.SubElement(etree.SubElement(nested, _w("tr")), _w("tc"))
@@ -77,9 +75,7 @@ def test_report5_advice_selection_preserves_chosen_nested_content_and_cleans_mar
 
 
 def test_supplied_templates_have_report5_advice_and_no_report3_advice_markers():
-    marker = re.compile(
-        r"(?i)(?:" + "|".join(map(re.escape, _REPORT5_ADVICE_PREFIXES)) + r")[1-4]"
-    )
+    marker = re.compile(r"(?i)(?:" + "|".join(map(re.escape, _REPORT5_ADVICE_PREFIXES)) + r")[1-4]")
 
     def package_text(path):
         with ZipFile(path) as archive:
@@ -116,15 +112,26 @@ def test_report5_generator_keeps_advice_and_fast_blocks_independently(tmp_path, 
     scores = {key: (index % 4) + 0.25 for index, key in enumerate(REPORT5_ADVICE_PREFIX_BY_CALC_KEY)}
     selected = select_report5_advice(scores)
     fast_prefixes = (
-        "addict", "body", "sleep", "future", "game", "study", "anx", "dep", "ocd", "motive",
-        "conf", "ptsd", "adhd", "family", "interp", "ideal",
+        "addict",
+        "body",
+        "sleep",
+        "future",
+        "game",
+        "study",
+        "anx",
+        "dep",
+        "ocd",
+        "motive",
+        "conf",
+        "ptsd",
+        "adhd",
+        "family",
+        "interp",
+        "ideal",
     )
     needed = [f"{prefix}fast2" for prefix in fast_prefixes]
     unneeded = [f"{prefix}fast{level}" for prefix in fast_prefixes for level in (1, 3, 4)]
-    user_info = {
-        key: "نمونه"
-        for key in ("studentname", "instname", "conname", "#name", "#con_name", "#inst_name")
-    }
+    user_info = {key: "نمونه" for key in ("studentname", "instname", "conname", "#name", "#con_name", "#inst_name")}
     for prefix in fast_prefixes:
         user_info.update({f"{prefix}statefast": "معتدل", f"{prefix}interfast": "کم", f"{prefix}scorefast": "۵"})
 
@@ -138,11 +145,9 @@ def test_report5_generator_keeps_advice_and_fast_blocks_independently(tmp_path, 
                 matches.append(paragraph)
         parent = matches[0].getparent()
         start, end = parent.index(matches[0]), parent.index(matches[1])
-        return "".join("".join(node.itertext()) for node in list(parent)[start + 1:end]).strip()
+        return "".join("".join(node.itertext()) for node in list(parent)[start + 1 : end]).strip()
 
-    selected_advice_text = {
-        label: block_text(source_root, label) for label in selected.values()
-    }
+    selected_advice_text = {label: block_text(source_root, label) for label in selected.values()}
     selected_fast_text = block_text(source_root, "addictfast2")
     output = tmp_path / "generated.docx"
     monkeypatch.setattr(
@@ -166,7 +171,10 @@ def test_report5_generator_keeps_advice_and_fast_blocks_independently(tmp_path, 
         generated = etree.fromstring(archive.read("word/document.xml"))
     generated_text = "".join(generated.xpath(".//w:t/text()", namespaces=NS))
     assert not re.search(r"(?i)(?:" + "|".join(map(re.escape, _REPORT5_ADVICE_PREFIXES)) + r")[1-4]", generated_text)
-    assert not re.search(r"(?:addict|body|sleep|future|game|anx|dep|ocd|motive|conf|ptsd|adhd|family|interp|ideal)fast[1-4]", generated_text)
+    assert not re.search(
+        r"(?:addict|body|sleep|future|game|anx|dep|ocd|motive|conf|ptsd|adhd|family|interp|ideal)fast[1-4]",
+        generated_text,
+    )
     for content in selected_advice_text.values():
         assert content and content in generated_text
     assert selected_fast_text and selected_fast_text in generated_text

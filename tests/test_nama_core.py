@@ -556,7 +556,11 @@ def test_owner_example_one_balance_policy_applies_to_every_later_allocation(db):
 
 
 def test_charging_works_whatever_the_policy(db):
-    data(service.admin_set_policy({"phone": "09110000001", "ag": 0, "scl": 0, "psy_default": 0, "psy": {name: 0 for name in PSY}}, {"id": 7}))
+    data(
+        service.admin_set_policy(
+            {"phone": "09110000001", "ag": 0, "scl": 0, "psy_default": 0, "psy": {name: 0 for name in PSY}}, {"id": 7}
+        )
+    )
     data(charge(4, key="charge-under-empty-policy"))
     assert data(service.get_balance({}, actor("ins", INS)))["remaining"] == 4
     assert allocate(STU_INS)["error_code"] == "nothing_permitted"

@@ -155,7 +155,9 @@ def test_student_dashboard_hides_results_without_report_permission(monkeypatch):
         monkeypatch,
         {"AG": {"permission": 1, "limit": 0}, "SCL": {"permission": 1, "limit": 0}},
     )
-    dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False, require_report_permission=True)
+    dashboard = student_service.load_student_dashboard_data(
+        9324, include_notifications=False, require_report_permission=True
+    )
     assert dashboard["scores"] is None
     assert dashboard["result_state"] is None
     # The start flag still drives assessment progress.
@@ -169,7 +171,9 @@ def test_student_dashboard_start_off_hides_everything_even_with_report_on(monkey
         nama_enabled=True,
         entitled={"AG", "SCL"},
     )
-    dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False, require_report_permission=True)
+    dashboard = student_service.load_student_dashboard_data(
+        9324, include_notifications=False, require_report_permission=True
+    )
     assert dashboard["scores"] is None
     assert dashboard["result_state"] is None
     assert dashboard["access_state"] == {} and dashboard["quiz"] == {}
@@ -188,7 +192,9 @@ def test_student_dashboard_matrix_per_package(monkeypatch):
         nama_enabled=True,
         entitled={"AG", "SCL", "PSY_ANX", "PSY_OCD"},
     )
-    dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False, require_report_permission=True)
+    dashboard = student_service.load_student_dashboard_data(
+        9324, include_notifications=False, require_report_permission=True
+    )
     assert set(dashboard["access_state"]) == {"AG", "SCL", "PSY_ANX"}
     assert "AG" in dashboard["scores"] and "SCL" not in dashboard["scores"]
 
@@ -218,7 +224,9 @@ def test_student_dashboard_legacy_requires_both_flags(monkeypatch):
         nama_enabled=False,
         entitled={"AG"},
     )
-    dashboard = student_service.load_student_dashboard_data(9324, include_notifications=False, require_report_permission=True)
+    dashboard = student_service.load_student_dashboard_data(
+        9324, include_notifications=False, require_report_permission=True
+    )
     assert "AG" not in dashboard["scores"]
     assert dashboard["scores"]["SCL"]["scl_date"]["adhd"]["value"] == 0.5
 
