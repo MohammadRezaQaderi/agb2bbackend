@@ -114,8 +114,10 @@ it; they are configured for a remote host, not the local PM2 ports.
 
 Use the single guarded PowerShell workflow described in [DATABASE_REFRESH.md](DATABASE_REFRESH.md). From a repository checkout run:
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deployment\refresh-and-migrate.ps1 -Mode Refresh
+```bat
+D:\WebSites\TestProjects\agb2bbackend\deployment\refresh-and-migrate.cmd -Mode Refresh
 ```
+
+`-DiagnoseBackupHeader` explains a backup header rejection without changing anything.
 
 After an interrupted run, pass `-Mode Resume`; it verifies the saved database generation and resumes durable migration checkpoints without restoring again. Do not issue external restores against `AGB2B_COPY` while either mode is running. Production `AGB2B` is backup-only for this workflow.

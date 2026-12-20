@@ -26,12 +26,39 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deployment\refresh-and
 
 Initialization uses the existing local `.env`, approved preview/manifest, and Redis password files at the documented private paths. It refuses to overwrite an existing refresh policy. Keep all generated JSON and source approval files outside Git.
 
-After initialization, run from the repository root:
+After initialization, run one command from Windows CMD (an elevated prompt):
 
-```powershell
-Set-Location <repository-checkout>
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deployment\refresh-and-migrate.ps1 -Mode Refresh
+```bat
+D:\WebSites\TestProjects\agb2bbackend\deployment\refresh-and-migrate.cmd -Mode Refresh
 ```
+
+The `.cmd` wrapper calls `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` on the script beside it and returns its exit code. The script resolves its repository and `.env` paths after parameter binding, so it also works when started directly with `powershell.exe -File` (Windows PowerShell 5.1 leaves `$PSScriptRoot` empty while parameter defaults are evaluated). `-PrintResolvedPaths` prints the resolved paths and exits without doing anything else.
+
+Console output is ASCII stage lines (`STAGE_START`, `STAGE_PASS`, `CHECKPOINT`, `PM2 stop <name>: ok`). PM2's process table is not printed on success; when a PM2 command fails, its last lines are printed as ASCII under `pm2:` together with the exit code.
+
+### Backup header validation and diagnosis
+
+Every backup the workflow relies on is checked with `RESTORE VERIFYONLY ... WITH CHECKSUM` and `RESTORE HEADERONLY`. For the source backup each of these must hold, and a failure prints `BACKUP_HEADER_CHECK_FAILED <check> expected=<...> actual=<...>` for each failed check:
+
+| check | rule |
+|---|---|
+| `single_backup_set` | exactly one backup set in the file |
+| `database_name` | `AGB2B` (or `AGB2B_COPY` for COPY backups) |
+| `backup_type_full_database` | `BackupType = 1` |
+| `server_name` | header `ServerName` (the instance's `@@SERVERNAME`) is the policy server, or the live `@@SERVERNAME` of a connection whose `SERVERPROPERTY('ServerName')` is the policy server (a renamed host keeps its old `@@SERVERNAME`) |
+| `backup_set_guid_present` / `backup_set_guid` | non-empty, or the recorded GUID on Resume |
+| `is_copy_only`, `has_backup_checksums` | both true |
+| `binding_id_is_database_guid` | header `BindingID` equals the live database's `sys.database_recovery_status.database_guid` |
+| `database_creation_date_to_second` | header `DatabaseCreationDate` equals `sys.databases.create_date` to the second (the header stores whole seconds, the catalog keeps milliseconds; the previous exact comparison rejected valid backups) |
+
+To see exactly which comparison fails, without stopping, backing up, restoring or writing anything:
+
+```bat
+D:\WebSites\TestProjects\agb2bbackend\deployment\refresh-and-migrate.cmd -DiagnoseBackupHeader
+D:\WebSites\TestProjects\agb2bbackend\deployment\refresh-and-migrate.cmd -DiagnoseBackupHeader -BackupFile "<path to .bak>"
+```
+
+Without `-BackupFile` it reads the newest `AGB2B_FINAL_*.bak` in the policy backup directory. It prints the server identity (`SERVERPROPERTY('ServerName')`, `@@SERVERNAME`, machine, version), the live database GUID and creation date, the relevant header columns, and `CHECK PASS|FAIL <check> expected=... actual=...` lines; exit 0 when all pass, 2 otherwise. It prints no credentials or student data.
 
 `AGB2B_COPY` is a disposable test database; `AGB2B` is the authoritative production source. `Refresh` rebuilds `AGB2B_COPY` from scratch from a fresh backup of `AGB2B` every time; it never migrates an old copy incrementally. NAMA test data already in the COPY (assignments, attempts, admin sessions, test orders, pricing) and any earlier NAMA test activation never block a refresh; production status is never inferred from data. In order:
 
@@ -62,8 +89,8 @@ Backups written per run: the verified source backup and the pre-conversion COPY 
 
 After an interruption, use the same command with `-Mode Resume`:
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deployment\refresh-and-migrate.ps1 -Mode Resume
+```bat
+D:\WebSites\TestProjects\agb2bbackend\deployment\refresh-and-migrate.cmd -Mode Resume
 ```
 
 Resume continues only the same interrupted refresh generation; it is never a substitute for a fresh Refresh. Completed checkpoints are skipped (the final-copy migrations and the conversion apply never run twice); the NAMA schema steps, conversion verification, Reports check and completion gates always run again. State files written before NAMA-09.0 lack the new fields and are not resumable: run a new Refresh.
@@ -90,8 +117,8 @@ The final report shows dynamically derived current inventory through the Python 
 
 Once the cutover is approved and before `AGB2B_COPY` takes production NAMA writes, run once:
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deployment\refresh-and-migrate.ps1 -LockAfterCutover
+```bat
+D:\WebSites\TestProjects\agb2bbackend\deployment\refresh-and-migrate.cmd -LockAfterCutover
 ```
 
 This is an optional safeguard. It requires a completed refresh and writes the ACL-restricted `C:\ProgramData\AGB2B\production-cutover.lock`. From then on `Refresh` and `Resume` refuse before stopping anything or taking any backup. The lock file is the only thing that marks the COPY as production. There is no unlock switch; removing the lock is a deliberate manual decision.

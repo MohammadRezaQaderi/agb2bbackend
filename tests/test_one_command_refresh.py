@@ -345,3 +345,42 @@ def test_partial_grant_delta_rejects_ungranted_role_balance_drift():
         RuntimeError, match="Unexpected package insertion or deletion|Unrelated capacity package changed"
     ):
         rebuild_database.validate_post_grant_capacity_delta(baseline, current, roles, granted_user_ids={101})
+
+
+_DEPLOYMENT = Path(__file__).resolve().parents[1] / "deployment"
+
+
+def test_coordinator_parameter_defaults_never_use_script_root():
+    """powershell.exe -File leaves $PSScriptRoot empty while defaults are evaluated."""
+    script = (_DEPLOYMENT / "refresh-and-migrate.ps1").read_text(encoding="utf-8")
+    param_block = script[script.index("param(") : script.index("\n)\n")]
+    assert "PSScriptRoot" not in param_block
+    assert "MyInvocation" not in param_block
+    after = script[script.index("\n)\n") :]
+    assert "Resolve-ScriptDirectory $PSScriptRoot $MyInvocation.MyCommand.Path" in after
+
+
+def test_cmd_wrapper_forwards_to_the_coordinator_with_crlf():
+    raw = (_DEPLOYMENT / "refresh-and-migrate.cmd").read_bytes()
+    assert raw.count(b"\r\n") == raw.count(b"\n")
+    text = raw.decode("ascii")
+    assert '-File "%~dp0refresh-and-migrate.ps1" %*' in text
+    assert "exit /b %ERRORLEVEL%" in text
+
+
+def test_backup_header_checks_keep_every_identity_and_integrity_field():
+    script = (_DEPLOYMENT / "refresh-and-migrate.ps1").read_text(encoding="utf-8")
+    body = script[script.index("function Get-BackupHeaderChecks") : script.index("function Assert-BackupHeader")]
+    for check in (
+        "single_backup_set",
+        "database_name",
+        "backup_type_full_database",
+        "server_name",
+        "backup_set_guid",
+        "is_copy_only",
+        "has_backup_checksums",
+        "binding_id_is_database_guid",
+        "database_creation_date_to_second",
+    ):
+        assert f"'{check}" in body
+    assert "RESTORE VERIFYONLY" in script[script.index("function Invoke-RefreshRestore") :]
