@@ -240,7 +240,7 @@ def test_apply_command_passes_live_connection_to_continuation(monkeypatch):
 
 
 def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(monkeypatch):
-    initial, baseline_verify, after_grants, *later = [StrictConnection() for _ in range(8)]
+    initial, baseline_verify, after_grants, *later = [StrictConnection() for _ in range(9)]
     connections = iter((initial, baseline_verify, after_grants, *later))
     pregrant = set(
         rebuild.LIVE_MARKERS + (rebuild.REPAIR, rebuild.STARTED, rebuild.PREPARED, rebuild.ACCOUNT_RECONCILIATION)
@@ -300,6 +300,9 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
             durability_events.append("independent-quiz-verification")
 
     monkeypatch.setattr(rebuild, "run_script", run_script)
+    # Unchanged quiz tables: the completion check reuses this run's full verification.
+    monkeypatch.setattr(rebuild, "_fingerprint", lambda _cursor, _sql: (1,))
+    monkeypatch.setattr(rebuild, "_QUIZ_VERIFIED", {})
     monkeypatch.setattr(
         "sys.argv",
         [
@@ -327,10 +330,7 @@ def test_apply_command_runs_post_account_pipeline_with_live_strict_connections(m
     assert all(connection.closed for connection in (initial, baseline_verify, after_grants, *later))
     migration_stages = [stage[0] for stage in stages]
     assert migration_stages.index("live_migration.py") < migration_stages.index("migrate_quiz_answers.py")
-    assert [args[0] for name, args in stages if name == "migrate_quiz_answers.py"] == [
-        "--verify-only",
-        "--verify-only",
-    ]
+    assert [args[0] for name, args in stages if name == "migrate_quiz_answers.py"] == ["--verify-only"]
     assert durability_events.index("capacity-evidence-commit") < durability_events.index(
         "completion-marker-transaction"
     )

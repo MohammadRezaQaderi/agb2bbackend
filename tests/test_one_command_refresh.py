@@ -297,6 +297,8 @@ def test_only_one_committed_grant_checkpoint_resumes_through_missing_stage(monke
     monkeypatch.setattr(rebuild_database, "continue_after_account_reconciliation", resume)
     scripts = []
     monkeypatch.setattr(rebuild_database, "run_script", lambda _server, name, *args: scripts.append(name))
+    monkeypatch.setattr(rebuild_database, "_fingerprint", lambda _cur, _sql: (1,))
+    monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
     rebuild_database.run_final_copy(args, conn)
     assert calls == ["validate-committed-grant", "quiz-plan", ("resume", False, True), "quiz-plan", "final-verify"]
     assert scripts.count("migrate_quiz_answers.py") == 1

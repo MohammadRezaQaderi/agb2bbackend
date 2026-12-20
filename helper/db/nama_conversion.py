@@ -49,6 +49,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 CORE = ("AG", "SCL")
 ROLES = frozenset({"ins", "sch", "ocon"})
 SOURCE_DATABASE = "AGB2B"
+# A read-only database restored from the same verified backup as the destination. It holds
+# the legacy state exactly as it was copied, so the conversion is compared against the
+# copied data instead of a production database that kept taking writes after the backup.
+SOURCE_SNAPSHOT_DATABASE = "AGB2B_SOURCE_SNAPSHOT"
+SOURCE_DATABASES = frozenset({SOURCE_DATABASE, SOURCE_SNAPSHOT_DATABASE})
+_RESTORED_FROM_SQL = """
+SELECT TOP (1) CONVERT(nvarchar(64), bs.backup_set_uuid), bs.database_name
+FROM msdb.dbo.restorehistory rh
+JOIN msdb.dbo.backupset bs ON bs.backup_set_id = rh.backup_set_id
+WHERE rh.destination_database_name = DB_NAME()
+ORDER BY rh.restore_history_id DESC
+"""
 TARGET_DATABASES = frozenset({"AGB2B_COPY", "AGB2B_REHEARSAL_COPY"})
 _WRITE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|MERGE|EXEC|EXECUTE|ALTER|DROP|CREATE|TRUNCATE|GRANT|REVOKE|DENY|INTO|BACKUP|RESTORE|DBCC)\b",
@@ -68,6 +80,7 @@ class ReadOnlySource:
 
     def __init__(self, connection):
         self._connection = connection
+        self.dialect = "sqlite" if type(connection).__module__.startswith("sqlite3") else "mssql"
 
     def rows(self, sql: str, *params) -> list[tuple]:
         statement = sql.strip().rstrip(";")
@@ -128,10 +141,57 @@ class SourceState:
     quiz: dict[int, dict[str, dict[int, int]]]  # user -> package -> quiz_id -> state
     purchase_rows: int
     fingerprint: str
+    # Legacy quiz rows without answers. helper/db/migrate_quiz_answers.py never migrates
+    # them (its reviewed "skipped" count), so they are neither attempts nor evidence.
+    empty_quiz: set[tuple[int, str, int]] = field(default_factory=set)
+
+
+# Short answer payloads are parsed exactly like the quiz migration; anything longer than
+# this holds at least one answer in practice and is not fetched (5 million answers).
+_SHORT_ANSWERS = 128
+
+
+def _legacy_role(value: Any) -> str:
+    """Legacy role names as the rebuild normalizes them (wCon is the legacy name of ocon)."""
+    role = str(value or "").strip().lower()
+    return "ocon" if role == "wcon" else role
+
+
+def _quiz_rows(source: ReadOnlySource, table: str) -> list[tuple]:
+    columns = source.columns(table) or set()
+    if "answers" not in columns:
+        return [(*row, None, False) for row in source.rows(f"SELECT user_id, quiz_kind, quiz_id, state FROM {table}")]
+    if source.dialect == "sqlite":
+        length, short = "LENGTH(answers)", "answers"
+        limit = _SHORT_ANSWERS
+    else:  # DATALENGTH works for NTEXT/TEXT and NVARCHAR; bytes are 2 per character
+        length, short = "DATALENGTH(answers)", "CAST(answers AS nvarchar(max))"
+        limit = _SHORT_ANSWERS * 2
+    rows = source.rows(
+        f"SELECT user_id, quiz_kind, quiz_id, state, "
+        f"CASE WHEN answers IS NULL THEN NULL WHEN {length} <= {limit} THEN {short} END, "
+        f"CASE WHEN answers IS NULL THEN 0 WHEN {length} <= {limit} THEN 0 ELSE 1 END "
+        f"FROM {table}"
+    )
+    return [
+        (uid, kind, quiz_id, state, short_answers, bool(long))
+        for uid, kind, quiz_id, state, short_answers, long in rows
+    ]
+
+
+def _has_answers(short_answers: Any, long: bool) -> bool:
+    if long:
+        return True
+    from helper.db.migrate_quiz_answers import parse
+
+    try:
+        return bool(parse(short_answers))
+    except (TypeError, ValueError):
+        return True  # malformed rows stop the quiz migration itself; never hide them here
 
 
 def read_source(source: ReadOnlySource) -> SourceState:
-    roles = {int(uid): str(role or "").lower() for uid, role in source.rows("SELECT user_id, role FROM users")}
+    roles = {int(uid): _legacy_role(role) for uid, role in source.rows("SELECT user_id, role FROM users")}
     capacity = [
         (int(uid), str(name or "").upper(), int(allowed or 0), int(used or 0))
         for uid, name, allowed, used in source.rows("SELECT user_id, package_name, allowed, used FROM capacity_package")
@@ -145,10 +205,15 @@ def read_source(source: ReadOnlySource) -> SourceState:
         for uid, own, con, access in source.rows(f"SELECT user_id, {owner}, {consultant}, access FROM stu")
     }
     quiz: dict[int, dict[str, dict[int, int]]] = defaultdict(lambda: defaultdict(dict))
+    empty_quiz: set[tuple[int, str, int]] = set()
     table = "quiz_answer" if source.columns("quiz_answer") is not None else "quiz_attempt"
-    for uid, kind, quiz_id, state in source.rows(f"SELECT user_id, quiz_kind, quiz_id, state FROM {table}"):
-        if uid is not None and quiz_id is not None:
-            quiz[int(uid)][_kind(kind)][int(quiz_id)] = int(state or 0)
+    for uid, kind, quiz_id, state, short_answers, long in _quiz_rows(source, table):
+        if uid is None or quiz_id is None:
+            continue
+        if table == "quiz_answer" and not _has_answers(short_answers, long):
+            empty_quiz.add((int(uid), _kind(kind), int(quiz_id)))
+            continue
+        quiz[int(uid)][_kind(kind)][int(quiz_id)] = int(state or 0)
     purchase_rows = 0
     if source.columns("purchase_order") is not None:
         purchase_rows = int(source.rows("SELECT COUNT(*) FROM purchase_order")[0][0])
@@ -164,9 +229,12 @@ def read_source(source: ReadOnlySource) -> SourceState:
                 (uid, kind, sorted(states.items())) for uid, kinds in quiz.items() for kind, states in kinds.items()
             ),
             "purchase_rows": purchase_rows,
+            "empty_quiz": sorted(empty_quiz),
         }
     )
-    return SourceState(roles, capacity, students, {k: dict(v) for k, v in quiz.items()}, purchase_rows, fingerprint)
+    return SourceState(
+        roles, capacity, students, {k: dict(v) for k, v in quiz.items()}, purchase_rows, fingerprint, empty_quiz
+    )
 
 
 def _int(value: Any) -> int | None:
@@ -179,6 +247,31 @@ def _sha(value: Any) -> str:
 
 
 # --------------------------------------------------------------------------- destination
+
+
+def _retired_capacity(session: Session) -> dict[tuple[int, str], int]:
+    """Approved retirements: (account, package) -> unused units archived and removed.
+
+    ``helper/db/account_reconciliation.py`` archives a retired account's capacity rows
+    (record type ``retirement_capacity_package``, no keeper) under the owner's signed
+    ``archive_remove`` decision. They are not transferred, so they convert to nothing.
+    """
+    if not inspect(session.get_bind()).has_table("account_reconciliation_archive"):
+        return {}
+    archived: dict[tuple[int, str], int] = {}
+    for user_id, payload in session.execute(
+        text(
+            "SELECT source_user_id, payload_json FROM account_reconciliation_archive "
+            "WHERE record_type = 'retirement_capacity_package' AND keeper_user_id IS NULL"
+        )
+    ):
+        try:
+            row = json.loads(payload)
+            key = (int(user_id), str(row["package_name"]).upper())
+            archived[key] = archived.get(key, 0) + int(row["allowed"])
+        except (TypeError, ValueError, KeyError):
+            continue  # unreadable evidence never excuses a missing account
+    return archived
 
 
 def _account_map(session: Session) -> dict[int, int]:
@@ -285,8 +378,9 @@ def build_plan(source: SourceState, session: Session, *, source_database: str, t
     )
     from helper.db.sqlalchemy.models import CapacityAllocation
 
-    dest_roles = {int(uid): str(role or "").lower() for uid, role in session.execute(select(User.user_id, User.role))}
+    dest_roles = {int(uid): _legacy_role(role) for uid, role in session.execute(select(User.user_id, User.role))}
     mapping = _account_map(session)
+    retired = _retired_capacity(session)
 
     def mapped(uid: int | None) -> int | None:
         if uid is None:
@@ -314,6 +408,10 @@ def build_plan(source: SourceState, session: Session, *, source_database: str, t
             continue
         target = mapped(uid)
         if target is None:
+            if uid not in dest_roles and retired.get((uid, name)) == allowed:
+                # Reviewed retirement: archived with this exact balance, nothing to convert.
+                _issue(plan, "retired_account_capacity_archived", blocking=False, user_id=uid, package=name)
+                continue
             _issue(plan, "source_account_missing_in_destination", blocking=True, user_id=uid)
             continue
         role = dest_roles.get(target)
@@ -356,6 +454,11 @@ def build_plan(source: SourceState, session: Session, *, source_database: str, t
     }
     scopes = Counter()
     attempt_states = Counter()
+    for uid, kind, quiz_id in sorted(source.empty_quiz):
+        if kind not in CORE:  # even an empty legacy PSY row is unexpected data
+            _issue(plan, "unexpected_source_psy_assessment", blocking=True, stu_id=uid)
+            continue
+        _issue(plan, "empty_legacy_quiz_row_not_migrated", blocking=False, stu_id=uid, package=kind, quiz_id=quiz_id)
     for uid, info in sorted(source.students.items()):
         flags = info["flags"]
         if "__invalid__" in flags:
@@ -770,8 +873,18 @@ def _connect(database: str):
     return pyodbc.connect(connection, autocommit=False)
 
 
-def check_identity(source_conn, target_conn, *, source_database: str, target_database: str, server: str) -> None:
+def check_identity(
+    source_conn,
+    target_conn,
+    *,
+    source_database: str,
+    target_database: str,
+    server: str,
+    source_backup_set_guid: str | None = None,
+) -> None:
     """Both connections must be exactly the named databases on the named server."""
+    if source_database not in SOURCE_DATABASES:
+        raise ConversionError("the source must be AGB2B or the read-only AGB2B_SOURCE_SNAPSHOT")
     if target_database not in TARGET_DATABASES:
         raise ConversionError("the destination must be AGB2B_COPY or AGB2B_REHEARSAL_COPY")
     if target_database == source_database or target_database == SOURCE_DATABASE:
@@ -784,7 +897,34 @@ def check_identity(source_conn, target_conn, *, source_database: str, target_dat
         )
         if name != expected or actual_server.casefold() != server.casefold():
             raise ConversionError(f"connected to {name} on another server than expected")
+    if source_database == SOURCE_SNAPSHOT_DATABASE:
+        check_snapshot_source(source_conn, target_conn, source_backup_set_guid)
     source_conn.rollback()
+    target_conn.rollback()
+
+
+def check_snapshot_source(source_conn, target_conn, backup_set_guid: str | None) -> None:
+    """The snapshot must be read only and restored from the same backup set as the destination."""
+    if not backup_set_guid:
+        raise ConversionError("the snapshot source needs --source-backup-set-guid from the refresh state")
+    read_only = (
+        source_conn.cursor().execute("SELECT is_read_only FROM sys.databases WHERE database_id = DB_ID()").fetchone()
+    )
+    if not read_only or not int(read_only[0]):
+        raise ConversionError("AGB2B_SOURCE_SNAPSHOT must be READ_ONLY")
+    restored = {}
+    for label, conn in (("snapshot", source_conn), ("destination", target_conn)):
+        row = conn.cursor().execute(_RESTORED_FROM_SQL).fetchone()
+        if row is None:
+            raise ConversionError(f"no SQL Server restore history for the {label}")
+        restored[label] = (str(row[0]).strip("{}").casefold(), str(row[1]))
+    expected = backup_set_guid.strip("{}").casefold()
+    for label, (guid, database) in restored.items():
+        if guid != expected or database != SOURCE_DATABASE:
+            raise ConversionError(
+                f"the {label} was not restored from the verified AGB2B backup set "
+                f"(expected={expected} actual={guid} database={database})"
+            )
 
 
 def _target_session(target_database: str) -> Session:
@@ -820,7 +960,8 @@ def main(argv: Iterable[str] | None = None, *, printer: Callable[[str], None] = 
     mode.add_argument("--preflight", action="store_true", help="read only (default)")
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--verify", action="store_true")
-    parser.add_argument("--source-database", default=SOURCE_DATABASE)
+    parser.add_argument("--source-database", default=SOURCE_DATABASE, choices=sorted(SOURCE_DATABASES))
+    parser.add_argument("--source-backup-set-guid", help="backup set both the snapshot and destination came from")
     parser.add_argument("--target-database", required=True)
     parser.add_argument("--expected-server", required=True)
     parser.add_argument("--plan-file", required=True, help="private plan file (outside the repository)")
@@ -846,6 +987,7 @@ def main(argv: Iterable[str] | None = None, *, printer: Callable[[str], None] = 
             source_database=args.source_database,
             target_database=args.target_database,
             server=args.expected_server,
+            source_backup_set_guid=args.source_backup_set_guid,
         )
     finally:
         target_conn.close()

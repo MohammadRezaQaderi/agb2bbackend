@@ -203,6 +203,8 @@ def test_final_copy_runner_orders_approval_before_grants_and_verifies_completion
         lambda _server, name, *args: run_scripts.append((name, args)),
     )
     monkeypatch.setenv("AG_REBUILD_EXPECTED_GENERATION", "a" * 64)
+    monkeypatch.setattr(rebuild_database, "_fingerprint", lambda _cur, _sql: (1,))
+    monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
     rebuild_database.run_final_copy(_final_copy_args(tmp_path), conn)
     assert calls == ["prepare", "account_approval", ("continue", False), "verify"]
     assert run_scripts == [
@@ -218,6 +220,8 @@ def test_final_copy_runner_orders_approval_before_grants_and_verifies_completion
                 "1",
                 "--expected-duplicates",
                 "2",
+                "--batch-size",
+                "500",
             ),
         ),
         ("sqlserver_purchase_smoke.py", ("--expected-server", "sql-copy")),
@@ -270,6 +274,8 @@ def test_final_copy_resume_after_grants_does_not_repeat_grants_and_completed_rer
     )
     scripts = []
     monkeypatch.setattr(rebuild_database, "run_script", lambda _server, name, *args: scripts.append(name))
+    monkeypatch.setattr(rebuild_database, "_fingerprint", lambda _cur, _sql: (1,))
+    monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
     args = _final_copy_args(tmp_path)
     rebuild_database.run_final_copy(args, conn)
     assert calls[0] == ("continue", True)
@@ -1720,13 +1726,13 @@ def test_rebuild_stages_repair_and_purchase_before_batched_quiz_backfill():
             continue
         if node.func.id == "run_script" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
             stages.append(node.args[1].value)
-        elif node.func.id in {"repair_reviewed_setting", "ensure_remaining_application_schema"}:
+        elif node.func.id in {"repair_reviewed_setting", "ensure_remaining_application_schema", "run_quiz_backfill"}:
             stages.append(node.func.id)
     positions = [
         stages.index("live_migration.py"),
         stages.index("repair_reviewed_setting"),
         stages.index("ensure_remaining_application_schema"),
-        stages.index("migrate_quiz_answers.py"),
+        stages.index("run_quiz_backfill"),
     ]
     assert positions == sorted(positions)
     checkpoint = set(
@@ -1802,3 +1808,144 @@ def test_reviewed_capacity_preflight_rejects_unmapped_or_logged_duplicates():
             duplicate_groups=({(9001, 2)}, set()),
             relevant_logs=[],
         )
+
+
+# -- one full quiz verification per unchanged run --------------------------------------------
+
+
+def _reuse_world(monkeypatch, digests):
+    """``digests`` maps a table tuple to its current digest; tests mutate it to simulate writes."""
+    scripts = []
+    monkeypatch.setattr(rebuild_database, "run_script", lambda _server, name, *args: scripts.append((name, args[0])))
+    monkeypatch.setattr(rebuild_database, "_fingerprint", lambda _cur, tables: digests[tuple(tables)])
+    monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
+    monkeypatch.setattr(rebuild_database, "_QUIZ_PLAN_CACHE", {})
+    monkeypatch.delenv("AG_QUIZ_BATCH_SIZE", raising=False)
+    return scripts
+
+
+TARGET = rebuild_database.QUIZ_TARGET_TABLES
+SOURCE = rebuild_database.QUIZ_SOURCE_TABLES
+COUNTS = (66390, 5223792, 1, 30)
+
+
+def test_full_quiz_verification_runs_once_while_the_quiz_tables_are_unchanged(monkeypatch, capsys):
+    scripts = _reuse_world(monkeypatch, {TARGET: "d1"})
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "verified"
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "reused"
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "reused"
+    assert scripts == [("migrate_quiz_answers.py", "--verify-only")]
+    assert "QUIZ_VERIFY_REUSED" in capsys.readouterr().out
+
+
+def test_any_quiz_table_change_forces_a_new_full_verification(monkeypatch):
+    digests = {TARGET: "d1"}
+    scripts = _reuse_world(monkeypatch, digests)
+    rebuild_database.verify_quiz_target("sql", object(), COUNTS)
+    digests[TARGET] = "d2"  # one answer changed
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "verified"
+    assert rebuild_database.verify_quiz_target("sql", object(), (66390, 5223791, 1, 30)) == "verified"
+    assert len(scripts) == 3
+
+
+def test_an_undigestable_table_is_never_reused(monkeypatch):
+    scripts = _reuse_world(monkeypatch, {TARGET: None})
+    for _ in range(2):
+        assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "verified"
+    assert len(scripts) == 2
+
+
+def test_a_table_changing_during_verification_is_never_cached(monkeypatch):
+    digests = {TARGET: "d1"}
+    _reuse_world(monkeypatch, digests)
+
+    def script(_server, name, *args):
+        digests[TARGET] = "changed-meanwhile"
+
+    monkeypatch.setattr(rebuild_database, "run_script", script)
+    rebuild_database.verify_quiz_target("sql", object(), COUNTS)
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "verified"
+
+
+def test_quiz_plan_source_scan_is_reused_only_for_an_unchanged_legacy_table(monkeypatch, capsys):
+    digests = {SOURCE: "s1"}
+    _reuse_world(monkeypatch, digests)
+    scans = []
+    monkeypatch.setattr(rebuild_database, "_quiz_plan_scan", lambda _cur: scans.append(1) or (5, 9, 1, 0))
+    assert rebuild_database.quiz_plan(object()) == (5, 9, 1, 0)
+    assert rebuild_database.quiz_plan(object()) == (5, 9, 1, 0)
+    digests[SOURCE] = "s2"
+    rebuild_database.quiz_plan(object())
+    digests[SOURCE] = None
+    rebuild_database.quiz_plan(object())
+    rebuild_database.quiz_plan(object())
+    assert len(scans) == 4
+    assert "QUIZ_PLAN_REUSED" in capsys.readouterr().out
+
+
+class _DigestCursor:
+    """Returns (chunk, count, sha256) rows and then the table's total row count."""
+
+    def __init__(self, tables):
+        self.tables, self.sql, self.pending = tables, [], None
+
+    def execute(self, sql):
+        self.sql.append(sql)
+        table = next(name for name in self.tables if f"FROM dbo.{name};" in sql)
+        self.pending = self.tables[table]
+        return self
+
+    def fetchall(self):
+        return self.pending["chunks"]
+
+    def nextset(self):
+        return True
+
+    def fetchone(self):
+        return (self.pending["total"],)
+
+
+def _digest(chunks, total=None):
+    rows = [(index, count, bytes([value]) * 32) for index, (count, value) in enumerate(chunks)]
+    total = sum(count for count, _ in chunks) if total is None else total
+    tables = {name: {"chunks": rows, "total": total} for name in TARGET}
+    return rebuild_database._fingerprint(_DigestCursor(tables), TARGET)
+
+
+def test_quiz_digest_changes_with_any_range_hash_or_count():
+    base = _digest([(5000, 1), (5000, 2)])
+    assert base == _digest([(5000, 1), (5000, 2)])
+    assert len(base) == 64
+    assert base != _digest([(5000, 1), (5000, 3)])  # one row in range 1 changed
+    assert base != _digest([(5000, 1), (4999, 2)])
+    assert base != _digest([(5000, 2), (5000, 1)])
+
+
+def test_quiz_digest_refuses_rows_it_cannot_cover():
+    assert _digest([(5000, 1)], total=5001) is None  # e.g. NULL or negative keys outside every range
+    tables = {name: {"chunks": [(None, 1, b"x" * 32)], "total": 1} for name in TARGET}
+    assert rebuild_database._fingerprint(_DigestCursor(tables), TARGET) is None
+
+
+@pytest.mark.parametrize("table", ["quiz_answer", "quiz_attempt", "quiz_question_answer"])
+def test_quiz_digest_sql_hashes_every_column_with_sha256(table):
+    sql = rebuild_database.quiz_digest_sql(table)
+    assert "CHECKSUM" not in sql.upper()
+    assert sql.count("HASHBYTES('SHA2_256'") >= 2
+    for column in rebuild_database._QUIZ_DIGEST_TABLES[table][2]:
+        assert f"t.{column}" in sql
+    assert "ORDER BY 1" in sql and "FOR XML PATH('')" in sql
+
+
+def test_backfill_has_no_separate_dry_run_and_verifies_once(monkeypatch):
+    scripts = _reuse_world(monkeypatch, {TARGET: "d1"})
+    monkeypatch.setattr(rebuild_database, "scalar", lambda _cur, _sql: 0)  # empty destination
+    assert rebuild_database.run_quiz_backfill("sql", object(), (10, 20, 1, 0)) == "backfilled_or_resumed"
+    assert scripts == [("migrate_quiz_answers.py", "--apply"), ("migrate_quiz_answers.py", "--verify-only")]
+
+
+@pytest.mark.parametrize("value", ["0", "501", "abc"])
+def test_quiz_batch_size_is_bounded(monkeypatch, value):
+    monkeypatch.setenv("AG_QUIZ_BATCH_SIZE", value)
+    with pytest.raises(RuntimeError):
+        rebuild_database.batch_options()
