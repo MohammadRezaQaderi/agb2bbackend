@@ -146,10 +146,21 @@ def test_assignment_cannot_be_removed_or_issued_twice(db):  # noqa: F811
     assert not {name for name in names if "nama" in name and ("remove" in name or "refund" in name)}
 
 
-def test_concurrent_edit_and_allocation_never_edit_after_issue(db):  # noqa: F811
+def test_concurrent_edit_and_allocation_never_edit_after_issue(db, monkeypatch):  # noqa: F811
     data(charge(1))
     results = {}
     barrier = threading.Barrier(2)
+    # The edit's own timestamp, taken under the student row lock. Student.edited_time cannot be
+    # used: allocation later writes the student's access JSON, which stamps edited_time again
+    # a few milliseconds after the assignment is created.
+    edit_stamps = []
+    original_update = institute_service.update_student_profile_for_owner
+
+    def recording_update(*, session, student_user_id, **fields):
+        original_update(session=session, student_user_id=student_user_id, **fields)
+        edit_stamps.append(session.get(Student, student_user_id).edited_time)
+
+    monkeypatch.setattr(institute_service, "update_student_profile_for_owner", recording_update)
 
     def run_edit():
         barrier.wait()
@@ -169,15 +180,12 @@ def test_concurrent_edit_and_allocation_never_edit_after_issue(db):  # noqa: F81
         assert results["allocate"]["error_code"] == "busy"
         assert q(db, select(func.count()).select_from(NamaAssignment))[0][0] == 0
         return
-    edited, created = q(
-        db,
-        select(Student.edited_time, NamaAssignment.created_time).join(
-            NamaAssignment, NamaAssignment.stu_user_id == Student.user_id
-        ),
-    )[0]
+    created = q(db, select(NamaAssignment.created_time).where(NamaAssignment.stu_user_id == STU_INS))[0][0]
     if results["edit"][0]:
-        assert edited is not None and edited <= created  # the edit committed before the issue
+        assert len(edit_stamps) == 1 and edit_stamps[0] <= created  # the edit committed before the issue
+        assert name_of(db, STU_INS) == EDIT["first_name"]
     else:
+        assert edit_stamps == []  # refused before writing anything
         assert name_of(db, STU_INS) == "S"
 
 
