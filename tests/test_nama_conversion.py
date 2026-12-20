@@ -89,7 +89,7 @@ def build_source(path, *, students=STUDENTS, balances=BALANCES, extra_sql=()):
         for kind, states in quiz.items():
             for quiz_id, state in states.items():
                 db.execute(
-                    "INSERT INTO quiz_answer VALUES (?, ?, ?, ?, '{}')",
+                    "INSERT INTO quiz_answer VALUES (?, ?, ?, ?, '{\"1\": 1}')",
                     (uid, None if kind == "AG" else kind, quiz_id, state),
                 )
     for sql in extra_sql:
@@ -512,6 +512,102 @@ def test_students_new_since_the_copy_block_the_conversion(world):
     assert codes == {"student_missing_in_destination"}
 
 
+def _archive_table(world, *rows):
+    with world.engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE account_reconciliation_archive (archive_id INTEGER PRIMARY KEY, source_user_id INT, "
+                "keeper_user_id INT, source_table TEXT, source_key TEXT, record_type TEXT, payload_json TEXT, "
+                "preview_sha256 TEXT)"
+            )
+        )
+        for row in rows:
+            connection.execute(text("INSERT INTO account_reconciliation_archive VALUES " + row))
+
+
+def test_legacy_wcon_owner_capacity_is_converted_like_ocon(world):
+    """Legacy AGB2B calls the owner consultant role wCon; the rebuild normalizes it to ocon."""
+    world.source.execute("UPDATE users SET role = 'wCon' WHERE user_id = 3")
+    world.source.commit()
+    with Session(world.engine) as session:
+        plan = plan_of(world, session)
+        session.rollback()
+    assert not plan.blocking, plan.blocking
+    assert plan.credits[3] == 7
+
+
+def test_consultant_capacity_still_blocks_after_the_role_fix(world):
+    world.source.execute("INSERT INTO capacity_package (user_id, package_name, allowed, used) VALUES (6, 'AG', 2, 0)")
+    world.source.commit()
+    with Session(world.engine) as session:
+        codes = {issue["code"] for issue in plan_of(world, session).blocking}
+    assert codes == {"capacity_on_ineligible_role"}
+
+
+def test_reviewed_retirement_capacity_is_archived_not_missing(world):
+    payload_ag = json.dumps({"package_name": "AG", "allowed": 1, "used": 0})
+    payload_scl = json.dumps({"package_name": "SCL", "allowed": 1, "used": 0})
+    _archive_table(
+        world,
+        f"(1, 90, NULL, 'capacity_package', '1', 'retirement_capacity_package', '{payload_ag}', 'x')",
+        f"(2, 90, NULL, 'capacity_package', '2', 'retirement_capacity_package', '{payload_scl}', 'x')",
+    )
+    world.source.execute("INSERT INTO users VALUES (90, 'sch', '09110000090')")
+    for name in ("AG", "SCL"):
+        world.source.execute(
+            f"INSERT INTO capacity_package (user_id, package_name, allowed, used) VALUES (90, '{name}', 1, 0)"
+        )
+    world.source.commit()
+    with Session(world.engine) as session:
+        plan = plan_of(world, session)
+        session.rollback()
+    assert not plan.blocking, plan.blocking
+    assert 90 not in plan.credits
+    assert sum(issue["code"] == "retired_account_capacity_archived" for issue in plan.issues) == 2
+
+
+def test_retirement_evidence_must_match_the_source_balance(world):
+    payload = json.dumps({"package_name": "AG", "allowed": 1, "used": 0})
+    _archive_table(world, f"(1, 90, NULL, 'capacity_package', '1', 'retirement_capacity_package', '{payload}', 'x')")
+    world.source.execute("INSERT INTO users VALUES (90, 'sch', '09110000090')")
+    world.source.execute("INSERT INTO capacity_package (user_id, package_name, allowed, used) VALUES (90, 'AG', 3, 0)")
+    world.source.execute("INSERT INTO capacity_package (user_id, package_name, allowed, used) VALUES (91, 'AG', 1, 0)")
+    world.source.commit()
+    with Session(world.engine) as session:
+        blocking = [issue for issue in plan_of(world, session).blocking]
+    assert {issue["user_id"] for issue in blocking} == {90, 91}
+    assert {issue["code"] for issue in blocking} == {"source_account_missing_in_destination"}
+
+
+def test_empty_legacy_quiz_rows_mirror_the_quiz_migration(world):
+    """Rows without answers are the quiz migration's reviewed 'skipped' rows: never attempts."""
+    world.source.execute(f"INSERT INTO quiz_answer VALUES (104, NULL, {AG_QUIZZES[0]}, 1, NULL)")
+    world.source.execute(f"INSERT INTO quiz_answer VALUES (103, 'SCL', {SCL_QUIZZES[0]}, 0, '{{}}')")
+    world.source.commit()
+    with Session(world.engine) as session:
+        plan = plan_of(world, session)
+        session.rollback()
+    assert not plan.blocking, plan.blocking
+    assert 104 not in plan.students and 103 not in plan.students  # no activation and no real attempt
+    assert sum(issue["code"] == "empty_legacy_quiz_row_not_migrated" for issue in plan.issues) == 2
+
+
+def test_long_and_real_answers_are_attempts(world):
+    long_answers = json.dumps({str(i): "x" * 10 for i in range(40)})
+    world.source.execute(f"INSERT INTO quiz_answer VALUES (104, NULL, {AG_QUIZZES[0]}, 1, ?)", (long_answers,))
+    world.source.commit()
+    with Session(world.engine) as session:
+        codes = {issue["code"] for issue in plan_of(world, session).blocking}
+    assert codes == {"quiz_state_differs"}  # the destination has no such attempt
+
+
+def test_empty_quiz_rows_are_part_of_the_source_fingerprint(world):
+    before = snapshot(world).fingerprint
+    world.source.execute(f"INSERT INTO quiz_answer VALUES (104, NULL, {AG_QUIZZES[0]}, 1, NULL)")
+    world.source.commit()
+    assert snapshot(world).fingerprint != before
+
+
 def test_existing_nama_state_on_the_destination_blocks(world):
     with Session(world.engine) as session:
         nama.credit(session, 1, 1)  # e.g. a signup grant made while testing NAMA
@@ -587,7 +683,8 @@ class FakeConn:
     "source, target, env, server, message",
     [
         ("AGB2B", "AGB2B", "AGB2B", "SRV", "AGB2B_COPY"),
-        ("AGB2B_COPY", "AGB2B_COPY", "AGB2B_COPY", "SRV", "different"),
+        ("AGB2B_COPY", "AGB2B_COPY", "AGB2B_COPY", "SRV", "source must be"),
+        ("AGB2B_SOURCE_SNAPSHOT", "AGB2B_SOURCE_SNAPSHOT", "AGB2B_SOURCE_SNAPSHOT", "SRV", "AGB2B_COPY"),
         ("AGB2B", "SomeOtherDb", "SomeOtherDb", "SRV", "AGB2B_COPY"),
         ("AGB2B", "AGB2B_COPY", "AGB2B", "SRV", "AG_DB_DATABASE"),
         ("AGB2B", "AGB2B_COPY", "AGB2B_COPY", "OTHER", "another server"),
@@ -605,6 +702,83 @@ def test_identity_guard_accepts_the_named_pair(monkeypatch):
     monkeypatch.setenv("AG_DB_DATABASE", "AGB2B_COPY")
     conv.check_identity(
         FakeConn("AGB2B"), FakeConn("AGB2B_COPY"), source_database="AGB2B", target_database="AGB2B_COPY", server="srv"
+    )
+
+
+GUID = "6F9619FF-8B86-D011-B42D-00C04FC964FF"
+
+
+class SnapshotConn(FakeConn):
+    """Answers the identity, read-only and restore-history queries of the snapshot check."""
+
+    def __init__(self, name, *, read_only=1, restored=(GUID, "AGB2B")):
+        super().__init__(name)
+        self.read_only, self.restored = read_only, restored
+
+    def cursor(self):
+        def execute(sql):
+            if "is_read_only" in sql:
+                row = (self.read_only,)
+            elif "restorehistory" in sql:
+                row = None if self.restored is None else ("{" + self.restored[0] + "}", self.restored[1])
+            else:
+                row = (self.name, self.server)
+            return SimpleNamespace(fetchone=lambda: row)
+
+        return SimpleNamespace(execute=execute)
+
+
+def _snapshot_check(source, target=None, guid=GUID.lower()):
+    conv.check_identity(
+        source,
+        target or SnapshotConn("AGB2B_COPY"),
+        source_database="AGB2B_SOURCE_SNAPSHOT",
+        target_database="AGB2B_COPY",
+        server="srv",
+        source_backup_set_guid=guid,
+    )
+
+
+def test_snapshot_source_from_the_same_backup_is_accepted(monkeypatch):
+    monkeypatch.setenv("AG_DB_DATABASE", "AGB2B_COPY")
+    _snapshot_check(SnapshotConn("AGB2B_SOURCE_SNAPSHOT"))
+
+
+@pytest.mark.parametrize(
+    "source, target, guid, message",
+    [
+        (SnapshotConn("AGB2B_SOURCE_SNAPSHOT", read_only=0), None, GUID, "READ_ONLY"),
+        (SnapshotConn("AGB2B_SOURCE_SNAPSHOT"), None, None, "source-backup-set-guid"),
+        (SnapshotConn("AGB2B_SOURCE_SNAPSHOT", restored=None), None, GUID, "no SQL Server restore history"),
+        (
+            SnapshotConn("AGB2B_SOURCE_SNAPSHOT", restored=("11111111-1111-1111-1111-111111111111", "AGB2B")),
+            None,
+            GUID,
+            "snapshot was not restored",
+        ),
+        (SnapshotConn("AGB2B_SOURCE_SNAPSHOT", restored=(GUID, "OtherDb")), None, GUID, "snapshot was not restored"),
+        (
+            SnapshotConn("AGB2B_SOURCE_SNAPSHOT"),
+            SnapshotConn("AGB2B_COPY", restored=("22222222-2222-2222-2222-222222222222", "AGB2B")),
+            GUID,
+            "destination was not restored",
+        ),
+    ],
+)
+def test_snapshot_source_must_prove_it_is_the_copied_state(monkeypatch, source, target, guid, message):
+    monkeypatch.setenv("AG_DB_DATABASE", "AGB2B_COPY")
+    with pytest.raises(conv.ConversionError, match=message):
+        _snapshot_check(source, target, guid)
+
+
+def test_live_source_needs_no_snapshot_proof(monkeypatch):
+    monkeypatch.setenv("AG_DB_DATABASE", "AGB2B_COPY")
+    conv.check_identity(
+        SnapshotConn("AGB2B", read_only=0, restored=None),
+        FakeConn("AGB2B_COPY"),
+        source_database="AGB2B",
+        target_database="AGB2B_COPY",
+        server="srv",
     )
 
 

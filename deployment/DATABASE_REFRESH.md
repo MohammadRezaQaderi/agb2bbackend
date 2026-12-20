@@ -113,6 +113,42 @@ The two accepted duplicate-phone groups remain explicitly reported COPY compatib
 
 The final report shows dynamically derived current inventory through the Python stage output, final generation fingerprint, strict-phone compatibility status, and explicit completion marker. Secret values and phone numbers are never printed by the coordinator.
 
+## Resuming a blocked NAMA conversion
+
+A run that stopped at the conversion preflight keeps its migrated COPY (checkpoints `copy_migrated` and `nama_schema`). Do not run `Refresh` for it.
+
+1. Read-only explanation of every blocking issue in the saved plan:
+
+   ```bat
+   deployment\refresh-and-migrate.cmd -DiagnoseConversion
+   ```
+
+   It reads AGB2B, the legacy tables kept inside AGB2B_COPY and the migrated tables, and prints counts per classification: `changed_in_source_after_copy` (production changed after the backup), `created_in_source_after_copy`, `reviewed_retirement_capacity_archived`, the legacy role, `copy_migration_mismatch` or `unexplained`. The ids go only to the private `nama-conversion-diagnosis-<workflow>.json` next to the state file.
+2. If the only remaining blockers are production changes made after the backup, compare the conversion with the copied state instead of the live database. With the owner's approval, restore the run's own verified backup as a new read-only database. AGB2B and AGB2B_COPY are not touched, and an existing snapshot database or file is never replaced:
+
+   ```bat
+   deployment\refresh-and-migrate.cmd -RestoreSourceSnapshot
+   ```
+
+   It needs free disk space for one more full copy of AGB2B.
+3. Continue the same run:
+
+   ```bat
+   deployment\refresh-and-migrate.cmd -Mode Resume
+   ```
+
+   or, after step 2:
+
+   ```bat
+   deployment\refresh-and-migrate.cmd -Mode Resume -ConversionSource AGB2B_SOURCE_SNAPSHOT
+   ```
+
+Resume re-verifies the saved source backup and the COPY restore generation. It does not restore, migrate, reconcile, grant or backfill quiz data again, and it never regenerates reports. It reruns the idempotent NAMA schema step and then continues from the conversion preflight. The conversion accepts the snapshot only when it is READ_ONLY and msdb shows that both it and AGB2B_COPY were restored from the run's verified AGB2B backup set. The source used by the preflight is part of the plan hash, so it cannot change between the preflight and the apply. Production changes made after the backup are not in the COPY, so the real cutover still needs a fresh backup with the production writers stopped.
+
+### Migration timing
+
+Every child stage prints `STAGE_PASS child=<name> seconds=<n>`. The quiz stages print `STAGE_TIME <stage> seconds=<n> answers=<n> answers_per_s=<n>`. The full answer-level quiz verification runs once per run. Later checks in the same process reuse it only while a server-side fingerprint of both quiz tables is unchanged (`QUIZ_VERIFY_REUSED`). The legacy quiz scan is reused the same way (`QUIZ_PLAN_REUSED`). `--apply` performs all `--dry-run` checks before writing, so the separate dry-run pass is gone. `AG_QUIZ_BATCH_SIZE` (1–500, default 500) sets the number of attempts per backfill and verification statement.
+
 ## Production cutover lock
 
 Once the cutover is approved and before `AGB2B_COPY` takes production NAMA writes, run once:

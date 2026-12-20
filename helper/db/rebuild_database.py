@@ -11,7 +11,9 @@ import json
 import os
 import re
 import subprocess
+import time
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -189,7 +191,91 @@ def approved_duplicates(parents, packages):
     return "reviewed"
 
 
+# Server-side fingerprints of the quiz tables. Nothing in one migration run writes the
+# legacy quiz_answer table after reconciliation, and nothing writes the migrated quiz tables
+# after the backfill, so an unchanged fingerprint lets this process reuse a result it has
+# already proven instead of re-reading 5 million answers. A new process always starts empty.
+QUIZ_SOURCE_FINGERPRINT_SQL = """
+SELECT COUNT_BIG(*), CHECKSUM_AGG(h), SUM(CAST(h AS bigint))
+FROM (SELECT CHECKSUM(user_id, quiz_id, quiz_kind, state, ins_id, con_id, created_time, edited_time,
+                      HASHBYTES('SHA2_256', CAST(answers AS nvarchar(max)))) AS h
+      FROM dbo.quiz_answer) q
+"""
+QUIZ_TARGET_FINGERPRINT_SQL = """
+SELECT a.n, a.x, a.s, a.m, q.n, q.x, q.s, q.m
+FROM (SELECT COUNT_BIG(*) AS n, CHECKSUM_AGG(h) AS x, SUM(CAST(h AS bigint)) AS s, MAX(id) AS m
+      FROM (SELECT id, CHECKSUM(id, user_id, quiz_kind, quiz_id, definition_version, scoring_version, state,
+                                remain_time, owner_user_id, consultant_user_id, created_time, edited_time) AS h
+            FROM dbo.quiz_attempt) t) a
+CROSS JOIN
+     (SELECT COUNT_BIG(*) AS n, CHECKSUM_AGG(h) AS x, SUM(CAST(h AS bigint)) AS s, MAX(id) AS m
+      FROM (SELECT id, CHECKSUM(id, attempt_id, user_id, quiz_kind, quiz_id, question_id,
+                                HASHBYTES('SHA2_256', answer_value), created_time, edited_time) AS h
+            FROM dbo.quiz_question_answer) t) q
+"""
+_QUIZ_PLAN_CACHE: dict = {}
+_QUIZ_VERIFIED: dict = {}
+
+
+def _fingerprint(cur, sql):
+    return tuple(None if value is None else int(value) for value in cur.execute(sql).fetchone())
+
+
+@contextmanager
+def stage_timer(label, **counts):
+    """Print elapsed seconds (and rows/s for counted stages) after a stage finishes."""
+    started = time.monotonic()
+    yield
+    elapsed = time.monotonic() - started
+    rates = " ".join(f"{name}={value} {name}_per_s={value / elapsed:.0f}" for name, value in counts.items() if elapsed > 0)
+    print(f"STAGE_TIME {label} seconds={elapsed:.1f}" + (f" {rates}" if rates else ""), flush=True)
+
+
 def quiz_plan(cur):
+    """Source quiz inventory; reused within this process while dbo.quiz_answer is unchanged."""
+    fingerprint = _fingerprint(cur, QUIZ_SOURCE_FINGERPRINT_SQL)
+    cached = _QUIZ_PLAN_CACHE.get(fingerprint)
+    if cached is not None:
+        attempts, answers, skipped, duplicates = cached
+        print(
+            f"QUIZ_PLAN_REUSED attempts={attempts} answers={answers} skipped={skipped} duplicates={duplicates}; "
+            "legacy quiz_answer unchanged in this run",
+            flush=True,
+        )
+        return cached
+    with stage_timer("quiz_plan_full_source_scan"):
+        counts = _quiz_plan_scan(cur)
+    if _fingerprint(cur, QUIZ_SOURCE_FINGERPRINT_SQL) == fingerprint:
+        _QUIZ_PLAN_CACHE[fingerprint] = counts
+    return counts
+
+
+def verify_quiz_target(server, cur, counts):
+    """Answer-level verification, run once per process while the migrated quiz tables are unchanged."""
+    key = tuple(counts)
+    before = _fingerprint(cur, QUIZ_TARGET_FINGERPRINT_SQL)
+    if _QUIZ_VERIFIED.get(key) == before:
+        print(
+            f"QUIZ_VERIFY_REUSED attempts={counts[0]} answers={counts[1]}; quiz tables unchanged since this run's "
+            "full answer-level verification",
+            flush=True,
+        )
+        return "reused"
+    with stage_timer("quiz_full_verification", attempts=counts[0], answers=counts[1]):
+        run_script(server, "migrate_quiz_answers.py", "--verify-only", *options(counts), *batch_options())
+    if _fingerprint(cur, QUIZ_TARGET_FINGERPRINT_SQL) == before:
+        _QUIZ_VERIFIED[key] = before
+    return "verified"
+
+
+def batch_options():
+    """Quiz backfill/verification batch size (attempts per statement), default 500."""
+    raw = os.environ.get("AG_QUIZ_BATCH_SIZE", "500")
+    require(raw.isdigit() and 1 <= int(raw) <= 500, "AG_QUIZ_BATCH_SIZE must be 1..500.")
+    return ["--batch-size", raw]
+
+
+def _quiz_plan_scan(cur):
     from helper.db.migrate_quiz_answers import SOURCE_SQL, scan, validate_dates
 
     require(
@@ -237,16 +323,18 @@ def run_quiz_backfill(server, cur, counts):
     quiz_options = options(counts)
     if target_counts == expected_counts:
         print("QUIZ_BACKFILL_ALREADY_COMPLETE; running read-only integrity verification.", flush=True)
-        run_script(server, "migrate_quiz_answers.py", "--verify-only", *quiz_options)
+        verify_quiz_target(server, cur, counts)
         return "already_complete"
-    run_script(server, "migrate_quiz_answers.py", "--dry-run", *quiz_options)
+    # --apply repeats every --dry-run check (counts, skipped/duplicates, target bounds, date
+    # conversion) before its first write, so a separate dry-run pass only re-read the source.
     print(
         f"QUIZ_BACKFILL_RESUME target_attempts={target_counts[0]} target_answers={target_counts[1]} "
         f"source_attempts={expected_counts[0]} source_answers={expected_counts[1]}",
         flush=True,
     )
-    run_script(server, "migrate_quiz_answers.py", "--apply", *quiz_options)
-    run_script(server, "migrate_quiz_answers.py", "--verify-only", *quiz_options)
+    with stage_timer("quiz_backfill", attempts=expected_counts[0] - target_counts[0], answers=expected_counts[1] - target_counts[1]):
+        run_script(server, "migrate_quiz_answers.py", "--apply", *quiz_options, *batch_options())
+    verify_quiz_target(server, cur, counts)
     return "backfilled_or_resumed"
 
 
@@ -264,6 +352,7 @@ def run_script(server, name, *args):
         }
     )
     print(f"STAGE_START child={name} args={' '.join(args)}", flush=True)
+    started = time.monotonic()
     if name == "sqlserver_purchase_smoke.py":
         command = [sys.executable, "-u", "-m", "helper.db.sqlserver_purchase_smoke", *args]
     else:
@@ -273,7 +362,7 @@ def run_script(server, name, *args):
     # recorded generation immediately after each isolated stage.
     verified = connect_for_verification(server)
     verified.close()
-    print(f"STAGE_PASS child={name}", flush=True)
+    print(f"STAGE_PASS child={name} seconds={time.monotonic() - started:.1f}", flush=True)
 
 
 def _validate_final_copy_artifact_paths(args):
@@ -507,8 +596,9 @@ def run_final_copy(args, conn):
         final_markers = markers(conn.cursor())
         require(final_markers == expected_migration_markers(), "Final COPY marker inventory is not exact.")
         final_counts = quiz_plan(conn.cursor())
-        verify(conn, final_counts)
-        run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(final_counts))
+        with stage_timer("final_copy_verification"):
+            verify(conn, final_counts)
+        verify_quiz_target(args.expected_server, conn.cursor(), final_counts)
     finally:
         conn.close()
     print("STAGE_START rollback_only_purchase_smoke", flush=True)
@@ -3546,7 +3636,11 @@ def continue_after_account_reconciliation(
         final_conn.close()
     if commit_error is not None:
         print("REBUILD_COMPLETION_COMMIT_CONFIRMED_BY_FRESH_CONNECTION", flush=True)
-    run_script(args.expected_server, "migrate_quiz_answers.py", "--verify-only", *options(counts))
+    final_conn = connect_for_verification(args.expected_server)
+    try:
+        verify_quiz_target(args.expected_server, final_conn.cursor(), counts)
+    finally:
+        final_conn.close()
     print("REBUILD_COMPLETE; independent verification passed.", flush=True)
 
 

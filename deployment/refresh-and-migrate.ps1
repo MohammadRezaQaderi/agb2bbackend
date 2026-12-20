@@ -7,6 +7,10 @@ param(
     [switch]$BackupExistingCopy,
     [switch]$StartApplications,
     [switch]$DiagnoseBackupHeader,
+    [switch]$DiagnoseConversion,
+    [switch]$RestoreSourceSnapshot,
+    [ValidateSet('AGB2B', 'AGB2B_SOURCE_SNAPSHOT')]
+    [string]$ConversionSource = 'AGB2B',
     [string]$BackupFile = '',
     [switch]$PrintResolvedPaths,
     [switch]$TestMode,
@@ -37,6 +41,7 @@ $RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
 $EnvironmentFile = [IO.Path]::GetFullPath($EnvironmentFile)
 $SourceDatabase = 'AGB2B'
 $DestinationDatabase = 'AGB2B_COPY'
+$SnapshotDatabase = 'AGB2B_SOURCE_SNAPSHOT'
 $AllowedApiNames = @('ag-test-api-primary-1', 'ags-test-student-api-primary-1')
 $StateRoot = $StateDirectory
 $StateFile = Join-Path $StateRoot 'refresh-state.json'
@@ -789,7 +794,7 @@ function Invoke-MigrationChain($Connection, $Policy, $State, [string]$Python, [s
     Invoke-PythonModule $Python $Root 'helper.db.nama_migration' @() -StreamOutput
     Assert-GenerationUnchanged $State $Python $Root 'the NAMA schema steps'
     Add-Checkpoint $State 'nama_schema'; Save-State $State
-    $conversion = @('--source-database', $SourceDatabase, '--target-database', $DestinationDatabase, '--expected-server', [string]$Policy.expected_server_name)
+    $conversion = Get-ConversionArguments $State $Policy
     if (-not (Test-Checkpoint $State 'conversion_applied')) {
         if (-not (Test-Checkpoint $State 'conversion_preflight')) {
             $State.conversion_plan_path = Join-Path $StateRoot ('nama-conversion-plan-' + $State.workflow_id + '.json')
@@ -822,6 +827,80 @@ function Invoke-MigrationChain($Connection, $Policy, $State, [string]$Python, [s
     Invoke-PythonModule $Python $Root 'helper.db.refresh_nama' @('--completion-gates') -StreamOutput
     Assert-GenerationUnchanged $State $Python $Root 'the completion gates'
     Add-Checkpoint $State 'completion_gates'; Save-State $State
+}
+
+function Get-ConversionArguments($State, $Policy) {
+    # The conversion source is AGB2B, or the read-only snapshot restored from this run's own
+    # verified backup (the copied state). nama_conversion re-proves the snapshot from msdb.
+    $arguments = @('--source-database', $ConversionSource, '--target-database', $DestinationDatabase, '--expected-server', [string]$Policy.expected_server_name)
+    if ($ConversionSource -eq $SnapshotDatabase) { $arguments += @('--source-backup-set-guid', [string]$State.backup_set_guid) }
+    return ,$arguments
+}
+
+function Read-ResumableState() {
+    if (-not (Test-Path $StateFile -PathType Leaf)) { throw 'No durable refresh state: this belongs to an interrupted run.' }
+    Assert-PrivateAcl $StateFile
+    $state = Get-Content $StateFile -Raw | ConvertFrom-Json; Assert-StateSchema $state
+    if ($state.stage -notin @('migration_in_progress', 'migration_verified') -or -not (Test-Checkpoint $state 'copy_migrated')) { throw 'The saved run has not finished the final-copy migration.' }
+    return $state
+}
+
+function Invoke-ConversionDiagnosis() {
+    # Read-only: explains the blocking issues of the saved conversion preflight plan.
+    Read-LocalEnvironment $EnvironmentFile
+    $policy = Read-JsonPrivate $PrivatePolicy
+    $state = Read-ResumableState
+    $plan = Join-Path $StateRoot ('nama-conversion-plan-' + $state.workflow_id + '.json')
+    if (-not (Test-Path -LiteralPath $plan -PathType Leaf)) { throw 'No conversion preflight plan for the saved run.' }
+    $details = Join-Path $StateRoot ('nama-conversion-diagnosis-' + $state.workflow_id + '.json')
+    $env:AG_DB_DATABASE = $DestinationDatabase; $env:AG_MELLAT_ENABLED = 'false'; $env:AG_NAMA_ENABLED = '0'
+    $python = Join-Path $RepositoryRoot 'venv\Scripts\python.exe'
+    Invoke-PythonModule $python $RepositoryRoot 'helper.db.nama_conversion_diagnose' @('--plan-file', $plan, '--source-database', $SourceDatabase, '--target-database', $DestinationDatabase, '--expected-server', [string]$policy.expected_server_name, '--details-file', $details) -StreamOutput
+    Set-PrivateFileAcl $details
+    Write-Host ('DIAGNOSIS_DETAILS_FILE ' + $details)
+    return 0
+}
+
+function Invoke-SourceSnapshotRestore() {
+    # Owner-approved. Restores this run's own verified AGB2B backup as a new READ_ONLY
+    # AGB2B_SOURCE_SNAPSHOT. AGB2B and AGB2B_COPY are not touched; an existing snapshot
+    # database or file is never replaced.
+    Read-LocalEnvironment $EnvironmentFile
+    $policy = Read-JsonPrivate $PrivatePolicy
+    $state = Read-ResumableState
+    if (Test-Checkpoint $state 'conversion_applied') { throw 'The conversion is already applied; its source cannot change now.' }
+    $sql = Open-Sql 'master'
+    try {
+        if ((Get-ServerIdentity $sql) -cne [string]$policy.expected_server_name) { throw 'Connected SQL Server identity differs from the policy.' }
+        if ($null -ne (Get-DatabaseIdentity $sql $SnapshotDatabase -AllowMissing)) { throw 'AGB2B_SOURCE_SNAPSHOT already exists and is never replaced.' }
+        $source = Get-DatabaseIdentity $sql $SourceDatabase
+        if ([string]$source['database_guid'] -ine [string]$state.source_database_guid) { throw 'Protected source AGB2B identity differs from the saved run.' }
+        $path = [string]$state.backup_path
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'The verified source backup of the saved run is missing.' }
+        Invoke-NonQuery $sql ('RESTORE VERIFYONLY FROM DISK=' + (Quote-SqlLiteral $path) + ' WITH CHECKSUM;')
+        $header = Invoke-Reader $sql ('RESTORE HEADERONLY FROM DISK=' + (Quote-SqlLiteral $path) + ';')
+        Assert-BackupHeader $header $SourceDatabase (Get-BackupServerNames $sql ([string]$policy.expected_server_name)) $source ([string]$state.backup_set_guid) 'The saved source backup differs from the saved run.'
+        $list = Invoke-Reader $sql ('RESTORE FILELISTONLY FROM DISK=' + (Quote-SqlLiteral $path) + ';')
+        $moves = [Collections.Generic.List[string]]::new(); $dataOrdinal = 0
+        foreach ($file in $list.Rows) {
+            $type = [string]$file['Type']
+            if ($type -eq 'L') { $folder = [string]$policy.log_directory; $extension = '.ldf' }
+            elseif ($type -eq 'D') { $folder = [string]$policy.data_directory; $extension = if ($dataOrdinal -eq 0) { '.mdf' } else { '.ndf' }; $dataOrdinal++ }
+            else { throw 'Backup contains an unsupported SQL Server file type.' }
+            if (-not [IO.Path]::IsPathRooted($folder) -or -not (Test-Path -LiteralPath $folder -PathType Container)) { throw 'Configured SQL file directory is invalid.' }
+            $target = [IO.Path]::GetFullPath((Join-Path $folder ($SnapshotDatabase + '_' + [regex]::Replace([string]$file['LogicalName'], '[^A-Za-z0-9_.-]', '_') + $extension)))
+            $owner = Invoke-Reader $sql ('SELECT 1 AS used FROM sys.master_files WHERE physical_name=' + (Quote-SqlLiteral $target))
+            if ((Test-Path -LiteralPath $target) -or $owner.Rows.Count -gt 0) { throw 'A snapshot file path already exists; nothing is overwritten.' }
+            $moves.Add('MOVE ' + (Quote-SqlLiteral ([string]$file['LogicalName'])) + ' TO ' + (Quote-SqlLiteral $target))
+        }
+        Write-Host 'STAGE_START source_snapshot_restore'
+        Invoke-NonQuery $sql ('RESTORE DATABASE ' + (Quote-SqlIdentifier $SnapshotDatabase) + ' FROM DISK=' + (Quote-SqlLiteral $path) + ' WITH CHECKSUM, RECOVERY, ' + ($moves -join ', ') + ';')
+        Invoke-NonQuery $sql ('ALTER DATABASE ' + (Quote-SqlIdentifier $SnapshotDatabase) + ' SET READ_ONLY WITH ROLLBACK IMMEDIATE;')
+        $proof = Invoke-Reader $sql ("SELECT TOP (1) CONVERT(nvarchar(64),bs.backup_set_uuid) AS guid, d.is_read_only FROM msdb.dbo.restorehistory rh JOIN msdb.dbo.backupset bs ON bs.backup_set_id=rh.backup_set_id JOIN sys.databases d ON d.name=rh.destination_database_name WHERE rh.destination_database_name=" + (Quote-SqlLiteral $SnapshotDatabase) + ' ORDER BY rh.restore_history_id DESC')
+        if ($proof.Rows.Count -ne 1 -or ([string]$proof.Rows[0]['guid']).Trim([char[]]'{}') -ine ([string]$state.backup_set_guid).Trim([char[]]'{}') -or -not [bool]$proof.Rows[0]['is_read_only']) { throw 'The snapshot restore could not be proven read-only and from the saved backup.' }
+        Write-Host ('SOURCE_SNAPSHOT_READY database=' + $SnapshotDatabase + ' backup_set_guid=' + $state.backup_set_guid + ' read_only=1')
+        return 0
+    } finally { $sql.Dispose() }
 }
 
 function Invoke-BackupHeaderDiagnosis() {
@@ -1009,6 +1088,9 @@ function Invoke-RefreshWorkflow() {
 
 if (-not $TestMode) {
     try { if ($PrintResolvedPaths) { Write-Host ('SCRIPT_DIRECTORY ' + $ScriptDirectory);Write-Host ('REPOSITORY_ROOT ' + $RepositoryRoot);Write-Host ('ENVIRONMENT_FILE ' + $EnvironmentFile);exit 0 }
+          if ($DiagnoseConversion) { if ($Mode -or $InitializePolicy -or $LockAfterCutover -or $RestoreSourceSnapshot) { throw '-DiagnoseConversion runs alone.' };exit (Invoke-ConversionDiagnosis) }
+          if ($RestoreSourceSnapshot) { if ($Mode -or $InitializePolicy -or $LockAfterCutover) { throw '-RestoreSourceSnapshot runs alone.' };exit (Invoke-SourceSnapshotRestore) }
+          if ($ConversionSource -ne $SourceDatabase -and $Mode -ne 'Resume') { throw '-ConversionSource AGB2B_SOURCE_SNAPSHOT is only for -Mode Resume of the same run.' }
           if ($DiagnoseBackupHeader) { if ($Mode -or $InitializePolicy -or $LockAfterCutover) { throw '-DiagnoseBackupHeader runs alone.' };exit (Invoke-BackupHeaderDiagnosis) }
           if ($InitializePolicy) { if ($Mode -or $LockAfterCutover) { throw '-InitializePolicy cannot be combined with a migration mode.' };Initialize-RefreshPolicy;exit 0 }
           if ($LockAfterCutover) { if ($Mode -or $StartApplications -or $BackupExistingCopy) { throw '-LockAfterCutover cannot be combined with a migration mode.' };Set-CutoverLock;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, -InitializePolicy, -DiagnoseBackupHeader or -LockAfterCutover.'};$rc=Invoke-RefreshWorkflow;if($rc -isnot [int]){throw 'Workflow returned an invalid non-integer result.'};if($rc -ne 0){exit $rc} }

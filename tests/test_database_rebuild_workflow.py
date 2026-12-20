@@ -203,6 +203,8 @@ def test_final_copy_runner_orders_approval_before_grants_and_verifies_completion
         lambda _server, name, *args: run_scripts.append((name, args)),
     )
     monkeypatch.setenv("AG_REBUILD_EXPECTED_GENERATION", "a" * 64)
+    monkeypatch.setattr(rebuild_database, "_fingerprint", lambda _cur, _sql: (1,))
+    monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
     rebuild_database.run_final_copy(_final_copy_args(tmp_path), conn)
     assert calls == ["prepare", "account_approval", ("continue", False), "verify"]
     assert run_scripts == [
@@ -218,6 +220,8 @@ def test_final_copy_runner_orders_approval_before_grants_and_verifies_completion
                 "1",
                 "--expected-duplicates",
                 "2",
+                "--batch-size",
+                "500",
             ),
         ),
         ("sqlserver_purchase_smoke.py", ("--expected-server", "sql-copy")),
@@ -270,6 +274,8 @@ def test_final_copy_resume_after_grants_does_not_repeat_grants_and_completed_rer
     )
     scripts = []
     monkeypatch.setattr(rebuild_database, "run_script", lambda _server, name, *args: scripts.append(name))
+    monkeypatch.setattr(rebuild_database, "_fingerprint", lambda _cur, _sql: (1,))
+    monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
     args = _final_copy_args(tmp_path)
     rebuild_database.run_final_copy(args, conn)
     assert calls[0] == ("continue", True)
@@ -1720,13 +1726,13 @@ def test_rebuild_stages_repair_and_purchase_before_batched_quiz_backfill():
             continue
         if node.func.id == "run_script" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
             stages.append(node.args[1].value)
-        elif node.func.id in {"repair_reviewed_setting", "ensure_remaining_application_schema"}:
+        elif node.func.id in {"repair_reviewed_setting", "ensure_remaining_application_schema", "run_quiz_backfill"}:
             stages.append(node.func.id)
     positions = [
         stages.index("live_migration.py"),
         stages.index("repair_reviewed_setting"),
         stages.index("ensure_remaining_application_schema"),
-        stages.index("migrate_quiz_answers.py"),
+        stages.index("run_quiz_backfill"),
     ]
     assert positions == sorted(positions)
     checkpoint = set(
@@ -1802,3 +1808,104 @@ def test_reviewed_capacity_preflight_rejects_unmapped_or_logged_duplicates():
             duplicate_groups=({(9001, 2)}, set()),
             relevant_logs=[],
         )
+
+
+# -- one full quiz verification per unchanged run --------------------------------------------
+
+
+class _FingerprintCursor:
+    def __init__(self, values):
+        self.values = values
+
+    def execute(self, sql):
+        self.sql = sql
+        return self
+
+    def fetchone(self):
+        key = "target" if "quiz_question_answer" in self.sql else "source"
+        return self.values[key]
+
+
+def _reuse_world(monkeypatch):
+    scripts = []
+    monkeypatch.setattr(rebuild_database, "run_script", lambda _server, name, *args: scripts.append((name, args[0])))
+    monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
+    monkeypatch.setattr(rebuild_database, "_QUIZ_PLAN_CACHE", {})
+    monkeypatch.delenv("AG_QUIZ_BATCH_SIZE", raising=False)
+    return scripts
+
+
+def test_full_quiz_verification_runs_once_while_the_quiz_tables_are_unchanged(monkeypatch, capsys):
+    scripts = _reuse_world(monkeypatch)
+    cur = _FingerprintCursor({"target": (66390, 11, 66390, 5223792, 22, 5223792)})
+    counts = (66390, 5223792, 1, 30)
+    assert rebuild_database.verify_quiz_target("sql", cur, counts) == "verified"
+    assert rebuild_database.verify_quiz_target("sql", cur, counts) == "reused"
+    assert rebuild_database.verify_quiz_target("sql", cur, counts) == "reused"
+    assert scripts == [("migrate_quiz_answers.py", "--verify-only")]
+    assert "QUIZ_VERIFY_REUSED" in capsys.readouterr().out
+
+
+def test_any_quiz_table_change_forces_a_new_full_verification(monkeypatch):
+    scripts = _reuse_world(monkeypatch)
+    cur = _FingerprintCursor({"target": (66390, 11, 66390, 5223792, 22, 5223792)})
+    counts = (66390, 5223792, 1, 30)
+    rebuild_database.verify_quiz_target("sql", cur, counts)
+    cur.values["target"] = (66390, 11, 66390, 5223792, 23, 5223792)  # one answer changed
+    assert rebuild_database.verify_quiz_target("sql", cur, counts) == "verified"
+    assert rebuild_database.verify_quiz_target("sql", cur, (66390, 5223791, 1, 30)) == "verified"
+    assert len(scripts) == 3
+
+
+def test_a_table_changing_during_verification_is_never_cached(monkeypatch):
+    scripts = []
+    monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
+    cur = _FingerprintCursor({"target": (1, 1, 1, 1, 1, 1)})
+
+    def script(_server, name, *args):
+        scripts.append(name)
+        cur.values["target"] = (1, 1, 1, 1, 2, 1)
+
+    monkeypatch.setattr(rebuild_database, "run_script", script)
+    rebuild_database.verify_quiz_target("sql", cur, (1, 1, 0, 0))
+    assert rebuild_database.verify_quiz_target("sql", cur, (1, 1, 0, 0)) == "verified"
+
+
+def test_quiz_plan_source_scan_is_reused_only_for_an_unchanged_legacy_table(monkeypatch, capsys):
+    _reuse_world(monkeypatch)
+    scans = []
+    monkeypatch.setattr(rebuild_database, "_quiz_plan_scan", lambda _cur: scans.append(1) or (5, 9, 1, 0))
+    cur = _FingerprintCursor({"source": (6, 123)})
+    assert rebuild_database.quiz_plan(cur) == (5, 9, 1, 0)
+    assert rebuild_database.quiz_plan(cur) == (5, 9, 1, 0)
+    cur.values["source"] = (6, 124)
+    rebuild_database.quiz_plan(cur)
+    assert len(scans) == 2
+    assert "QUIZ_PLAN_REUSED" in capsys.readouterr().out
+
+
+def test_backfill_has_no_separate_dry_run_and_verifies_once(monkeypatch):
+    scripts = _reuse_world(monkeypatch)
+
+    class Cur(_FingerprintCursor):
+        def execute(self, sql):
+            self.sql = sql
+            return self
+
+        def fetchone(self):
+            if "COUNT_BIG(*) FROM dbo.quiz_attempt" in self.sql and "quiz_question_answer" not in self.sql:
+                return (0,)
+            if self.sql.strip() == "SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer":
+                return (0,)
+            return (1, 1, 1, 1, 1, 1)
+
+    monkeypatch.setattr(rebuild_database, "scalar", lambda cur, sql: cur.execute(sql).fetchone()[0])
+    assert rebuild_database.run_quiz_backfill("sql", Cur({}), (10, 20, 1, 0)) == "backfilled_or_resumed"
+    assert scripts == [("migrate_quiz_answers.py", "--apply"), ("migrate_quiz_answers.py", "--verify-only")]
+
+
+@pytest.mark.parametrize("value", ["0", "501", "abc"])
+def test_quiz_batch_size_is_bounded(monkeypatch, value):
+    monkeypatch.setenv("AG_QUIZ_BATCH_SIZE", value)
+    with pytest.raises(RuntimeError):
+        rebuild_database.batch_options()

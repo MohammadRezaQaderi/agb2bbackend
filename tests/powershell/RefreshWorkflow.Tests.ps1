@@ -95,6 +95,10 @@ function New-TestEnvironment([string]$Mode = 'Refresh') {
     $script:AtServerName = 'AFRANET-1HD5S7I'
     $script:HeaderCreationDate = [datetime]'2026-12-09'
     $script:ChildFlags = New-Object 'System.Collections.Generic.List[string]'
+    $script:SqlLog = New-Object 'System.Collections.Generic.List[string]'
+    $script:ConversionSource = 'AGB2B'
+    $script:ConversionArgs = ''
+    $script:SnapshotExists = $false
     $script:WorkerStates = @{}
     $env:AG_NAMA_ENABLED = $null
     $script:CutoverLockFile = Join-Path $state 'production-cutover.lock'
@@ -117,9 +121,17 @@ function Read-LocalEnvironment([string]$Path) {
 }
 function Assert-ApplicationEnvironment() { Add-Event 'app-env' }
 function Read-JsonPrivate([string]$Path) { if ($Path -like '*account-policy*') { return $script:AccountPolicy }; return $script:Policy }
-function Open-Sql([string]$Catalog='master') { Add-Event 'sql-open'; return [pscustomobject]@{catalog=$Catalog} }
+function Open-Sql([string]$Catalog='master') {
+    Add-Event 'sql-open'
+    $connection=[pscustomobject]@{catalog=$Catalog}
+    $connection | Add-Member -MemberType ScriptMethod -Name Dispose -Value { Add-Event 'sql-dispose' }
+    return $connection
+}
 function Get-ServerIdentity($Connection) { return 'AFRANET-1HD5S7I' }
 function Get-DatabaseIdentity($Connection, [string]$Database, [switch]$AllowMissing) {
+    if ($Database -eq 'AGB2B_SOURCE_SNAPSHOT' -and -not $script:SnapshotExists -and -not ($script:Events -contains 'restore')) {
+        if ($AllowMissing) { return $null }; throw 'Database identity/state validation failed for AGB2B_SOURCE_SNAPSHOT.'
+    }
     if ($Database -eq 'AGB2B_COPY' -and $script:CopyMissing -and -not ($script:Events -contains 'restore')) {
         if ($AllowMissing) { return $null }; throw 'Database identity/state validation failed for AGB2B_COPY.'
     }
@@ -141,6 +153,7 @@ function Invoke-PythonScript([string]$Python, [string]$Root, [string]$Script, [s
 }
 function Invoke-NonQuery($Connection, [string]$Sql) {
     Add-Event 'sql-write-mock'
+    if ($null -ne $script:SqlLog) { [void]$script:SqlLog.Add($Sql) }
     if ($Sql -match '^BACKUP DATABASE .* TO DISK=N''([^'']+)''') {
         [IO.File]::WriteAllText($Matches[1], 'synthetic verified backup')
         if ($Matches[1] -match 'AGB2B_COPY_ROLLBACK_') { Add-Event 'rollback-backup' }
@@ -194,6 +207,10 @@ function Invoke-Reader($Connection, [string]$Sql) {
         $row['BindingID']=if ($isCopy) {$script:CopyGuid} else {$script:SourceGuid};$table.Rows.Add($row)
         return ,$table
     }
+    if ($Sql -match 'd.is_read_only FROM msdb') {
+        $table=New-Object System.Data.DataTable;[void]$table.Columns.Add('guid',[string]);[void]$table.Columns.Add('is_read_only',[bool])
+        $row=$table.NewRow();$row['guid']='{backup-guid}';$row['is_read_only']=$true;$table.Rows.Add($row);return ,$table
+    }
     if ($Sql -match 'snapshot_isolation_state') {
         $table=New-Object System.Data.DataTable;[void]$table.Columns.Add('snapshot_isolation_state',[int])
         $row=$table.NewRow();$row['snapshot_isolation_state']=1;$table.Rows.Add($row);return ,$table
@@ -226,7 +243,9 @@ function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [s
     if ($Module -eq 'helper.db.nama_migration') { Add-Event 'nama-schema'; return @() }
     if ($Module -eq 'helper.db.nama_conversion') {
         [void]$script:ChildFlags.Add("nama=$($env:AG_NAMA_ENABLED);mellat=$($env:AG_MELLAT_ENABLED)")
-        Assert-True (($Arguments -join ' ') -match '--source-database AGB2B --target-database AGB2B_COPY --expected-server AFRANET-1HD5S7I') 'Conversion must name AGB2B as source and AGB2B_COPY as destination'
+        $script:ConversionArgs = ($Arguments -join ' ')
+        Assert-True ($script:ConversionArgs -match ('--source-database ' + $script:ConversionSource + ' --target-database AGB2B_COPY --expected-server AFRANET-1HD5S7I')) 'Conversion must name its source and AGB2B_COPY as destination'
+        Assert-True (($script:ConversionArgs -match '--source-backup-set-guid backup-guid') -eq ($script:ConversionSource -eq 'AGB2B_SOURCE_SNAPSHOT')) 'Only the snapshot source carries the backup-set proof'
         if ($Arguments -contains '--preflight') { Add-Event 'conversion-preflight'; if ($script:Failure -eq 'preflight-blocked') { throw 'Python stage helper.db.nama_conversion failed.' } }
         if ($Arguments -contains '--apply') { Assert-True ($Arguments -contains '--confirm-verified-backup') 'Apply needs the verified backup confirmation'; Add-Event 'conversion-apply' }
         if ($Arguments -contains '--verify') { Add-Event 'conversion-verify'; if ($script:Failure -eq 'verify-failed') { throw 'Python stage helper.db.nama_conversion failed.' } }
@@ -359,6 +378,54 @@ Invoke-TestCase 'A blocked conversion preflight stops before the backup and appl
     foreach ($e in @('pre-conversion-backup','conversion-apply','reports','pm2-start-fresh')) { Assert-True ($script:Events -notcontains $e) "Must not reach $e" }
     Assert-True ($script:Events -contains 'cleanup-stop') 'APIs must be left stopped'
     Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'migration_in_progress' 'Never marked complete'
+}
+Invoke-TestCase 'Resume from nama_schema after a blocked preflight reuses the migrated COPY' {
+    New-TestEnvironment
+    $script:Failure='preflight-blocked'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Blocked preflight must fail'
+    $saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
+    Assert-True ((@($saved.checkpoints) -join ',') -eq 'copy_migrated,nama_schema') "Stopped at nama_schema ($(@($saved.checkpoints) -join ','))"
+    $script:Failure='';$script:Events.Clear();$script:Mode='Resume'
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Resume should finish'
+    foreach ($e in @('restore','single-user','source-backup','rollback-backup','migration')) { Assert-True ($script:Events -notcontains $e) "Resume from nama_schema must not repeat $e" }
+    Assert-Order @('nama-schema','conversion-preflight','pre-conversion-backup','conversion-apply','conversion-verify','reports','completion-gates')
+    $final=Get-Content $script:StateFile -Raw | ConvertFrom-Json
+    Assert-Equal $final.workflow_id $saved.workflow_id 'Resume continues the same run'
+    Assert-Equal $final.generation $saved.generation 'Resume keeps the same COPY generation'
+    Assert-Equal $final.stage 'complete' 'Resume completes the same run'
+}
+Invoke-TestCase 'Resume can compare the conversion with the read-only snapshot of the same backup' {
+    New-TestEnvironment
+    $script:Failure='preflight-blocked'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Blocked preflight must fail'
+    $script:Failure='';$script:Events.Clear();$script:Mode='Resume';$script:ConversionSource='AGB2B_SOURCE_SNAPSHOT'
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Resume against the snapshot should finish'
+    Assert-True ($script:ConversionArgs -match '--source-database AGB2B_SOURCE_SNAPSHOT .*--source-backup-set-guid backup-guid') "Snapshot source and its backup set are passed ($script:ConversionArgs)"
+    Assert-True ($script:Events -notcontains 'migration') 'No migration is repeated'
+}
+Invoke-TestCase 'The source snapshot is restored new and read-only, and never replaces anything' {
+    New-TestEnvironment 'Resume'
+    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema'))
+    Assert-Equal (Invoke-SourceSnapshotRestore) 0 'Snapshot restore should succeed'
+    $restore=@($script:SqlLog | Where-Object { $_ -match '^RESTORE DATABASE' })
+    Assert-Equal $restore.Count 1 'Exactly one restore'
+    Assert-True ($restore[0] -match '^RESTORE DATABASE \[AGB2B_SOURCE_SNAPSHOT\] FROM DISK=N''[^'']*verified-source\.bak'' WITH CHECKSUM, RECOVERY, MOVE') "Restores the saved verified backup into the snapshot only ($($restore[0]))"
+    Assert-True ($restore[0] -notmatch 'REPLACE|AGB2B_COPY') 'Never REPLACE and never the COPY'
+    Assert-True (@($script:SqlLog | Where-Object { $_ -match 'ALTER DATABASE \[AGB2B_SOURCE_SNAPSHOT\] SET READ_ONLY' }).Count -eq 1) 'The snapshot is made read-only'
+    Assert-True (@($script:SqlLog | Where-Object { $_ -match 'SINGLE_USER|BACKUP DATABASE|DROP DATABASE|\[AGB2B\]|\[AGB2B_COPY\]' }).Count -eq 0) 'AGB2B and AGB2B_COPY are untouched'
+    foreach ($e in @('pm2-stop','migration','conversion-preflight')) { Assert-True ($script:Events -notcontains $e) "Snapshot restore must not $e" }
+
+    New-TestEnvironment 'Resume'
+    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema'))
+    $script:SnapshotExists=$true
+    $failed=$false;try { [void](Invoke-SourceSnapshotRestore) } catch { $failed=($_.Exception.Message -match 'already exists') }
+    Assert-True $failed 'An existing snapshot is never replaced'
+    Assert-True (@($script:SqlLog | Where-Object { $_ -match '^RESTORE DATABASE' }).Count -eq 0) 'Nothing restored over it'
+
+    New-TestEnvironment 'Resume'
+    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied'))
+    $failed=$false;try { [void](Invoke-SourceSnapshotRestore) } catch { $failed=($_.Exception.Message -match 'already applied') }
+    Assert-True $failed 'The source cannot change after the conversion is applied'
 }
 Invoke-TestCase 'Resume after a failed conversion verification continues the same generation without re-applying' {
     New-TestEnvironment
