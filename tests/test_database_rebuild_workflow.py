@@ -1813,94 +1813,134 @@ def test_reviewed_capacity_preflight_rejects_unmapped_or_logged_duplicates():
 # -- one full quiz verification per unchanged run --------------------------------------------
 
 
-class _FingerprintCursor:
-    def __init__(self, values):
-        self.values = values
-
-    def execute(self, sql):
-        self.sql = sql
-        return self
-
-    def fetchone(self):
-        key = "target" if "quiz_question_answer" in self.sql else "source"
-        return self.values[key]
-
-
-def _reuse_world(monkeypatch):
+def _reuse_world(monkeypatch, digests):
+    """``digests`` maps a table tuple to its current digest; tests mutate it to simulate writes."""
     scripts = []
     monkeypatch.setattr(rebuild_database, "run_script", lambda _server, name, *args: scripts.append((name, args[0])))
+    monkeypatch.setattr(rebuild_database, "_fingerprint", lambda _cur, tables: digests[tuple(tables)])
     monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
     monkeypatch.setattr(rebuild_database, "_QUIZ_PLAN_CACHE", {})
     monkeypatch.delenv("AG_QUIZ_BATCH_SIZE", raising=False)
     return scripts
 
 
+TARGET = rebuild_database.QUIZ_TARGET_TABLES
+SOURCE = rebuild_database.QUIZ_SOURCE_TABLES
+COUNTS = (66390, 5223792, 1, 30)
+
+
 def test_full_quiz_verification_runs_once_while_the_quiz_tables_are_unchanged(monkeypatch, capsys):
-    scripts = _reuse_world(monkeypatch)
-    cur = _FingerprintCursor({"target": (66390, 11, 66390, 5223792, 22, 5223792)})
-    counts = (66390, 5223792, 1, 30)
-    assert rebuild_database.verify_quiz_target("sql", cur, counts) == "verified"
-    assert rebuild_database.verify_quiz_target("sql", cur, counts) == "reused"
-    assert rebuild_database.verify_quiz_target("sql", cur, counts) == "reused"
+    scripts = _reuse_world(monkeypatch, {TARGET: "d1"})
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "verified"
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "reused"
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "reused"
     assert scripts == [("migrate_quiz_answers.py", "--verify-only")]
     assert "QUIZ_VERIFY_REUSED" in capsys.readouterr().out
 
 
 def test_any_quiz_table_change_forces_a_new_full_verification(monkeypatch):
-    scripts = _reuse_world(monkeypatch)
-    cur = _FingerprintCursor({"target": (66390, 11, 66390, 5223792, 22, 5223792)})
-    counts = (66390, 5223792, 1, 30)
-    rebuild_database.verify_quiz_target("sql", cur, counts)
-    cur.values["target"] = (66390, 11, 66390, 5223792, 23, 5223792)  # one answer changed
-    assert rebuild_database.verify_quiz_target("sql", cur, counts) == "verified"
-    assert rebuild_database.verify_quiz_target("sql", cur, (66390, 5223791, 1, 30)) == "verified"
+    digests = {TARGET: "d1"}
+    scripts = _reuse_world(monkeypatch, digests)
+    rebuild_database.verify_quiz_target("sql", object(), COUNTS)
+    digests[TARGET] = "d2"  # one answer changed
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "verified"
+    assert rebuild_database.verify_quiz_target("sql", object(), (66390, 5223791, 1, 30)) == "verified"
     assert len(scripts) == 3
 
 
+def test_an_undigestable_table_is_never_reused(monkeypatch):
+    scripts = _reuse_world(monkeypatch, {TARGET: None})
+    for _ in range(2):
+        assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "verified"
+    assert len(scripts) == 2
+
+
 def test_a_table_changing_during_verification_is_never_cached(monkeypatch):
-    scripts = []
-    monkeypatch.setattr(rebuild_database, "_QUIZ_VERIFIED", {})
-    cur = _FingerprintCursor({"target": (1, 1, 1, 1, 1, 1)})
+    digests = {TARGET: "d1"}
+    _reuse_world(monkeypatch, digests)
 
     def script(_server, name, *args):
-        scripts.append(name)
-        cur.values["target"] = (1, 1, 1, 1, 2, 1)
+        digests[TARGET] = "changed-meanwhile"
 
     monkeypatch.setattr(rebuild_database, "run_script", script)
-    rebuild_database.verify_quiz_target("sql", cur, (1, 1, 0, 0))
-    assert rebuild_database.verify_quiz_target("sql", cur, (1, 1, 0, 0)) == "verified"
+    rebuild_database.verify_quiz_target("sql", object(), COUNTS)
+    assert rebuild_database.verify_quiz_target("sql", object(), COUNTS) == "verified"
 
 
 def test_quiz_plan_source_scan_is_reused_only_for_an_unchanged_legacy_table(monkeypatch, capsys):
-    _reuse_world(monkeypatch)
+    digests = {SOURCE: "s1"}
+    _reuse_world(monkeypatch, digests)
     scans = []
     monkeypatch.setattr(rebuild_database, "_quiz_plan_scan", lambda _cur: scans.append(1) or (5, 9, 1, 0))
-    cur = _FingerprintCursor({"source": (6, 123)})
-    assert rebuild_database.quiz_plan(cur) == (5, 9, 1, 0)
-    assert rebuild_database.quiz_plan(cur) == (5, 9, 1, 0)
-    cur.values["source"] = (6, 124)
-    rebuild_database.quiz_plan(cur)
-    assert len(scans) == 2
+    assert rebuild_database.quiz_plan(object()) == (5, 9, 1, 0)
+    assert rebuild_database.quiz_plan(object()) == (5, 9, 1, 0)
+    digests[SOURCE] = "s2"
+    rebuild_database.quiz_plan(object())
+    digests[SOURCE] = None
+    rebuild_database.quiz_plan(object())
+    rebuild_database.quiz_plan(object())
+    assert len(scans) == 4
     assert "QUIZ_PLAN_REUSED" in capsys.readouterr().out
 
 
+class _DigestCursor:
+    """Returns (chunk, count, sha256) rows and then the table's total row count."""
+
+    def __init__(self, tables):
+        self.tables, self.sql, self.pending = tables, [], None
+
+    def execute(self, sql):
+        self.sql.append(sql)
+        table = next(name for name in self.tables if f"FROM dbo.{name};" in sql)
+        self.pending = self.tables[table]
+        return self
+
+    def fetchall(self):
+        return self.pending["chunks"]
+
+    def nextset(self):
+        return True
+
+    def fetchone(self):
+        return (self.pending["total"],)
+
+
+def _digest(chunks, total=None):
+    rows = [(index, count, bytes([value]) * 32) for index, (count, value) in enumerate(chunks)]
+    total = sum(count for count, _ in chunks) if total is None else total
+    tables = {name: {"chunks": rows, "total": total} for name in TARGET}
+    return rebuild_database._fingerprint(_DigestCursor(tables), TARGET)
+
+
+def test_quiz_digest_changes_with_any_range_hash_or_count():
+    base = _digest([(5000, 1), (5000, 2)])
+    assert base == _digest([(5000, 1), (5000, 2)])
+    assert len(base) == 64
+    assert base != _digest([(5000, 1), (5000, 3)])  # one row in range 1 changed
+    assert base != _digest([(5000, 1), (4999, 2)])
+    assert base != _digest([(5000, 2), (5000, 1)])
+
+
+def test_quiz_digest_refuses_rows_it_cannot_cover():
+    assert _digest([(5000, 1)], total=5001) is None  # e.g. NULL or negative keys outside every range
+    tables = {name: {"chunks": [(None, 1, b"x" * 32)], "total": 1} for name in TARGET}
+    assert rebuild_database._fingerprint(_DigestCursor(tables), TARGET) is None
+
+
+@pytest.mark.parametrize("table", ["quiz_answer", "quiz_attempt", "quiz_question_answer"])
+def test_quiz_digest_sql_hashes_every_column_with_sha256(table):
+    sql = rebuild_database.quiz_digest_sql(table)
+    assert "CHECKSUM" not in sql.upper()
+    assert sql.count("HASHBYTES('SHA2_256'") >= 2
+    for column in rebuild_database._QUIZ_DIGEST_TABLES[table][2]:
+        assert f"t.{column}" in sql
+    assert "ORDER BY 1" in sql and "FOR XML PATH('')" in sql
+
+
 def test_backfill_has_no_separate_dry_run_and_verifies_once(monkeypatch):
-    scripts = _reuse_world(monkeypatch)
-
-    class Cur(_FingerprintCursor):
-        def execute(self, sql):
-            self.sql = sql
-            return self
-
-        def fetchone(self):
-            if "COUNT_BIG(*) FROM dbo.quiz_attempt" in self.sql and "quiz_question_answer" not in self.sql:
-                return (0,)
-            if self.sql.strip() == "SELECT COUNT_BIG(*) FROM dbo.quiz_question_answer":
-                return (0,)
-            return (1, 1, 1, 1, 1, 1)
-
-    monkeypatch.setattr(rebuild_database, "scalar", lambda cur, sql: cur.execute(sql).fetchone()[0])
-    assert rebuild_database.run_quiz_backfill("sql", Cur({}), (10, 20, 1, 0)) == "backfilled_or_resumed"
+    scripts = _reuse_world(monkeypatch, {TARGET: "d1"})
+    monkeypatch.setattr(rebuild_database, "scalar", lambda _cur, _sql: 0)  # empty destination
+    assert rebuild_database.run_quiz_backfill("sql", object(), (10, 20, 1, 0)) == "backfilled_or_resumed"
     assert scripts == [("migrate_quiz_answers.py", "--apply"), ("migrate_quiz_answers.py", "--verify-only")]
 
 

@@ -191,34 +191,120 @@ def approved_duplicates(parents, packages):
     return "reviewed"
 
 
-# Server-side fingerprints of the quiz tables. Nothing in one migration run writes the
-# legacy quiz_answer table after reconciliation, and nothing writes the migrated quiz tables
-# after the backfill, so an unchanged fingerprint lets this process reuse a result it has
-# already proven instead of re-reading 5 million answers. A new process always starts empty.
-QUIZ_SOURCE_FINGERPRINT_SQL = """
-SELECT COUNT_BIG(*), CHECKSUM_AGG(h), SUM(CAST(h AS bigint))
-FROM (SELECT CHECKSUM(user_id, quiz_id, quiz_kind, state, ins_id, con_id, created_time, edited_time,
-                      HASHBYTES('SHA2_256', CAST(answers AS nvarchar(max)))) AS h
-      FROM dbo.quiz_answer) q
-"""
-QUIZ_TARGET_FINGERPRINT_SQL = """
-SELECT a.n, a.x, a.s, a.m, q.n, q.x, q.s, q.m
-FROM (SELECT COUNT_BIG(*) AS n, CHECKSUM_AGG(h) AS x, SUM(CAST(h AS bigint)) AS s, MAX(id) AS m
-      FROM (SELECT id, CHECKSUM(id, user_id, quiz_kind, quiz_id, definition_version, scoring_version, state,
-                                remain_time, owner_user_id, consultant_user_id, created_time, edited_time) AS h
-            FROM dbo.quiz_attempt) t) a
-CROSS JOIN
-     (SELECT COUNT_BIG(*) AS n, CHECKSUM_AGG(h) AS x, SUM(CAST(h AS bigint)) AS s, MAX(id) AS m
-      FROM (SELECT id, CHECKSUM(id, attempt_id, user_id, quiz_kind, quiz_id, question_id,
-                                HASHBYTES('SHA2_256', answer_value), created_time, edited_time) AS h
-            FROM dbo.quiz_question_answer) t) q
-"""
+# Collision-resistant digests of the quiz tables. A full answer-level verification is reused
+# only inside the same process and only while the SHA-256 digest of every row of the tables it
+# verified is unchanged, so any change to a quiz row (or an added or removed row) forces a
+# new full verification. A new process always starts with nothing to reuse.
+#
+# Each row is encoded unambiguously ('|'-separated: integers as digits, datetimes as ISO 8601,
+# every other value as the SHA-256 of its text, NULL as 'N') and hashed with SHA-256. Rows are
+# grouped into key ranges; SQL Server returns the SHA-256 of each range's sorted row hashes,
+# and Python hashes the range hashes together. Only ~1,000 short rows cross the network.
+_QUIZ_DIGEST_TABLES = {
+    "quiz_answer": (
+        "user_id",
+        1000,
+        {
+            "user_id": "int",
+            "quiz_id": "int",
+            "quiz_kind": "text",
+            "answers": "text",
+            "state": "text",
+            "ins_id": "text",
+            "con_id": "text",
+            "created_time": "text",
+            "edited_time": "text",
+        },
+    ),
+    "quiz_attempt": (
+        "id",
+        5000,
+        {
+            "id": "int",
+            "user_id": "int",
+            "quiz_kind": "text",
+            "quiz_id": "int",
+            "definition_version": "text",
+            "scoring_version": "text",
+            "state": "int",
+            "remain_time": "int",
+            "owner_user_id": "int",
+            "consultant_user_id": "int",
+            "created_time": "datetime",
+            "edited_time": "datetime",
+        },
+    ),
+    "quiz_question_answer": (
+        "id",
+        5000,
+        {
+            "id": "int",
+            "attempt_id": "int",
+            "user_id": "int",
+            "quiz_kind": "text",
+            "quiz_id": "int",
+            "question_id": "int",
+            "answer_value": "text",
+            "created_time": "datetime",
+            "edited_time": "datetime",
+        },
+    ),
+}
+QUIZ_SOURCE_TABLES = ("quiz_answer",)
+QUIZ_TARGET_TABLES = ("quiz_attempt", "quiz_question_answer")
 _QUIZ_PLAN_CACHE: dict = {}
 _QUIZ_VERIFIED: dict = {}
 
 
-def _fingerprint(cur, sql):
-    return tuple(None if value is None else int(value) for value in cur.execute(sql).fetchone())
+def _digest_token(column, kind):
+    if kind == "int":
+        value = f"CONVERT(varchar(20), t.{column})"
+    elif kind == "datetime":
+        value = f"CONVERT(varchar(30), t.{column}, 126)"
+    else:
+        # Style 126 keeps full datetime precision; it is ignored for text and integers.
+        value = f"CONVERT(varchar(64), HASHBYTES('SHA2_256', CONVERT(nvarchar(max), t.{column}, 126)), 2)"
+    return f"ISNULL({value}, 'N')"
+
+
+def quiz_digest_sql(table):
+    key, width, columns = _QUIZ_DIGEST_TABLES[table]
+    row = ", '|', ".join(_digest_token(column, kind) for column, kind in columns.items())
+    row_hash = f"CONVERT(varchar(64), HASHBYTES('SHA2_256', CONCAT({row})), 2)"
+    return f"""
+SELECT r.chunk,
+       (SELECT COUNT_BIG(*) FROM dbo.{table} t WHERE t.{key} >= r.chunk * {width} AND t.{key} < (r.chunk + 1) * {width}),
+       HASHBYTES('SHA2_256', (
+           SELECT {row_hash} AS [text()]
+           FROM dbo.{table} t
+           WHERE t.{key} >= r.chunk * {width} AND t.{key} < (r.chunk + 1) * {width}
+           ORDER BY 1
+           FOR XML PATH(''), TYPE).value('.', 'varchar(max)'))
+FROM (SELECT DISTINCT {key} / {width} AS chunk FROM dbo.{table}) r
+ORDER BY r.chunk;
+SELECT COUNT_BIG(*) FROM dbo.{table};
+"""
+
+
+def _fingerprint(cur, tables):
+    """SHA-256 over every row of ``tables``; None when it cannot cover every row (never reused)."""
+    digest = hashlib.sha256()
+    for table in tables:
+        cur.execute(quiz_digest_sql(table))
+        chunks = cur.fetchall()
+        cur.nextset()
+        total = int(cur.fetchone()[0])
+        if (
+            any(chunk is None for chunk, _count, _hash in chunks)
+            or sum(int(count) for _c, count, _h in chunks) != total
+        ):
+            return None  # e.g. a NULL key: those rows would not be covered
+        digest.update(f"{table}:{total}\n".encode())
+        for chunk, count, value in chunks:
+            if value is None:
+                return None
+            digest.update(f"{int(chunk)}:{int(count)}:{bytes(value).hex()}\n".encode())
+    return digest.hexdigest()
 
 
 @contextmanager
@@ -233,8 +319,8 @@ def stage_timer(label, **counts):
 
 def quiz_plan(cur):
     """Source quiz inventory; reused within this process while dbo.quiz_answer is unchanged."""
-    fingerprint = _fingerprint(cur, QUIZ_SOURCE_FINGERPRINT_SQL)
-    cached = _QUIZ_PLAN_CACHE.get(fingerprint)
+    fingerprint = _fingerprint(cur, QUIZ_SOURCE_TABLES)
+    cached = _QUIZ_PLAN_CACHE.get(fingerprint) if fingerprint is not None else None
     if cached is not None:
         attempts, answers, skipped, duplicates = cached
         print(
@@ -245,7 +331,7 @@ def quiz_plan(cur):
         return cached
     with stage_timer("quiz_plan_full_source_scan"):
         counts = _quiz_plan_scan(cur)
-    if _fingerprint(cur, QUIZ_SOURCE_FINGERPRINT_SQL) == fingerprint:
+    if fingerprint is not None and _fingerprint(cur, QUIZ_SOURCE_TABLES) == fingerprint:
         _QUIZ_PLAN_CACHE[fingerprint] = counts
     return counts
 
@@ -253,17 +339,18 @@ def quiz_plan(cur):
 def verify_quiz_target(server, cur, counts):
     """Answer-level verification, run once per process while the migrated quiz tables are unchanged."""
     key = tuple(counts)
-    before = _fingerprint(cur, QUIZ_TARGET_FINGERPRINT_SQL)
-    if _QUIZ_VERIFIED.get(key) == before:
+    before = _fingerprint(cur, QUIZ_TARGET_TABLES)
+    if before is not None and _QUIZ_VERIFIED.get(key) == before:
         print(
-            f"QUIZ_VERIFY_REUSED attempts={counts[0]} answers={counts[1]}; quiz tables unchanged since this run's "
-            "full answer-level verification",
+            f"QUIZ_VERIFY_REUSED attempts={counts[0]} answers={counts[1]}; SHA-256 of every quiz row unchanged "
+            "since this run's full answer-level verification",
             flush=True,
         )
         return "reused"
     with stage_timer("quiz_full_verification", attempts=counts[0], answers=counts[1]):
         run_script(server, "migrate_quiz_answers.py", "--verify-only", *options(counts), *batch_options())
-    if _fingerprint(cur, QUIZ_TARGET_FINGERPRINT_SQL) == before:
+    # The child read the tables between the two digests; equal digests bind its pass to them.
+    if before is not None and _fingerprint(cur, QUIZ_TARGET_TABLES) == before:
         _QUIZ_VERIFIED[key] = before
     return "verified"
 

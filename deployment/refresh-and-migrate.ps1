@@ -9,6 +9,7 @@ param(
     [switch]$DiagnoseBackupHeader,
     [switch]$DiagnoseConversion,
     [switch]$RestoreSourceSnapshot,
+    [switch]$RemoveSourceSnapshot,
     [ValidateSet('AGB2B', 'AGB2B_SOURCE_SNAPSHOT')]
     [string]$ConversionSource = 'AGB2B',
     [string]$BackupFile = '',
@@ -861,6 +862,37 @@ function Invoke-ConversionDiagnosis() {
     return 0
 }
 
+function Test-SourceSnapshotProof($Connection, $State) {
+    # True only when AGB2B_SOURCE_SNAPSHOT is READ_ONLY and its latest restore came from the
+    # saved run's verified AGB2B backup set.
+    $proof = Invoke-Reader $Connection ("SELECT TOP (1) CONVERT(nvarchar(64),bs.backup_set_uuid) AS guid, bs.database_name, d.is_read_only FROM msdb.dbo.restorehistory rh JOIN msdb.dbo.backupset bs ON bs.backup_set_id=rh.backup_set_id JOIN sys.databases d ON d.name=rh.destination_database_name WHERE rh.destination_database_name=" + (Quote-SqlLiteral $SnapshotDatabase) + ' ORDER BY rh.restore_history_id DESC')
+    if ($proof.Rows.Count -ne 1) { return $false }
+    $row = $proof.Rows[0]
+    return (([string]$row['guid']).Trim([char[]]'{}') -ieq ([string]$State.backup_set_guid).Trim([char[]]'{}') -and [string]$row['database_name'] -ceq $SourceDatabase -and [bool]$row['is_read_only'])
+}
+
+function Remove-SourceSnapshot() {
+    # Owner-run cleanup of the temporary snapshot. Drops only AGB2B_SOURCE_SNAPSHOT, only when
+    # it is READ_ONLY and proven to be the saved run's snapshot, and never between the
+    # conversion apply and the end of the run (its verification still reads it).
+    Read-LocalEnvironment $EnvironmentFile
+    $policy = Read-JsonPrivate $PrivatePolicy
+    if (-not (Test-Path $StateFile -PathType Leaf)) { throw 'No durable refresh state: the snapshot cannot be proven to belong to a run.' }
+    Assert-PrivateAcl $StateFile
+    $state = Get-Content $StateFile -Raw | ConvertFrom-Json; Assert-StateSchema $state
+    if ((Test-Checkpoint $state 'conversion_applied') -and $state.stage -ne 'complete') { throw 'The applied conversion is not verified yet; finish the run with -Mode Resume before removing the snapshot.' }
+    $sql = Open-Sql 'master'
+    try {
+        if ((Get-ServerIdentity $sql) -cne [string]$policy.expected_server_name) { throw 'Connected SQL Server identity differs from the policy.' }
+        if ($null -eq (Get-DatabaseIdentity $sql $SnapshotDatabase -AllowMissing)) { Write-Host 'SOURCE_SNAPSHOT_ABSENT'; return 0 }
+        if (-not (Test-SourceSnapshotProof $sql $state)) { throw 'AGB2B_SOURCE_SNAPSHOT is not the read-only snapshot of the saved run; it is left alone.' }
+        Invoke-NonQuery $sql ('ALTER DATABASE ' + (Quote-SqlIdentifier $SnapshotDatabase) + ' SET SINGLE_USER WITH ROLLBACK IMMEDIATE;')
+        Invoke-NonQuery $sql ('DROP DATABASE ' + (Quote-SqlIdentifier $SnapshotDatabase) + ';')
+        Write-Host ('SOURCE_SNAPSHOT_REMOVED database=' + $SnapshotDatabase)
+        return 0
+    } finally { $sql.Dispose() }
+}
+
 function Invoke-SourceSnapshotRestore() {
     # Owner-approved. Restores this run's own verified AGB2B backup as a new READ_ONLY
     # AGB2B_SOURCE_SNAPSHOT. AGB2B and AGB2B_COPY are not touched; an existing snapshot
@@ -896,8 +928,7 @@ function Invoke-SourceSnapshotRestore() {
         Write-Host 'STAGE_START source_snapshot_restore'
         Invoke-NonQuery $sql ('RESTORE DATABASE ' + (Quote-SqlIdentifier $SnapshotDatabase) + ' FROM DISK=' + (Quote-SqlLiteral $path) + ' WITH CHECKSUM, RECOVERY, ' + ($moves -join ', ') + ';')
         Invoke-NonQuery $sql ('ALTER DATABASE ' + (Quote-SqlIdentifier $SnapshotDatabase) + ' SET READ_ONLY WITH ROLLBACK IMMEDIATE;')
-        $proof = Invoke-Reader $sql ("SELECT TOP (1) CONVERT(nvarchar(64),bs.backup_set_uuid) AS guid, d.is_read_only FROM msdb.dbo.restorehistory rh JOIN msdb.dbo.backupset bs ON bs.backup_set_id=rh.backup_set_id JOIN sys.databases d ON d.name=rh.destination_database_name WHERE rh.destination_database_name=" + (Quote-SqlLiteral $SnapshotDatabase) + ' ORDER BY rh.restore_history_id DESC')
-        if ($proof.Rows.Count -ne 1 -or ([string]$proof.Rows[0]['guid']).Trim([char[]]'{}') -ine ([string]$state.backup_set_guid).Trim([char[]]'{}') -or -not [bool]$proof.Rows[0]['is_read_only']) { throw 'The snapshot restore could not be proven read-only and from the saved backup.' }
+        if (-not (Test-SourceSnapshotProof $sql $state)) { throw 'The snapshot restore could not be proven read-only and from the saved backup.' }
         Write-Host ('SOURCE_SNAPSHOT_READY database=' + $SnapshotDatabase + ' backup_set_guid=' + $state.backup_set_guid + ' read_only=1')
         return 0
     } finally { $sql.Dispose() }
@@ -1031,6 +1062,7 @@ function Invoke-RefreshWorkflow() {
         $sql=Open-Sql 'master';if ((Get-ServerIdentity $sql) -cne [string]$policy.expected_server_name) { throw 'Connected SQL Server identity differs from expected SERVERPROPERTY name.' }
         $source=Get-DatabaseIdentity $sql 'AGB2B';if ($null -eq $source) { throw 'Protected source AGB2B is unavailable.' }
         $dest=Get-DatabaseIdentity $sql 'AGB2B_COPY' -AllowMissing;Assert-SqlPermissions $sql
+        if ($Mode -eq 'Refresh' -and $null -ne (Get-DatabaseIdentity $sql $SnapshotDatabase -AllowMissing)) { throw 'AGB2B_SOURCE_SNAPSHOT belongs to the previous run; remove it with -RemoveSourceSnapshot before a new Refresh.' }
         Assert-NoProductionCutover
         if ($Mode -eq 'Resume') {
             if (-not (Test-Path $StateFile -PathType Leaf)) { throw 'No durable state; use -Mode Refresh.' };Assert-PrivateAcl $StateFile;$state=Get-Content $StateFile -Raw|ConvertFrom-Json;Assert-StateSchema $state
@@ -1089,6 +1121,7 @@ function Invoke-RefreshWorkflow() {
 if (-not $TestMode) {
     try { if ($PrintResolvedPaths) { Write-Host ('SCRIPT_DIRECTORY ' + $ScriptDirectory);Write-Host ('REPOSITORY_ROOT ' + $RepositoryRoot);Write-Host ('ENVIRONMENT_FILE ' + $EnvironmentFile);exit 0 }
           if ($DiagnoseConversion) { if ($Mode -or $InitializePolicy -or $LockAfterCutover -or $RestoreSourceSnapshot) { throw '-DiagnoseConversion runs alone.' };exit (Invoke-ConversionDiagnosis) }
+          if ($RemoveSourceSnapshot) { if ($Mode -or $InitializePolicy -or $LockAfterCutover -or $RestoreSourceSnapshot) { throw '-RemoveSourceSnapshot runs alone.' };exit (Remove-SourceSnapshot) }
           if ($RestoreSourceSnapshot) { if ($Mode -or $InitializePolicy -or $LockAfterCutover) { throw '-RestoreSourceSnapshot runs alone.' };exit (Invoke-SourceSnapshotRestore) }
           if ($ConversionSource -ne $SourceDatabase -and $Mode -ne 'Resume') { throw '-ConversionSource AGB2B_SOURCE_SNAPSHOT is only for -Mode Resume of the same run.' }
           if ($DiagnoseBackupHeader) { if ($Mode -or $InitializePolicy -or $LockAfterCutover) { throw '-DiagnoseBackupHeader runs alone.' };exit (Invoke-BackupHeaderDiagnosis) }

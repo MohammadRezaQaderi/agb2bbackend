@@ -145,9 +145,17 @@ A run that stopped at the conversion preflight keeps its migrated COPY (checkpoi
 
 Resume re-verifies the saved source backup and the COPY restore generation. It does not restore, migrate, reconcile, grant or backfill quiz data again, and it never regenerates reports. It reruns the idempotent NAMA schema step and then continues from the conversion preflight. The conversion accepts the snapshot only when it is READ_ONLY and msdb shows that both it and AGB2B_COPY were restored from the run's verified AGB2B backup set. The source used by the preflight is part of the plan hash, so it cannot change between the preflight and the apply. Production changes made after the backup are not in the COPY, so the real cutover still needs a fresh backup with the production writers stopped.
 
+The snapshot is temporary. Remove it once the run is complete (or if you abandon the snapshot before the conversion is applied):
+
+```bat
+deployment\refresh-and-migrate.cmd -RemoveSourceSnapshot
+```
+
+It drops only `AGB2B_SOURCE_SNAPSHOT`, and only when the database is READ_ONLY and msdb proves it was restored from the saved run's verified AGB2B backup set. Any other database of that name is left alone. It refuses while an applied conversion is still unverified, because the verification reads the snapshot; finish the run with `-Mode Resume` first. It does nothing if the snapshot is absent. A new `Refresh` refuses to start while the snapshot exists, so it cannot outlive its run.
+
 ### Migration timing
 
-Every child stage prints `STAGE_PASS child=<name> seconds=<n>`. The quiz stages print `STAGE_TIME <stage> seconds=<n> answers=<n> answers_per_s=<n>`. The full answer-level quiz verification runs once per run. Later checks in the same process reuse it only while a server-side fingerprint of both quiz tables is unchanged (`QUIZ_VERIFY_REUSED`). The legacy quiz scan is reused the same way (`QUIZ_PLAN_REUSED`). `--apply` performs all `--dry-run` checks before writing, so the separate dry-run pass is gone. `AG_QUIZ_BATCH_SIZE` (1–500, default 500) sets the number of attempts per backfill and verification statement.
+Every child stage prints `STAGE_PASS child=<name> seconds=<n>`. The quiz stages print `STAGE_TIME <stage> seconds=<n> answers=<n> answers_per_s=<n>`. The full answer-level quiz verification runs once per run. Later checks in the same process reuse it only while a SHA-256 digest of every row of both quiz tables is unchanged (`QUIZ_VERIFY_REUSED`). SQL Server hashes each row's full contents, then each key range of row hashes, and Python combines the range hashes, so any changed, added or removed row forces a new full verification. The digest is taken before and after the verification, and a result is kept only if both match. A table the digest cannot fully cover is never reused. The legacy quiz scan is reused the same way (`QUIZ_PLAN_REUSED`). `--apply` performs all `--dry-run` checks before writing, so the separate dry-run pass is gone. `AG_QUIZ_BATCH_SIZE` (1–500, default 500) sets the number of attempts per backfill and verification statement.
 
 ## Production cutover lock
 

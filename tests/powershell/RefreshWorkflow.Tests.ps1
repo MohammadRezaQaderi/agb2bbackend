@@ -99,6 +99,7 @@ function New-TestEnvironment([string]$Mode = 'Refresh') {
     $script:ConversionSource = 'AGB2B'
     $script:ConversionArgs = ''
     $script:SnapshotExists = $false
+    $script:SnapshotProofGuid = '{backup-guid}'
     $script:WorkerStates = @{}
     $env:AG_NAMA_ENABLED = $null
     $script:CutoverLockFile = Join-Path $state 'production-cutover.lock'
@@ -208,8 +209,8 @@ function Invoke-Reader($Connection, [string]$Sql) {
         return ,$table
     }
     if ($Sql -match 'd.is_read_only FROM msdb') {
-        $table=New-Object System.Data.DataTable;[void]$table.Columns.Add('guid',[string]);[void]$table.Columns.Add('is_read_only',[bool])
-        $row=$table.NewRow();$row['guid']='{backup-guid}';$row['is_read_only']=$true;$table.Rows.Add($row);return ,$table
+        $table=New-Object System.Data.DataTable;[void]$table.Columns.Add('guid',[string]);[void]$table.Columns.Add('database_name',[string]);[void]$table.Columns.Add('is_read_only',[bool])
+        $row=$table.NewRow();$row['guid']=$script:SnapshotProofGuid;$row['database_name']='AGB2B';$row['is_read_only']=$true;$table.Rows.Add($row);return ,$table
     }
     if ($Sql -match 'snapshot_isolation_state') {
         $table=New-Object System.Data.DataTable;[void]$table.Columns.Add('snapshot_isolation_state',[int])
@@ -426,6 +427,40 @@ Invoke-TestCase 'The source snapshot is restored new and read-only, and never re
     Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied'))
     $failed=$false;try { [void](Invoke-SourceSnapshotRestore) } catch { $failed=($_.Exception.Message -match 'already applied') }
     Assert-True $failed 'The source cannot change after the conversion is applied'
+}
+Invoke-TestCase 'The temporary snapshot is removed only when it is proven to be the run''s read-only snapshot' {
+    New-TestEnvironment 'Resume'
+    Save-State (New-StateAt 'complete' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied','conversion_verified','reports_verified','completion_gates'))
+    $script:SnapshotExists=$true
+    Assert-Equal (Remove-SourceSnapshot) 0 'Removal should succeed'
+    $drops=@($script:SqlLog | Where-Object { $_ -match 'DROP DATABASE' })
+    Assert-Equal $drops.Count 1 'Exactly one drop'
+    Assert-Equal $drops[0] 'DROP DATABASE [AGB2B_SOURCE_SNAPSHOT];' 'Only the snapshot is dropped'
+    Assert-True (@($script:SqlLog | Where-Object { $_ -match '\[AGB2B\]|\[AGB2B_COPY\]|RESTORE|BACKUP' }).Count -eq 0) 'AGB2B and AGB2B_COPY are untouched'
+
+    New-TestEnvironment 'Resume'
+    Save-State (New-StateAt 'complete' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied','conversion_verified','reports_verified','completion_gates'))
+    $script:SnapshotExists=$true;$script:SnapshotProofGuid='{another-backup}'
+    $failed=$false;try { [void](Remove-SourceSnapshot) } catch { $failed=($_.Exception.Message -match 'left alone') }
+    Assert-True $failed 'A snapshot from another backup is left alone'
+    Assert-Equal @($script:SqlLog | Where-Object { $_ -match 'DROP' }).Count 0 'Nothing dropped'
+
+    New-TestEnvironment 'Resume'
+    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied'))
+    $script:SnapshotExists=$true
+    $failed=$false;try { [void](Remove-SourceSnapshot) } catch { $failed=($_.Exception.Message -match 'not verified yet') }
+    Assert-True $failed 'Not removed while the applied conversion still needs it'
+
+    New-TestEnvironment 'Resume'
+    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema'))
+    Assert-Equal (Remove-SourceSnapshot) 0 'An absent snapshot is a no-op'
+    Assert-Equal @($script:SqlLog | Where-Object { $_ -match 'DROP' }).Count 0 'Nothing dropped when absent'
+}
+Invoke-TestCase 'A new Refresh refuses while the previous run''s snapshot exists' {
+    New-TestEnvironment
+    $script:SnapshotExists=$true
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Refresh must stop'
+    foreach ($e in @('pm2-stop','source-backup','restore')) { Assert-True ($script:Events -notcontains $e) "Must not reach $e" }
 }
 Invoke-TestCase 'Resume after a failed conversion verification continues the same generation without re-applying' {
     New-TestEnvironment
