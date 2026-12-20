@@ -17,6 +17,10 @@ $script:Pm2StatePath = $null
 $script:InterruptAfterDelete = $false
 $script:CopyMissing = $false
 $script:WorkerStates = @{}
+$script:AtServerName = 'AFRANET-1HD5S7I'
+$script:HeaderCreationDate = [datetime]'2026-12-09'
+$script:SourceGuid = [guid]'11111111-1111-1111-1111-111111111111'
+$script:CopyGuid = [guid]'22222222-2222-2222-2222-222222222222'
 
 function Initialize-TestFiles() {
     $repo = Join-Path $script:Root 'repo'
@@ -88,6 +92,8 @@ function New-TestEnvironment([string]$Mode = 'Refresh') {
     $script:CopyMissing = $false
     $script:StartApplications = $false
     $script:BackupExistingCopy = $false
+    $script:AtServerName = 'AFRANET-1HD5S7I'
+    $script:HeaderCreationDate = [datetime]'2026-12-09'
     $script:ChildFlags = New-Object 'System.Collections.Generic.List[string]'
     $script:WorkerStates = @{}
     $env:AG_NAMA_ENABLED = $null
@@ -117,7 +123,7 @@ function Get-DatabaseIdentity($Connection, [string]$Database, [switch]$AllowMiss
     if ($Database -eq 'AGB2B_COPY' -and $script:CopyMissing -and -not ($script:Events -contains 'restore')) {
         if ($AllowMissing) { return $null }; throw 'Database identity/state validation failed for AGB2B_COPY.'
     }
-    return @{database_name=$Database;database_guid=if ($Database -eq 'AGB2B') {'source-guid'} else {'copy-guid'};create_date='2026-12-09';state_desc='ONLINE'}
+    return @{database_name=$Database;database_guid=if ($Database -eq 'AGB2B') {$script:SourceGuid} else {$script:CopyGuid};create_date=[datetime]'2026-12-09 00:00:00.570';state_desc='ONLINE'}
 }
 function Assert-SqlPermissions($Connection) { Add-Event 'sql-permissions' }
 function Assert-TargetedPm2Processes([string]$Python, [string]$Root) { Add-Event 'pm2-identity' }
@@ -145,6 +151,11 @@ function Invoke-NonQuery($Connection, [string]$Sql) {
     if ($Sql -match '^RESTORE DATABASE') { Add-Event 'restore' }
 }
 function Invoke-Reader($Connection, [string]$Sql) {
+    if ($Sql -match '@@SERVERNAME') {
+        $table=New-Object System.Data.DataTable
+        foreach ($c in @('server_name','at_servername','machine_name')) { [void]$table.Columns.Add($c,[string]) }
+        $row=$table.NewRow();$row['server_name']='AFRANET-1HD5S7I';$row['at_servername']=$script:AtServerName;$row['machine_name']='AFRANET-1HD5S7I';$table.Rows.Add($row);return ,$table
+    }
     if ($Sql -match 'sys.master_files WHERE database_id=DB_ID') {
         $table=New-Object System.Data.DataTable;[void]$table.Columns.Add('physical_name',[string])
         $row=$table.NewRow();$row['physical_name']=Join-Path $script:Root 'source.mdf';$table.Rows.Add($row);return ,$table
@@ -176,10 +187,11 @@ function Invoke-Reader($Connection, [string]$Sql) {
         $table=New-Object System.Data.DataTable
         [void]$table.Columns.Add('DatabaseName',[string]);[void]$table.Columns.Add('BackupType',[int])
         [void]$table.Columns.Add('BackupSetGUID',[string]);[void]$table.Columns.Add('ServerName',[string])
-        [void]$table.Columns.Add('IsCopyOnly',[bool]);[void]$table.Columns.Add('HasBackupChecksums',[bool]);[void]$table.Columns.Add('DatabaseCreationDate',[datetime])
+        [void]$table.Columns.Add('IsCopyOnly',[bool]);[void]$table.Columns.Add('HasBackupChecksums',[bool]);[void]$table.Columns.Add('DatabaseCreationDate',[datetime]);[void]$table.Columns.Add('BindingID',[guid])
         $isCopy=($Sql -match 'AGB2B_COPY_(ROLLBACK|PRE_NAMA)_')
         $row=$table.NewRow();$row['DatabaseName']=if ($isCopy) {'AGB2B_COPY'} else {'AGB2B'};$row['BackupType']=1;$row['BackupSetGUID']=if ($isCopy) {'copy-backup-guid'} else {'backup-guid'}
-        $row['ServerName']='AFRANET-1HD5S7I';$row['IsCopyOnly']=$true;$row['HasBackupChecksums']=$true;$row['DatabaseCreationDate']=[datetime]'2026-12-09';$table.Rows.Add($row)
+        $row['ServerName']=$script:AtServerName;$row['IsCopyOnly']=$true;$row['HasBackupChecksums']=$true;$row['DatabaseCreationDate']=$script:HeaderCreationDate
+        $row['BindingID']=if ($isCopy) {$script:CopyGuid} else {$script:SourceGuid};$table.Rows.Add($row)
         return ,$table
     }
     if ($Sql -match 'snapshot_isolation_state') {
@@ -238,13 +250,13 @@ function Save-State($State) {
 function New-StateAt([string]$Stage, [string[]]$Checkpoints = @()) {
     $state=New-RefreshState 'Refresh' $script:Policy $script:Policy.account_policy_path
     $state.backup_path=Join-Path $script:Root 'verified-source.bak';[IO.File]::WriteAllText($state.backup_path,'synthetic')
-    $state.backup_set_guid='backup-guid';$state.source_database_guid='source-guid';$state.restore_history_baseline_id=[long]4
+    $state.backup_set_guid='backup-guid';$state.source_database_guid=[string]$script:SourceGuid;$state.restore_history_baseline_id=[long]4
     $state.destination_existed=$true
     $state.rollback_backup_path=Join-Path $script:Root 'AGB2B_COPY_ROLLBACK_test.bak';[IO.File]::WriteAllText($state.rollback_backup_path,'synthetic')
     $state.rollback_backup_set_guid='copy-backup-guid'
     Set-RefreshStage $state 'backup_verified'
     if ($Stage -eq 'backup_verified') { return $state }
-    $state.restore_history_id=[long]5;$state.restore_date_utc='2026-12-09T00:00:00.0000000Z';$state.destination_database_guid='copy-guid'
+    $state.restore_history_id=[long]5;$state.restore_date_utc='2026-12-09T00:00:00.0000000Z';$state.destination_database_guid=[string]$script:CopyGuid
     $state.generation=('a' * 64);$state.generation_captured_utc=[DateTime]::UtcNow.ToString('o')
     Set-RefreshStage $state 'restore_verified';Set-RefreshStage $state 'restored';Set-RefreshStage $state 'migration_in_progress'
     if ($Checkpoints -contains 'conversion_preflight') { $state.conversion_plan_path=Join-Path $script:Root 'plan.json' }
@@ -519,6 +531,87 @@ exit /b 19
     $deletedNames=@(Get-Content -LiteralPath $deleteLog)
     Assert-Equal ($deletedNames -join ',') 'ag-test-api-primary-1,ags-test-student-api-primary-1' 'Only the expected named COPY APIs may be deleted during interruption recovery'
     } finally { $env:PATH=$oldPath }
+}
+
+function New-HeaderTable([hashtable]$Values) {
+    $table=New-Object System.Data.DataTable
+    foreach ($c in @(@('DatabaseName',[string]),@('BackupType',[int]),@('ServerName',[string]),@('BackupSetGUID',[string]),@('IsCopyOnly',[bool]),@('HasBackupChecksums',[bool]),@('DatabaseCreationDate',[datetime]),@('BindingID',[guid]))) { [void]$table.Columns.Add($c[0],$c[1]) }
+    $row=$table.NewRow()
+    $row['DatabaseName']='AGB2B';$row['BackupType']=1;$row['ServerName']='AFRANET-1HD5S7I';$row['BackupSetGUID']='backup-guid'
+    $row['IsCopyOnly']=$true;$row['HasBackupChecksums']=$true;$row['DatabaseCreationDate']=[datetime]'2026-12-09 10:22:31';$row['BindingID']=$script:SourceGuid
+    foreach ($k in $Values.Keys) { $row[$k]=$Values[$k] }
+    $table.Rows.Add($row);return ,$table
+}
+function Get-FailedHeaderChecks([hashtable]$Values, [string]$AtServerName = 'AFRANET-1HD5S7I') {
+    $script:AtServerName=$AtServerName
+    $names=Get-BackupServerNames $null 'AFRANET-1HD5S7I'
+    $identity=@{database_guid=$script:SourceGuid;create_date=[datetime]'2026-12-09 10:22:31.570'}
+    return @(Get-BackupHeaderChecks (New-HeaderTable $Values) 'AGB2B' $names $identity $null | Where-Object { -not $_.ok } | ForEach-Object { $_.check })
+}
+Invoke-TestCase 'Backup header: millisecond create_date precision passes, every identity field is still enforced' {
+    New-TestEnvironment
+    Assert-Equal @(Get-FailedHeaderChecks @{}).Count 0 'Header create date at whole seconds matches sys.databases create_date with milliseconds'
+    Assert-Equal ((Get-FailedHeaderChecks @{DatabaseCreationDate=[datetime]'2026-12-09 10:22:32'}) -join ',') 'database_creation_date_to_second' 'A different second still fails'
+    Assert-Equal ((Get-FailedHeaderChecks @{BindingID=$script:CopyGuid}) -join ',') 'binding_id_is_database_guid' 'Another database GUID fails'
+    Assert-Equal ((Get-FailedHeaderChecks @{DatabaseName='AGB2B_COPY'}) -join ',') 'database_name' 'Another database fails'
+    Assert-Equal ((Get-FailedHeaderChecks @{BackupType=5}) -join ',') 'backup_type_full_database' 'Differential backup fails'
+    Assert-Equal ((Get-FailedHeaderChecks @{IsCopyOnly=$false}) -join ',') 'is_copy_only' 'Non COPY_ONLY fails'
+    Assert-Equal ((Get-FailedHeaderChecks @{HasBackupChecksums=$false}) -join ',') 'has_backup_checksums' 'Missing checksums fail'
+    Assert-Equal ((Get-FailedHeaderChecks @{BackupSetGUID=''}) -join ',') 'backup_set_guid_present' 'Empty backup set GUID fails'
+    Assert-Equal ((Get-FailedHeaderChecks @{ServerName='OTHER-SERVER'}) -join ',') 'server_name' 'Another server fails'
+    Assert-Equal @(Get-FailedHeaderChecks @{ServerName='WIN-OLDNAME'} 'WIN-OLDNAME').Count 0 'Stale @@SERVERNAME of this verified instance is accepted'
+    Assert-Equal ((Get-FailedHeaderChecks @{ServerName='OTHER-SERVER'} 'WIN-OLDNAME') -join ',') 'server_name' 'Only the live @@SERVERNAME is added'
+    $message=''
+    try { Assert-BackupHeader (New-HeaderTable @{IsCopyOnly=$false;BindingID=$script:CopyGuid}) 'AGB2B' (Get-BackupServerNames $null 'AFRANET-1HD5S7I') @{database_guid=$script:SourceGuid;create_date=[datetime]'2026-12-09 10:22:31'} $null 'Header rejected.' } catch { $message=$_.Exception.Message }
+    Assert-True ($message -match 'Failed checks: is_copy_only, binding_id_is_database_guid') "Failure names the exact checks ($message)"
+}
+Invoke-TestCase 'Refresh accepts the real header precision and stale @@SERVERNAME' {
+    New-TestEnvironment
+    $script:AtServerName='WIN-OLDNAME'
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Refresh completes'
+}
+Invoke-TestCase 'A source backup header mismatch stops before restore and leaves the APIs stopped' {
+    New-TestEnvironment
+    $script:HeaderCreationDate=[datetime]'2026-12-08'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Header mismatch must fail'
+    Assert-True ($script:Events -contains 'source-backup') 'Backup was taken'
+    foreach ($e in @('restore','migration','pm2-start-fresh')) { Assert-True ($script:Events -notcontains $e) "Must not reach $e" }
+    Assert-True ($script:Events -contains 'cleanup-stop') 'APIs left stopped'
+}
+Invoke-TestCase 'Successful PM2 commands print one ASCII line; failures print ASCII diagnostics' {
+    New-TestEnvironment
+    $tools=Join-Path $script:Root 'noisy-pm2';New-Item -ItemType Directory -Path $tools -Force|Out-Null
+    $table=[string][char]0x250C + [string][char]0x2500 + ' id ' + [string][char]0x2502 + ' name ' + [string][char]0x2502 + ' status ' + [string][char]0x2510
+    $cmd="@echo off`r`necho $table`r`necho  0  ag-test-api-primary-1  online`r`nif /I `"%~1`"==`"stop`" exit /b 0`r`necho [PM2][ERROR] Process or Namespace bad-name not found`r`nexit /b 1`r`n"
+    [IO.File]::WriteAllText((Join-Path $tools 'pm2.cmd'),$cmd,[Text.UTF8Encoding]::new($false))
+    $oldPath=$env:PATH;$env:PATH=$tools+';'+$oldPath
+    try {
+        $okLines=@(& { [void](Invoke-Pm2Native @('stop','ag-test-api-primary-1')) } 6>&1 | ForEach-Object { [string]$_ })
+        Assert-Equal ($okLines -join '|') 'PM2 stop ag-test-api-primary-1: ok' 'Success prints only one concise line'
+        $failLines=@(& { [void](Invoke-Pm2Native @('restart','bad-name')) } 6>&1 | ForEach-Object { [string]$_ })
+        Assert-True ($failLines[0] -eq 'PM2 restart bad-name: FAILED (exit 1)') "Failure is labelled ($($failLines -join '|'))"
+        Assert-True (($failLines -join '|') -match 'Process or Namespace bad-name not found') 'PM2 diagnostics are kept on failure'
+        foreach ($line in $failLines + $okLines) { Assert-True ($line -match '^[\x20-\x7E]*$') "Logs are ASCII only ($line)" }
+    } finally { $env:PATH=$oldPath }
+}
+Invoke-TestCase 'Entry point resolves its paths when started normally from CMD' {
+    $ps1=Join-Path $script:Repository 'deployment\refresh-and-migrate.ps1'
+    $wrapper=Join-Path $script:Repository 'deployment\refresh-and-migrate.cmd'
+    $expected=[IO.Path]::GetFullPath($script:Repository).TrimEnd('\')
+    $ErrorActionPreference='Continue'
+    # Exactly the reported failure: powershell.exe -File from CMD, no -RepositoryRoot.
+    $direct=@(& powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $ps1 -PrintResolvedPaths 2>&1 | ForEach-Object { [string]$_ })
+    Assert-Equal $LASTEXITCODE 0 "Direct powershell.exe -File run must start ($($direct -join '|'))"
+    Assert-True (($direct -join "`n") -match ('REPOSITORY_ROOT ' + [regex]::Escape($expected) + '(\r?\n|$)')) "Repository root resolved ($($direct -join '|'))"
+    Assert-True (($direct -join "`n") -match ('ENVIRONMENT_FILE ' + [regex]::Escape((Join-Path $expected '.env')))) 'Environment file resolved'
+    $viaWrapper=@(& $wrapper -PrintResolvedPaths 2>&1 | ForEach-Object { [string]$_ })
+    Assert-Equal $LASTEXITCODE 0 "CMD wrapper must start ($($viaWrapper -join '|'))"
+    Assert-True (($viaWrapper -join "`n") -match ('REPOSITORY_ROOT ' + [regex]::Escape($expected))) 'Wrapper resolves the same root'
+    $noMode=@(& $wrapper 2>&1 | ForEach-Object { [string]$_ })
+    Assert-Equal $LASTEXITCODE 1 'No mode fails safely'
+    $text=$noMode -join "`n"
+    Assert-True ($text -match 'Specify -Mode Refresh') "No-mode run reaches argument validation ($text)"
+    Assert-True ($text -notmatch 'empty string|Cannot bind|ParameterBinding') "Parameter defaults never fail ($text)"
 }
 
 Remove-Item $script:Root -Recurse -Force -ErrorAction SilentlyContinue

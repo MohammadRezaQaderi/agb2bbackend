@@ -6,9 +6,12 @@ param(
     [switch]$LockAfterCutover,
     [switch]$BackupExistingCopy,
     [switch]$StartApplications,
+    [switch]$DiagnoseBackupHeader,
+    [string]$BackupFile = '',
+    [switch]$PrintResolvedPaths,
     [switch]$TestMode,
-    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
-    [string]$EnvironmentFile = (Join-Path (Split-Path -Parent $PSScriptRoot) '.env'),
+    [string]$RepositoryRoot = '',
+    [string]$EnvironmentFile = '',
     [string]$PrivatePolicy = 'C:\ProgramData\AGB2B\refresh-policy.json',
     [string]$PriorPreview = 'C:\migration-private\refresh-20261209-144036\preview.json',
     [string]$PriorManifest = 'C:\migration-private\refresh-20261209-144036\runtime-approved.json',
@@ -18,6 +21,20 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+function Resolve-ScriptDirectory([string]$ScriptRoot, [string]$ScriptPath) {
+    # Windows PowerShell 5.1 does not populate $PSScriptRoot while parameter defaults are
+    # evaluated (powershell.exe -File from CMD), so defaults are resolved after binding.
+    if (-not [string]::IsNullOrWhiteSpace($ScriptRoot)) { return $ScriptRoot }
+    if (-not [string]::IsNullOrWhiteSpace($ScriptPath)) { return (Split-Path -Parent $ScriptPath) }
+    throw 'Cannot determine the deployment script folder; pass -RepositoryRoot explicitly.'
+}
+
+$ScriptDirectory = Resolve-ScriptDirectory $PSScriptRoot $MyInvocation.MyCommand.Path
+if ([string]::IsNullOrWhiteSpace($RepositoryRoot)) { $RepositoryRoot = Split-Path -Parent $ScriptDirectory }
+if ([string]::IsNullOrWhiteSpace($EnvironmentFile)) { $EnvironmentFile = Join-Path $RepositoryRoot '.env' }
+$RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
+$EnvironmentFile = [IO.Path]::GetFullPath($EnvironmentFile)
 $SourceDatabase = 'AGB2B'
 $DestinationDatabase = 'AGB2B_COPY'
 $AllowedApiNames = @('ag-test-api-primary-1', 'ags-test-student-api-primary-1')
@@ -326,28 +343,98 @@ function Add-Checkpoint($State, [string]$Name) {
     Write-Host "CHECKPOINT $Name"
 }
 
+function Get-BackupServerNames($Connection, [string]$ExpectedServerName) {
+    # RESTORE HEADERONLY's ServerName is the instance's @@SERVERNAME at backup time, while the
+    # workflow identifies the server by SERVERPROPERTY('ServerName'). They differ when the host
+    # was renamed without sp_dropserver/sp_addserver. The live @@SERVERNAME is accepted only
+    # when this verified connection's SERVERPROPERTY('ServerName') is the expected server.
+    $table = Invoke-Reader $Connection "SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')) AS server_name, CONVERT(nvarchar(128),@@SERVERNAME) AS at_servername, CONVERT(nvarchar(128),SERVERPROPERTY('MachineName')) AS machine_name"
+    if ($table.Rows.Count -ne 1) { throw 'Could not read the SQL Server identity for backup validation.' }
+    $row = $table.Rows[0]
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    $names.Add($ExpectedServerName)
+    if ([string]$row['server_name'] -ieq $ExpectedServerName -and -not [string]::IsNullOrWhiteSpace([string]$row['at_servername'])) { $names.Add([string]$row['at_servername']) }
+    return [pscustomobject]@{ accepted = @($names); server_property = [string]$row['server_name']; at_servername = [string]$row['at_servername']; machine_name = [string]$row['machine_name'] }
+}
+
+function Test-BackupServerName([string]$Actual, $ServerNames) {
+    foreach ($name in @($ServerNames.accepted)) { if ($Actual -ieq [string]$name) { return $true } }
+    return $false
+}
+
+function Format-HeaderValue($Value) {
+    if ($null -eq $Value -or $Value -is [DBNull]) { return '<null>' }
+    if ($Value -is [datetime]) { return $Value.ToString('yyyy-MM-dd HH:mm:ss.fff') }
+    return [string]$Value
+}
+
+function Get-BackupHeaderChecks($Header, [string]$DatabaseName, $ServerNames, $Identity, [string]$ExpectedBackupSetGuid) {
+    # Every identity and integrity comparison for one RESTORE HEADERONLY result, with the
+    # expected and actual values. Values are non-sensitive SQL Server metadata.
+    $checks = New-Object 'System.Collections.Generic.List[object]'
+    function Add-Check([string]$Name, $Expected, $Actual, [bool]$Ok) { $checks.Add([pscustomobject]@{ check = $Name; expected = (Format-HeaderValue $Expected); actual = (Format-HeaderValue $Actual); ok = $Ok }) }
+    $rows = @($Header.Rows).Count
+    Add-Check 'single_backup_set' 1 $rows ($rows -eq 1)
+    if ($rows -ne 1) { return $checks }
+    $row = $Header.Rows[0]
+    function Get-Column([string]$Name) { if ($Header.Columns.Contains($Name)) { return $row[$Name] } else { return $null } }
+    $database = Get-Column 'DatabaseName'
+    Add-Check 'database_name' $DatabaseName $database ([string]$database -ceq $DatabaseName)
+    $type = Get-Column 'BackupType'
+    Add-Check 'backup_type_full_database' 1 $type ($null -ne $type -and $type -isnot [DBNull] -and [int]$type -eq 1)
+    $server = Get-Column 'ServerName'
+    Add-Check 'server_name' (@($ServerNames.accepted) -join ' | ') $server (Test-BackupServerName ([string]$server) $ServerNames)
+    $setGuid = Get-Column 'BackupSetGUID'
+    if ($ExpectedBackupSetGuid) { Add-Check 'backup_set_guid' $ExpectedBackupSetGuid $setGuid ([string]$setGuid -ieq $ExpectedBackupSetGuid) }
+    else { Add-Check 'backup_set_guid_present' '<non-empty>' $setGuid (-not [string]::IsNullOrWhiteSpace([string]$setGuid)) }
+    $copyOnly = Get-Column 'IsCopyOnly'
+    Add-Check 'is_copy_only' 'True' $copyOnly ($null -ne $copyOnly -and $copyOnly -isnot [DBNull] -and [bool]$copyOnly)
+    $checksums = Get-Column 'HasBackupChecksums'
+    Add-Check 'has_backup_checksums' 'True' $checksums ($null -ne $checksums -and $checksums -isnot [DBNull] -and [bool]$checksums)
+    if ($null -ne $Identity) {
+        # BindingID is sys.database_recovery_status.database_guid of the backed-up database.
+        $binding = Get-Column 'BindingID'
+        Add-Check 'binding_id_is_database_guid' $Identity['database_guid'] $binding ($null -ne $binding -and $binding -isnot [DBNull] -and [string]$binding -ieq [string]$Identity['database_guid'])
+        # The header stores DatabaseCreationDate at whole-second precision while
+        # sys.databases.create_date keeps milliseconds, so they are compared to the second.
+        $created = Get-Column 'DatabaseCreationDate'
+        $sameSecond = $false
+        if ($null -ne $created -and $created -isnot [DBNull]) {
+            $expectedSecond = ([datetime]$Identity['create_date']).AddTicks(-(([datetime]$Identity['create_date']).Ticks % [TimeSpan]::TicksPerSecond))
+            $actualSecond = ([datetime]$created).AddTicks(-(([datetime]$created).Ticks % [TimeSpan]::TicksPerSecond))
+            $sameSecond = ($expectedSecond -eq $actualSecond)
+        }
+        Add-Check 'database_creation_date_to_second' $Identity['create_date'] $created $sameSecond
+    }
+    return $checks
+}
+
+function Assert-BackupHeader($Header, [string]$DatabaseName, $ServerNames, $Identity, [string]$ExpectedBackupSetGuid, [string]$Message) {
+    $failed = @(Get-BackupHeaderChecks $Header $DatabaseName $ServerNames $Identity $ExpectedBackupSetGuid | Where-Object { -not $_.ok })
+    if ($failed.Count -gt 0) {
+        foreach ($check in $failed) { Write-Host ('BACKUP_HEADER_CHECK_FAILED ' + $check.check + ' expected=' + $check.expected + ' actual=' + $check.actual) }
+        throw ($Message + ' Failed checks: ' + (($failed | ForEach-Object { $_.check }) -join ', ') + '.')
+    }
+}
+
 function New-VerifiedCopyBackup($Connection, $Policy, [string]$Prefix) {
     # A COPY_ONLY, checksummed full backup of AGB2B_COPY that is verified before anything relies on it.
     $destination = Get-DatabaseIdentity $Connection $DestinationDatabase
     $backupPath = Join-Path $Policy.backup_directory ($Prefix + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.bak')
     if (Test-Path -LiteralPath $backupPath) { throw 'AGB2B_COPY backup path already exists; refusing to overwrite.' }
     Invoke-NonQuery $Connection ('BACKUP DATABASE ' + (Quote-SqlIdentifier $DestinationDatabase) + ' TO DISK=' + (Quote-SqlLiteral $backupPath) + ' WITH COPY_ONLY,CHECKSUM,COMPRESSION,INIT,STATS=5;')
-    $guid = Assert-VerifiedCopyBackup $Connection $Policy $backupPath $null
+    $guid = Assert-VerifiedCopyBackup $Connection $Policy $backupPath $null $destination
     $after = Get-DatabaseIdentity $Connection $DestinationDatabase
     if ([string]$after['database_guid'] -ine [string]$destination['database_guid']) { throw 'AGB2B_COPY identity changed while it was being backed up.' }
     return @{ path = $backupPath; guid = $guid }
 }
 
-function Assert-VerifiedCopyBackup($Connection, $Policy, [string]$BackupPath, [string]$ExpectedGuid) {
+function Assert-VerifiedCopyBackup($Connection, $Policy, [string]$BackupPath, [string]$ExpectedGuid, $Identity = $null) {
     if (-not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) { throw 'A recorded AGB2B_COPY backup file is missing.' }
     Invoke-NonQuery $Connection ('RESTORE VERIFYONLY FROM DISK=' + (Quote-SqlLiteral $BackupPath) + ' WITH CHECKSUM;')
     $header = Invoke-Reader $Connection ('RESTORE HEADERONLY FROM DISK=' + (Quote-SqlLiteral $BackupPath) + ';')
-    if ($header.Rows.Count -ne 1 -or [string]$header.Rows[0]['DatabaseName'] -ne $DestinationDatabase -or [int]$header.Rows[0]['BackupType'] -ne 1 -or
-        [string]$header.Rows[0]['ServerName'] -ine [string]$Policy.expected_server_name -or [string]$header.Rows[0]['BackupSetGUID'] -eq '' -or
-        -not [bool]$header.Rows[0]['IsCopyOnly'] -or -not [bool]$header.Rows[0]['HasBackupChecksums'] -or
-        ($ExpectedGuid -and [string]$header.Rows[0]['BackupSetGUID'] -ine $ExpectedGuid)) {
-        throw 'AGB2B_COPY backup header does not identify the expected verified full COPY_ONLY backup.'
-    }
+    $serverNames = Get-BackupServerNames $Connection ([string]$Policy.expected_server_name)
+    Assert-BackupHeader $header $DestinationDatabase $serverNames $Identity $ExpectedGuid 'AGB2B_COPY backup header does not identify the expected verified full COPY_ONLY backup.'
     return [string]$header.Rows[0]['BackupSetGUID']
 }
 
@@ -379,13 +466,8 @@ function Invoke-RefreshRestore($Connection, $Policy, $State, [string]$Python, [s
     Invoke-NonQuery $Connection $backupSql
     Invoke-NonQuery $Connection ('RESTORE VERIFYONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ' WITH CHECKSUM;')
     $header = Invoke-Reader $Connection ('RESTORE HEADERONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ';')
-    if ($header.Rows.Count -ne 1 -or $header.Rows[0]['DatabaseName'] -ne $SourceDatabase -or [int]$header.Rows[0]['BackupType'] -ne 1 -or
-        [string]$header.Rows[0]['ServerName'] -ine [string]$Policy.expected_server_name -or [string]$header.Rows[0]['BackupSetGUID'] -eq '' -or
-        -not $header.Columns.Contains('IsCopyOnly') -or -not [bool]$header.Rows[0]['IsCopyOnly'] -or
-        -not $header.Columns.Contains('HasBackupChecksums') -or -not [bool]$header.Rows[0]['HasBackupChecksums'] -or
-        [datetime]$header.Rows[0]['DatabaseCreationDate'] -ne [datetime]$sourceIdentityBefore['create_date']) {
-        throw 'Verified backup header does not identify a full AGB2B database backup.'
-    }
+    $serverNames = Get-BackupServerNames $Connection ([string]$Policy.expected_server_name)
+    Assert-BackupHeader $header $SourceDatabase $serverNames $sourceIdentityBefore $null 'Verified backup header does not identify a full AGB2B database backup.'
     $State.backup_path = $backupPath
     $State.backup_set_guid = [string]$header.Rows[0]['BackupSetGUID']
     $State.source_database_guid = [string]$sourceIdentityBefore['database_guid']
@@ -405,12 +487,10 @@ function Invoke-RestoreVerifiedBackup($Connection, $Policy, $State, [string]$Pyt
     $backupPath = [string]$State.backup_path
     Invoke-NonQuery $Connection ('RESTORE VERIFYONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ' WITH CHECKSUM;')
     $header = Invoke-Reader $Connection ('RESTORE HEADERONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ';')
-    if ($header.Rows.Count -ne 1 -or $header.Rows[0]['DatabaseName'] -ne $SourceDatabase -or
-        [string]$header.Rows[0]['BackupSetGUID'] -ine [string]$State.backup_set_guid -or
-        [string]$header.Rows[0]['ServerName'] -ine [string]$State.expected_server_name -or
-        -not [bool]$header.Rows[0]['IsCopyOnly'] -or -not [bool]$header.Rows[0]['HasBackupChecksums']) {
-        throw 'Saved source backup no longer matches the durable verified backup identity.'
-    }
+    $sourceIdentity = Get-DatabaseIdentity $Connection $SourceDatabase
+    if ([string]$sourceIdentity['database_guid'] -ine [string]$State.source_database_guid) { throw 'Protected source AGB2B identity differs from the durable verified backup.' }
+    $serverNames = Get-BackupServerNames $Connection ([string]$State.expected_server_name)
+    Assert-BackupHeader $header $SourceDatabase $serverNames $sourceIdentity ([string]$State.backup_set_guid) 'Saved source backup no longer matches the durable verified backup identity.'
     $sourceFiles = Invoke-Reader $Connection ("SELECT physical_name FROM sys.master_files WHERE database_id=DB_ID(" + (Quote-SqlLiteral $SourceDatabase) + ")")
     $list = Invoke-Reader $Connection ('RESTORE FILELISTONLY FROM DISK=' + (Quote-SqlLiteral $backupPath) + ';')
     if ($list.Rows.Count -lt 1) { throw 'Backup contains no physical database files.' }
@@ -493,10 +573,33 @@ function Assert-Pm2Status([string]$ExpectedStatus, [string]$Python, [string]$Roo
     }
 }
 
+function ConvertTo-AsciiLogLine([string]$Line) {
+    # PM2 draws its process table with box characters and ANSI colours that the Windows
+    # console code page renders as garbage; logs keep printable ASCII only.
+    $plain = [regex]::Replace([string]$Line, '\x1B\[[0-9;?]*[A-Za-z]', '')
+    $plain = [regex]::Replace($plain, '[^\x20-\x7E]', ' ')
+    return ([regex]::Replace($plain, ' {2,}', ' ')).Trim()
+}
+
 function Invoke-Pm2Native([string[]]$Arguments) {
-    $output = @(& pm2 @Arguments 2>$null)
-    $exitCode = [int]$LASTEXITCODE
-    foreach ($line in $output) { Write-Host $line }
+    # Successful PM2 commands print only one concise line; their full process table is
+    # suppressed. A failure prints the last PM2 lines (ASCII) so the cause stays visible.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = @(& pm2 @Arguments 2>&1 | ForEach-Object { [string]$_ })
+        $exitCode = [int]$LASTEXITCODE
+    } finally { $ErrorActionPreference = $previousPreference }
+    $label = 'PM2 ' + $Arguments[0]
+    if ($Arguments.Count -gt 1 -and $Arguments[0] -ne 'start') { $label += ' ' + $Arguments[1] }
+    if ($Arguments[0] -eq 'start' -and ($Arguments -contains '--only')) { $label += ' ' + $Arguments[[Array]::IndexOf($Arguments, '--only') + 1] }
+    if ($exitCode -eq 0) {
+        Write-Host ($label + ': ok')
+    } else {
+        Write-Host ($label + ': FAILED (exit ' + $exitCode + ')')
+        $lines = @($output | ForEach-Object { ConvertTo-AsciiLogLine $_ } | Where-Object { $_ -and $_ -notmatch '^[-|+= ]+$' })
+        foreach ($line in @($lines | Select-Object -Last 15)) { Write-Host ('  pm2: ' + $line) }
+    }
     return $exitCode
 }
 
@@ -721,6 +824,49 @@ function Invoke-MigrationChain($Connection, $Policy, $State, [string]$Python, [s
     Add-Checkpoint $State 'completion_gates'; Save-State $State
 }
 
+function Invoke-BackupHeaderDiagnosis() {
+    # Read-only: RESTORE HEADERONLY reads the backup file and catalog views are queried.
+    # Nothing is stopped, backed up, restored or written, and no lock is taken.
+    Read-LocalEnvironment $EnvironmentFile
+    if (-not (Test-Path $PrivatePolicy -PathType Leaf)) { throw 'Run -InitializePolicy once before diagnosing a backup.' }
+    $policy = Read-JsonPrivate $PrivatePolicy
+    $path = $BackupFile
+    if ([string]::IsNullOrWhiteSpace($path)) {
+        $latest = @(Get-ChildItem -LiteralPath ([string]$policy.backup_directory) -Filter 'AGB2B_FINAL_*.bak' -File -ErrorAction Stop | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1)
+        if ($latest.Count -eq 0) { throw 'No AGB2B_FINAL_*.bak in the policy backup directory; pass -BackupFile.' }
+        $path = $latest[0].FullName
+    }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Backup file not found.' }
+    $sql = Open-Sql 'master'
+    try {
+        $serverNames = Get-BackupServerNames $sql ([string]$policy.expected_server_name)
+        $version = Invoke-Reader $sql "SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion')) AS product_version"
+        $source = Get-DatabaseIdentity $sql $SourceDatabase
+        $header = Invoke-Reader $sql ('RESTORE HEADERONLY FROM DISK=' + (Quote-SqlLiteral $path) + ';')
+        $isCopy = ($header.Rows.Count -ge 1 -and $header.Columns.Contains('DatabaseName') -and [string]$header.Rows[0]['DatabaseName'] -ceq $DestinationDatabase)
+        $database = if ($isCopy) { $DestinationDatabase } else { $SourceDatabase }
+        $identity = if ($isCopy) { Get-DatabaseIdentity $sql $DestinationDatabase -AllowMissing } else { $source }
+        Write-Host ('BACKUP_FILE ' + $path)
+        Write-Host ('SERVER expected=' + $policy.expected_server_name + ' serverproperty_servername=' + $serverNames.server_property + ' at_servername=' + $serverNames.at_servername + ' machine=' + $serverNames.machine_name + ' version=' + $version.Rows[0]['product_version'])
+        if ($null -ne $identity) { Write-Host ('LIVE_DATABASE ' + $database + ' database_guid=' + $identity['database_guid'] + ' create_date=' + (Format-HeaderValue ([datetime]$identity['create_date']))) }
+        Write-Host ('HEADER_ROWS ' + $header.Rows.Count)
+        if ($header.Rows.Count -ge 1) {
+            foreach ($column in @('DatabaseName', 'BackupType', 'ServerName', 'MachineName', 'BackupSetGUID', 'BindingID', 'IsCopyOnly', 'HasBackupChecksums', 'DatabaseCreationDate', 'BackupStartDate', 'BackupFinishDate', 'Compressed', 'SoftwareVersionMajor', 'SoftwareVersionMinor', 'SoftwareVersionBuild', 'CompatibilityLevel')) {
+                $value = if ($header.Columns.Contains($column)) { Format-HeaderValue $header.Rows[0][$column] } else { '<column missing>' }
+                Write-Host ('HEADER ' + $column + '=' + $value)
+            }
+        }
+        $failed = 0
+        foreach ($check in @(Get-BackupHeaderChecks $header $database $serverNames $identity $null)) {
+            $status = if ($check.ok) { 'PASS' } else { $failed++; 'FAIL' }
+            Write-Host ('CHECK ' + $status + ' ' + $check.check + ' expected=' + $check.expected + ' actual=' + $check.actual)
+        }
+        if ($failed -gt 0) { Write-Host ('BACKUP_HEADER_DIAGNOSIS_FAILED checks=' + $failed); return 2 }
+        Write-Host 'BACKUP_HEADER_DIAGNOSIS_PASS'
+        return 0
+    } finally { $sql.Dispose() }
+}
+
 function Set-CutoverLock() {
     # Run once, at the approved production cutover, before AGB2B_COPY takes real NAMA writes.
     New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null
@@ -815,7 +961,7 @@ function Invoke-RefreshWorkflow() {
             if (-not (Test-Path ([string]$state.backup_path) -PathType Leaf) -or [string]$source['database_guid'] -ine [string]$state.source_database_guid) { throw 'Verified backup or protected source identity changed.' }
             Invoke-NonQuery $sql ('RESTORE VERIFYONLY FROM DISK='+ (Quote-SqlLiteral ([string]$state.backup_path)) +' WITH CHECKSUM;')
             $h=Invoke-Reader $sql ('RESTORE HEADERONLY FROM DISK='+ (Quote-SqlLiteral ([string]$state.backup_path)) +';')
-            if ($h.Rows.Count -ne 1 -or [string]$h.Rows[0]['BackupSetGUID'] -ine [string]$state.backup_set_guid -or [string]$h.Rows[0]['ServerName'] -ine [string]$policy.expected_server_name) { throw 'Saved backup identity differs from durable state.' }
+            Assert-BackupHeader $h $SourceDatabase (Get-BackupServerNames $sql ([string]$policy.expected_server_name)) $source ([string]$state.backup_set_guid) 'Saved backup identity differs from durable state.'
         } else { $state=New-RefreshState $Mode $policy ([string]$policy.account_policy_path);Save-State $state }
         $activePolicy=Join-Path $StateRoot ('active-policy-'+$state.workflow_id+'.json');[IO.File]::WriteAllText($activePolicy,($account|ConvertTo-Json -Depth 30 -Compress),[Text.UTF8Encoding]::new($false));Set-PrivateFileAcl $activePolicy
         Assert-TargetedPm2Processes $Python $RepositoryRoot;Test-MigrationRedis $Python;Assert-ReportQueueEmpty $Python $RepositoryRoot
@@ -862,7 +1008,9 @@ function Invoke-RefreshWorkflow() {
 }
 
 if (-not $TestMode) {
-    try { if ($InitializePolicy) { if ($Mode -or $LockAfterCutover) { throw '-InitializePolicy cannot be combined with a migration mode.' };Initialize-RefreshPolicy;exit 0 }
-          if ($LockAfterCutover) { if ($Mode -or $StartApplications -or $BackupExistingCopy) { throw '-LockAfterCutover cannot be combined with a migration mode.' };Set-CutoverLock;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, or -InitializePolicy.'};$rc=Invoke-RefreshWorkflow;if($rc -isnot [int]){throw 'Workflow returned an invalid non-integer result.'};if($rc -ne 0){exit $rc} }
+    try { if ($PrintResolvedPaths) { Write-Host ('SCRIPT_DIRECTORY ' + $ScriptDirectory);Write-Host ('REPOSITORY_ROOT ' + $RepositoryRoot);Write-Host ('ENVIRONMENT_FILE ' + $EnvironmentFile);exit 0 }
+          if ($DiagnoseBackupHeader) { if ($Mode -or $InitializePolicy -or $LockAfterCutover) { throw '-DiagnoseBackupHeader runs alone.' };exit (Invoke-BackupHeaderDiagnosis) }
+          if ($InitializePolicy) { if ($Mode -or $LockAfterCutover) { throw '-InitializePolicy cannot be combined with a migration mode.' };Initialize-RefreshPolicy;exit 0 }
+          if ($LockAfterCutover) { if ($Mode -or $StartApplications -or $BackupExistingCopy) { throw '-LockAfterCutover cannot be combined with a migration mode.' };Set-CutoverLock;exit 0 };if ($Mode -notin @('Refresh','Resume')) {throw 'Specify -Mode Refresh, -Mode Resume, -InitializePolicy, -DiagnoseBackupHeader or -LockAfterCutover.'};$rc=Invoke-RefreshWorkflow;if($rc -isnot [int]){throw 'Workflow returned an invalid non-integer result.'};if($rc -ne 0){exit $rc} }
     catch {[Console]::Error.WriteLine('Refresh setup stopped safely: '+$_.Exception.Message);exit 1}
 }
