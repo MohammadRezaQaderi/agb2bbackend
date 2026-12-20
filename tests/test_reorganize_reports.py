@@ -364,3 +364,89 @@ def test_quarantined_folders_roll_back(root):
 def test_quarantine_and_delete_cannot_be_combined(root):
     with pytest.raises(SystemExit):
         run(root, "--apply", "--quarantine-intermediates", "--delete-intermediates")
+
+
+# -- NAMA-09.0: --ensure, used by deployment/refresh-and-migrate.ps1 ----------------------
+
+
+def ensure(root, capsys=None):
+    code = reorganize.main(["--ensure", "--root", str(root), "--state-dir", str(_state(root))])
+    return code
+
+
+def test_ensure_only_verifies_an_organized_tree(root, capsys):
+    folder = student(root, Report1__pdf="%PDF-1", Report3__pdf="%PDF-3")
+    assert run(root, "--apply") == 0
+    before = snapshot(root)
+    manifests = sorted(_state(root).glob("reorganize-*.jsonl"))
+    capsys.readouterr()
+    assert ensure(root) == 0
+    assert "REPORTS_RESULT verified_only" in capsys.readouterr().out
+    assert snapshot(root) == before  # verification only: nothing moved or rewritten
+    assert sorted(_state(root).glob("reorganize-*.jsonl")) == manifests  # no new apply manifest
+    assert tree(folder) == ["ag/Report1.pdf", "scl/Report3.pdf"]
+
+
+def test_ensure_moves_remaining_flat_pdfs_and_verifies(root, capsys):
+    folder = student(root, Report2__pdf="%PDF-2", Report4__pdf="%PDF-4")
+    capsys.readouterr()
+    assert ensure(root) == 0
+    assert "REPORTS_RESULT reorganized" in capsys.readouterr().out
+    assert tree(folder) == ["ag/Report2.pdf", "scl/Report4.pdf"]
+    assert ensure(root) == 0  # second run is verification only
+
+
+def test_ensure_stops_on_a_conflict_without_moving_anything(root, capsys):
+    folder = student(root, Report1__pdf="%PDF-1")
+    assert run(root, "--apply") == 0  # Report1.pdf placed in ag/ by this utility
+    (folder / "Report1.pdf").write_bytes(b"%PDF-different")  # a different flat copy appears
+    student(root, "09120000002", Report3__pdf="%PDF-3")  # another student still waiting
+    capsys.readouterr()
+    before = snapshot(root)
+    assert ensure(root) != 0
+    out = capsys.readouterr().out
+    assert "REPORTS_RESULT needs_review" in out and "conflict to review" in out
+    assert snapshot(root) == before  # stopped before any move: nothing overwritten or deleted
+
+
+def test_ensure_leaves_historical_files_beside_a_newer_generated_set(root, capsys):
+    folder = student(root, Report1__pdf="%PDF-old")
+    (folder / "ag").mkdir()
+    (folder / "ag" / "Report1.pdf").write_bytes(b"%PDF-generated")
+    assert ensure(root) == 0
+    assert (folder / "Report1.pdf").read_bytes() == b"%PDF-old"
+    assert (folder / "ag" / "Report1.pdf").read_bytes() == b"%PDF-generated"
+
+
+def test_ensure_keeps_unknown_files_and_never_deletes(root, capsys):
+    folder = student(root, Report1__pdf="%PDF-1", notes__txt="keep me")
+    assert ensure(root) == 0
+    assert (folder / "notes.txt").read_text() == "keep me"
+    assert (folder / "ag" / "Report1.pdf").read_bytes() == b"%PDF-1"
+
+
+def test_verify_accepts_psy_attempt_folders(root):
+    package, names = next(iter(REPORT_FILES.items()))
+    filename = names["report"]
+    folder = student(root)
+    attempt = folder / "psy" / package / "attempt-2"
+    attempt.mkdir(parents=True)
+    (folder / "psy" / package / filename).write_bytes(b"%PDF-a1")
+    (attempt / filename).write_bytes(b"%PDF-a2")
+    assert run(root, "--verify") == 0
+    before = snapshot(root)
+    assert ensure(root) == 0
+    assert snapshot(root) == before  # attempt-specific reports are preserved untouched
+
+
+def test_verify_rejects_non_pdfs_inside_attempt_folders(root):
+    package = next(iter(REPORT_FILES))
+    attempt = student(root) / "psy" / package / "attempt-3"
+    attempt.mkdir(parents=True)
+    (attempt / "Report.docx").write_bytes(b"docx")
+    assert run(root, "--verify") == 1
+
+
+def test_ensure_rejects_manual_modes(root):
+    with pytest.raises(SystemExit):
+        reorganize.main(["--ensure", "--apply", "--root", str(root), "--state-dir", str(_state(root))])
