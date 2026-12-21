@@ -130,7 +130,7 @@ function Open-Sql([string]$Catalog='master') {
 }
 function Get-ServerIdentity($Connection) { return 'AFRANET-1HD5S7I' }
 function Get-DatabaseIdentity($Connection, [string]$Database, [switch]$AllowMissing) {
-    if ($Database -eq 'AGB2B_SOURCE_SNAPSHOT' -and -not $script:SnapshotExists -and -not ($script:Events -contains 'restore')) {
+    if ($Database -eq 'AGB2B_SOURCE_SNAPSHOT' -and -not $script:SnapshotExists -and -not ($script:Events -contains 'snapshot-restore')) {
         if ($AllowMissing) { return $null }; throw 'Database identity/state validation failed for AGB2B_SOURCE_SNAPSHOT.'
     }
     if ($Database -eq 'AGB2B_COPY' -and $script:CopyMissing -and -not ($script:Events -contains 'restore')) {
@@ -163,6 +163,7 @@ function Invoke-NonQuery($Connection, [string]$Sql) {
     }
     if ($Sql -match 'SET SINGLE_USER') { Add-Event 'single-user' }
     if ($Sql -match '^RESTORE DATABASE') { Add-Event 'restore' }
+    if ($Sql -match '^RESTORE DATABASE \[AGB2B_SOURCE_SNAPSHOT\]') { Add-Event 'snapshot-restore' }
 }
 function Invoke-Reader($Connection, [string]$Sql) {
     if ($Sql -match '@@SERVERNAME') {
@@ -403,6 +404,46 @@ Invoke-TestCase 'Resume can compare the conversion with the read-only snapshot o
     Assert-Equal (Invoke-RefreshWorkflow) 0 'Resume against the snapshot should finish'
     Assert-True ($script:ConversionArgs -match '--source-database AGB2B_SOURCE_SNAPSHOT .*--source-backup-set-guid backup-guid') "Snapshot source and its backup set are passed ($script:ConversionArgs)"
     Assert-True ($script:Events -notcontains 'migration') 'No migration is repeated'
+    Assert-Order @('snapshot-restore','conversion-preflight','conversion-apply','conversion-verify')
+}
+Invoke-TestCase 'Refresh converts from its own read-only snapshot, restored once before the preflight' {
+    New-TestEnvironment
+    $script:ConversionSource='AGB2B_SOURCE_SNAPSHOT'
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Refresh against the snapshot should finish'
+    Assert-Order @('migration','nama-schema','snapshot-restore','conversion-preflight','pre-conversion-backup','conversion-apply','conversion-verify','reports','completion-gates')
+    $restores=@($script:SqlLog | Where-Object { $_ -match '^RESTORE DATABASE \[AGB2B_SOURCE_SNAPSHOT\]' })
+    Assert-Equal $restores.Count 1 'The snapshot is restored exactly once'
+    Assert-True ($restores[0] -match 'verified-source\.bak' -and $restores[0] -notmatch 'REPLACE') "From the run's own verified backup, never REPLACE ($($restores[0]))"
+    Assert-True (@($script:SqlLog | Where-Object { $_ -match 'ALTER DATABASE \[AGB2B_SOURCE_SNAPSHOT\] SET READ_ONLY' }).Count -eq 1) 'The snapshot is read-only'
+    Assert-True ($script:ConversionArgs -match '--source-database AGB2B_SOURCE_SNAPSHOT .*--source-backup-set-guid backup-guid') "Verify reads the snapshot ($script:ConversionArgs)"
+    Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'complete' 'The run completes'
+}
+Invoke-TestCase 'Resume after a failed verification reuses the proven snapshot and never re-applies' {
+    New-TestEnvironment
+    $script:ConversionSource='AGB2B_SOURCE_SNAPSHOT';$script:Failure='verify-failed'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'A failed verification stops the run'
+    $saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
+    Assert-True (@($saved.checkpoints) -contains 'conversion_applied') 'The applied conversion is checkpointed'
+    $script:Failure='';$script:Events.Clear();$script:SqlLog.Clear();$script:Mode='Resume';$script:SnapshotExists=$true
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Resume should finish'
+    foreach ($e in @('migration','snapshot-restore','conversion-preflight','conversion-apply')) { Assert-True ($script:Events -notcontains $e) "Resume must not repeat $e" }
+    Assert-Order @('conversion-verify','reports','completion-gates')
+
+    New-TestEnvironment
+    $script:ConversionSource='AGB2B_SOURCE_SNAPSHOT';$script:Failure='verify-failed'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'A failed verification stops the run'
+    $script:Failure='';$script:Events.Clear();$script:Mode='Resume';$script:SnapshotExists=$false
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Without its snapshot an applied conversion is not verified against another source'
+    foreach ($e in @('snapshot-restore','conversion-verify')) { Assert-True ($script:Events -notcontains $e) "Missing snapshot must not $e" }
+}
+Invoke-TestCase 'A snapshot that is not proven to be this run''s backup blocks the conversion' {
+    New-TestEnvironment
+    $script:Failure='preflight-blocked'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'Blocked preflight must fail'
+    $script:Failure='';$script:Events.Clear();$script:Mode='Resume';$script:ConversionSource='AGB2B_SOURCE_SNAPSHOT'
+    $script:SnapshotExists=$true;$script:SnapshotProofGuid='{another-backup}'
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'A foreign snapshot is refused'
+    foreach ($e in @('snapshot-restore','conversion-preflight')) { Assert-True ($script:Events -notcontains $e) "Foreign snapshot must not $e" }
 }
 Invoke-TestCase 'The source snapshot is restored new and read-only, and never replaces anything' {
     New-TestEnvironment 'Resume'

@@ -145,6 +145,21 @@ A run that stopped at the conversion preflight keeps its migrated COPY (checkpoi
 
 Resume re-verifies the saved source backup and the COPY restore generation. It does not restore, migrate, reconcile, grant or backfill quiz data again, and it never regenerates reports. It reruns the idempotent NAMA schema step and then continues from the conversion preflight. The conversion accepts the snapshot only when it is READ_ONLY and msdb shows that both it and AGB2B_COPY were restored from the run's verified AGB2B backup set. The source used by the preflight is part of the plan hash, so it cannot change between the preflight and the apply. Production changes made after the backup are not in the COPY, so the real cutover still needs a fresh backup with the production writers stopped.
 
+**Snapshot from the start (recommended for rehearsals while production keeps writing):**
+
+```bat
+deployment\refresh-and-migrate.cmd -Mode Refresh -ConversionSource AGB2B_SOURCE_SNAPSHOT
+```
+
+After the NAMA schema step, the run restores its own verified AGB2B backup, the same backup set that `AGB2B_COPY` was restored from, as the new READ_ONLY `AGB2B_SOURCE_SNAPSHOT`. The conversion preflight, apply and verify then read only that snapshot.
+
+On `-Mode Resume -ConversionSource AGB2B_SOURCE_SNAPSHOT`:
+- The existing snapshot is re-proven and never restored again.
+- A missing snapshot is restored only while the conversion is not yet applied.
+- After the apply, a missing snapshot or one not proven to come from this run stops the run before anything is read.
+
+The restore needs free disk space for one more full copy of AGB2B.
+
 The snapshot is temporary. Remove it once the run is complete (or if you abandon the snapshot before the conversion is applied):
 
 ```bat
