@@ -44,6 +44,7 @@ def get_student_report_catalog(request_data, user_info):
             include_advisor_reports=True,
             package_name=request_data.get("package_name"),
             require_report_permission=False,
+            include_quality=True,  # the gateway admits ins/sch/con/ocon with student access only
         )
         return get_tracking_code(), catalog, ""
     except Exception as e:

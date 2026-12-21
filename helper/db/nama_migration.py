@@ -290,8 +290,49 @@ def migration_nama_pricing(conn, cursor, dry_run: bool) -> None:
     print("APPLIED: nama_price_state ready (unconfigured unless already set)")
 
 
+ATTEMPT_QUALITY_SQL = """
+    CREATE TABLE {schema}.[nama_attempt_quality] (
+        [id] INT IDENTITY(1, 1) PRIMARY KEY,
+        [attempt_id] INT NOT NULL,
+        [stu_user_id] INT NOT NULL,
+        [package_name] NVARCHAR(50) NOT NULL,
+        [attempt_no] INT NOT NULL,
+        [status] VARCHAR(20) NOT NULL,
+        [fast_responses] BIT NOT NULL DEFAULT 0,
+        [repeated_answers] BIT NOT NULL DEFAULT 0,
+        [rule_version] VARCHAR(40) NULL,
+        [details_json] NVARCHAR(MAX) NOT NULL DEFAULT N'{{}}',
+        [evaluated_at] DATETIME NULL,
+        [created_time] DATETIME NULL DEFAULT GETDATE(),
+        [edited_time] DATETIME NULL DEFAULT GETDATE(),
+        CONSTRAINT [uq_nama_attempt_quality_attempt] UNIQUE ([attempt_id]),
+        CONSTRAINT [uq_nama_attempt_quality_identity] UNIQUE ([stu_user_id], [package_name], [attempt_no]),
+        CONSTRAINT [fk_nama_attempt_quality_attempt]
+            FOREIGN KEY ([attempt_id]) REFERENCES {schema}.[nama_package_attempt]([id]),
+        CONSTRAINT [fk_nama_attempt_quality_student] FOREIGN KEY ([stu_user_id]) REFERENCES {schema}.[stu]([user_id]),
+        CONSTRAINT [ck_nama_attempt_quality_status]
+            CHECK ([status] IN ('confirmed_clear', 'flagged', 'not_evaluated')),
+        CONSTRAINT [ck_nama_attempt_quality_details] CHECK (ISJSON([details_json]) = 1)
+    );
+    CREATE INDEX [ix_nama_attempt_quality_status] ON {schema}.[nama_attempt_quality] ([status], [stu_user_id])
+"""
+
+# Existing completed attempts start as confirmed_clear: no calculation and no answer scan.
+# Attempts whose report job is in flight are evaluated by the report workflow instead.
+ATTEMPT_QUALITY_SEED_SQL = """
+    INSERT INTO {schema}.[nama_attempt_quality]
+        ([attempt_id], [stu_user_id], [package_name], [attempt_no], [status],
+         [fast_responses], [repeated_answers], [details_json], [created_time], [edited_time])
+    SELECT a.[id], a.[stu_user_id], a.[package_name], a.[attempt_no], 'confirmed_clear',
+           0, 0, '{{}}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+    FROM {schema}.[nama_package_attempt] AS a
+    WHERE a.[state] = 'completed'
+      AND a.[report_status] NOT IN ('pending', 'queued', 'generating')
+      AND NOT EXISTS (SELECT 1 FROM {schema}.[nama_attempt_quality] AS q WHERE q.[attempt_id] = a.[id])
+"""
+
 # Staged tables outside the NAMA readiness gate (created by their own migration step).
-EXTRA_TABLES = {"admin_session": ADMIN_SESSION_SQL, **PRICING_TABLES}
+EXTRA_TABLES = {"admin_session": ADMIN_SESSION_SQL, "nama_attempt_quality": ATTEMPT_QUALITY_SQL, **PRICING_TABLES}
 
 
 def migration_admin_session(conn, cursor, dry_run: bool) -> None:
@@ -307,6 +348,30 @@ def migration_admin_session(conn, cursor, dry_run: bool) -> None:
     cursor.execute(sql)
     conn.commit()
     print("APPLIED: created admin_session")
+
+
+def migration_nama_attempt_quality(conn, cursor, dry_run: bool) -> None:
+    """Attempt quality indicators (NAMA-10): the table, then the historical initialisation.
+
+    Additive and idempotent. On a database converted earlier (AGB2B_COPY) this seeds every
+    completed attempt; in a full refresh it runs before the conversion, which seeds its own.
+    """
+    schema = quote_identifier(get_table_schema(cursor, "nama_package_attempt"))
+    if table_exists(cursor, "nama_attempt_quality"):
+        print("SKIP: nama_attempt_quality already exists")
+    elif dry_run:
+        print("DRY RUN: create nama_attempt_quality")
+        print(ATTEMPT_QUALITY_SQL.format(schema=schema).strip())
+    else:
+        cursor.execute(ATTEMPT_QUALITY_SQL.format(schema=schema))
+        conn.commit()
+        print("APPLIED: created nama_attempt_quality")
+    if dry_run:
+        print("DRY RUN: initialise completed attempts without a quality row as confirmed_clear")
+        return
+    cursor.execute(ATTEMPT_QUALITY_SEED_SQL.format(schema=schema))
+    print(f"APPLIED: {cursor.rowcount} existing completed attempts initialised as confirmed_clear")
+    conn.commit()
 
 
 def migration_nama_default_policies(conn, cursor, dry_run: bool) -> None:
@@ -379,6 +444,7 @@ NAMA_MIGRATIONS: tuple[Migration, ...] = (
     Migration("2027_02_01_allow_nama_purchase_items", migration_allow_nama_order_items),
     Migration("2027_03_01_create_admin_session", migration_admin_session),
     Migration("2027_03_10_create_nama_pricing", migration_nama_pricing),
+    Migration("2027_04_01_create_nama_attempt_quality", migration_nama_attempt_quality),
 )
 
 

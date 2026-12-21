@@ -30,7 +30,7 @@ from sqlalchemy import inspect, select, update
 from sqlalchemy.orm import Session
 
 import config
-from helper import nama
+from helper import nama, nama_quality
 from helper.db.sqlalchemy.models import (
     NamaEntitlement,
     NamaPackageAttempt,
@@ -641,9 +641,17 @@ def history(
         adopt_legacy_attempt(session, entitlement)
         attempts = attempts_of(session, stu_user_id, name)
         report_allowed = include_reports and (not student_api or _report_flag(session, stu_user_id, name) == 1)
+        # NAMA-10: response-quality indicators are for authorised managers only, never students.
+        quality = (
+            {}
+            if student_api
+            else nama_quality.views_for(session, (item.id for item in attempts if item.state == "completed"))
+        )
         items = []
         for attempt in attempts:
             item = view(attempt)
+            if attempt.id in quality:
+                item["quality"] = quality[attempt.id]
             reports = []
             if report_allowed and attempt.state == "completed" and name in REPORT_FILES:
                 for report_key, file_name in REPORT_FILES[name].items():

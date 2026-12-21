@@ -618,7 +618,7 @@ def build_plan(source: SourceState, session: Session, *, source_database: str, t
 
 def apply_plan(session: Session, plan: Plan, expected_plan_sha: str) -> str:
     """Write the conversion in the caller's transaction. Returns 'applied' or 'already_applied'."""
-    from helper import nama, nama_attempts
+    from helper import nama, nama_attempts, nama_quality
     from helper.db.sqlalchemy.models import (
         CapacityPackage,
         NamaConversionRun,
@@ -690,6 +690,8 @@ def apply_plan(session: Session, plan: Plan, expected_plan_sha: str) -> str:
             select(NamaEntitlement).where(NamaEntitlement.assignment_id == assignment.id)
         ).scalars():
             nama_attempts.adopt_legacy_attempt(session, entitlement)
+    # NAMA-10: the adopted completed attempts start as confirmed_clear (no calculation).
+    nama_quality.seed_historical(session)
 
     if plan.cancel_orders:
         session.execute(
@@ -729,6 +731,7 @@ def verify(session: Session, source: SourceState, *, mark: bool = True) -> list[
         CapacityLog,
         CapacityPackage,
         NamaAssignment,
+        NamaAttemptQuality,
         NamaConversionRun,
         NamaEntitlement,
         NamaPackageAttempt,
@@ -852,6 +855,16 @@ def verify(session: Session, source: SourceState, *, mark: bool = True) -> list[
         problem("nama_ledger_differs")  # one conversion row per account, nothing else
     if summary.get("nama_units_total") != sum(int(row.total_allowed or 0) for row in nama_rows.values()):
         problem("summary_differs")
+    if session.execute(
+        select(func.count())
+        .select_from(NamaPackageAttempt)
+        .where(
+            NamaPackageAttempt.origin == "legacy_adopted",
+            NamaPackageAttempt.state == "completed",
+            ~select(NamaAttemptQuality.id).where(NamaAttemptQuality.attempt_id == NamaPackageAttempt.id).exists(),
+        )
+    ).scalar_one():
+        problem("attempt_quality_missing")  # NAMA-10 initialisation of converted attempts
     if not problems and mark and run.state != "verified":
         run.state = "verified"
         run.verified_at = datetime.now()

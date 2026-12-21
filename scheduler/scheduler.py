@@ -1212,6 +1212,12 @@ class AGReportScheduler:
                     attempt = nama_attempts.legacy_job_attempt(session, user_id, kind)
                 if attempt is not None:
                     nama_attempts.set_report_status(session, attempt.id, "generating")
+            if attempt is not None:
+                # NAMA-10: response-quality indicators of the completed attempt, before its
+                # report is published. Idempotent and never fatal; scores are untouched.
+                from helper import nama_quality
+
+                nama_quality.ensure_evaluated(session_scope, attempt.id)
             runtime_provider = self._validate_quiz_data(
                 user_id, kind, storage_kind=attempt.storage_kind if attempt is not None else None
             )

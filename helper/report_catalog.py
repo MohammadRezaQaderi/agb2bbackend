@@ -196,8 +196,20 @@ def build_student_report_catalog(
     product_filter: str | None = None,
     require_report_permission: bool = True,
     education_level: str | None = None,
+    quality_by_package: dict[str, dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
+    """Report products of one student.
+
+    ``quality_by_package`` (NAMA-10, authorised managers only) adds a ``quality`` entry for
+    the attempt each package's downloads resolve to; without it the payload is unchanged.
+    """
     products = []
+
+    def with_quality(item: dict[str, Any], package_name: str) -> dict[str, Any]:
+        if quality_by_package is not None:
+            item["quality"] = quality_by_package.get(package_name)
+        return item
+
     requested_product = str(product_filter or "").strip().upper()
 
     for package_name, definition in CORE_REPORT_PRODUCTS.items():
@@ -248,7 +260,7 @@ def build_student_report_catalog(
             [report["status"] for report in reports],
             base_status,
         )
-        products.append(
+        product = with_quality(
             {
                 "code": package_name,
                 **{key: value for key, value in definition.items() if key != "reports"},
@@ -259,8 +271,10 @@ def build_student_report_catalog(
                 "status": status,
                 "status_message": REPORT_STATUS_MESSAGES[status],
                 "reports": reports,
-            }
+            },
+            package_name,
         )
+        products.append(product)
 
     psy_reports = []
     psy_permissions = []
@@ -325,21 +339,20 @@ def build_student_report_catalog(
                 and file_available(package_name, file_name)
             ):
                 report_status = "ready"
-            psy_reports.append(
-                {
-                    "id": f"{package_name.lower()}-{report_key}",
-                    "title": report_meta["title"].format(title=title),
-                    "icon": report_meta["icon"],
-                    "package_name": package_name,
-                    "download_action": "get_psy_pdf",
-                    "report_key": report_key,
-                    "file_name": file_name,
-                    "download_name": f"{report_meta['download'].format(title=title)}.pdf",
-                    "status": report_status,
-                    "status_message": REPORT_STATUS_MESSAGES[report_status],
-                    "can_download": report_status == "ready",
-                }
-            )
+            report_entry = {
+                "id": f"{package_name.lower()}-{report_key}",
+                "title": report_meta["title"].format(title=title),
+                "icon": report_meta["icon"],
+                "package_name": package_name,
+                "download_action": "get_psy_pdf",
+                "report_key": report_key,
+                "file_name": file_name,
+                "download_name": f"{report_meta['download'].format(title=title)}.pdf",
+                "status": report_status,
+                "status_message": REPORT_STATUS_MESSAGES[report_status],
+                "can_download": report_status == "ready",
+            }
+            psy_reports.append(with_quality(report_entry, package_name))
 
     if psy_reports:
         status = _product_status(
