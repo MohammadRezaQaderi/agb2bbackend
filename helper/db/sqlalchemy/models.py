@@ -843,6 +843,35 @@ class NamaPackageAttempt(Base, TimestampMixin):
 
 
 
+class NamaAttemptQuality(Base, TimestampMixin):
+    """Response-quality indicators of one completed package attempt (NAMA-10).
+
+    One row per ``nama_package_attempt``; evaluated per questionnaire, stored per attempt.
+    ``details_json`` holds per-questionnaire aggregates only, never answers.
+    """
+
+    __tablename__ = "nama_attempt_quality"
+    __table_args__ = (
+        UniqueConstraint("attempt_id", name="uq_nama_attempt_quality_attempt"),
+        UniqueConstraint("stu_user_id", "package_name", "attempt_no", name="uq_nama_attempt_quality_identity"),
+        CheckConstraint(
+            "status IN ('confirmed_clear', 'flagged', 'not_evaluated')", name="ck_nama_attempt_quality_status"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attempt_id: Mapped[int] = mapped_column(ForeignKey("nama_package_attempt.id"), nullable=False)
+    stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), nullable=False)
+    package_name: Mapped[str] = mapped_column(Unicode(50), nullable=False)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    fast_responses: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    repeated_answers: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    rule_version: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    details_json: Mapped[str] = mapped_column(UnicodeText, nullable=False, default="{}")
+    evaluated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class NamaConversionRun(Base, TimestampMixin):
     """The one legacy AG/SCL -> NAMA conversion of this database (NAMA-04).
 

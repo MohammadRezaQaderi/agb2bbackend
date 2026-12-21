@@ -40,7 +40,9 @@ def load_student_report_catalog(
     include_advisor_reports: bool = False,
     package_name: str | None = None,
     require_report_permission: bool = True,
+    include_quality: bool = False,
 ) -> dict[str, Any]:
+    """``include_quality`` is for authorised non-student viewers only (NAMA-10)."""
     access = _parse_access(raw_access)
     requested_package = str(package_name or "").strip().upper()
 
@@ -85,6 +87,9 @@ def load_student_report_catalog(
                 kind=package_name,
             )
             queue_statuses[package_name] = queue_info.get("status") if queue_info else None
+        quality_by_package = None
+        if include_quality and config.NAMA_ENABLED:
+            quality_by_package = _quality_by_package(session, user_id, package_names)
 
     attempts_by_package = {package_name: [] for package_name in package_names}
     for attempt in attempts:
@@ -107,4 +112,20 @@ def load_student_report_catalog(
         product_filter=requested_package,
         require_report_permission=require_report_permission,
         education_level=education[0],
+        quality_by_package=quality_by_package,
     )
+
+
+def _quality_by_package(session, user_id: int, package_names: list[str]) -> dict[str, dict[str, Any] | None]:
+    """Quality of the attempt a package's downloads resolve to (its latest completed one)."""
+    from helper import nama_attempts, nama_quality
+
+    resolved = {}
+    for package_name in package_names:
+        attempt = nama_attempts.download_attempt(session, user_id, package_name, None)
+        resolved[package_name] = attempt
+    views = nama_quality.views_for(session, (attempt.id for attempt in resolved.values() if attempt is not None))
+    return {
+        package_name: None if attempt is None else {"attempt_no": attempt.attempt_no, **views[attempt.id]}
+        for package_name, attempt in resolved.items()
+    }
