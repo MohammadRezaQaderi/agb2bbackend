@@ -413,7 +413,13 @@ Invoke-TestCase 'Refresh converts from its own read-only snapshot, restored once
     Assert-Order @('migration','nama-schema','snapshot-restore','conversion-preflight','pre-conversion-backup','conversion-apply','conversion-verify','reports','completion-gates')
     $restores=@($script:SqlLog | Where-Object { $_ -match '^RESTORE DATABASE \[AGB2B_SOURCE_SNAPSHOT\]' })
     Assert-Equal $restores.Count 1 'The snapshot is restored exactly once'
-    Assert-True ($restores[0] -match 'verified-source\.bak' -and $restores[0] -notmatch 'REPLACE') "From the run's own verified backup, never REPLACE ($($restores[0]))"
+    $run=Get-Content $script:StateFile -Raw | ConvertFrom-Json
+    Assert-True ([bool]$run.backup_path -and [bool]$run.backup_set_guid) 'The run recorded its verified source backup'
+    Assert-True ($restores[0].StartsWith('RESTORE DATABASE [AGB2B_SOURCE_SNAPSHOT] FROM DISK=N''' + ([string]$run.backup_path).Replace("'","''") + ''' WITH CHECKSUM, RECOVERY, MOVE')) "From exactly this run's verified backup ($($restores[0]))"
+    Assert-True ($restores[0] -notmatch 'REPLACE') 'Never REPLACE'
+    Assert-True ($restores[0] -notmatch '\[AGB2B\]|\[AGB2B_COPY\]') 'The restore targets only the snapshot'
+    Assert-True (@($script:SqlLog | Where-Object { $_ -match '^(RESTORE DATABASE|ALTER DATABASE|DROP DATABASE|BACKUP DATABASE) \[AGB2B\]' }).Count -eq 0) 'Production AGB2B is never restored, altered, dropped or backed up into'
+    Assert-True ($script:ConversionArgs -match ('--source-backup-set-guid ' + [regex]::Escape(([string]$run.backup_set_guid).Trim('{}')))) "The conversion proves the run's backup set ($script:ConversionArgs)"
     Assert-True (@($script:SqlLog | Where-Object { $_ -match 'ALTER DATABASE \[AGB2B_SOURCE_SNAPSHOT\] SET READ_ONLY' }).Count -eq 1) 'The snapshot is read-only'
     Assert-True ($script:ConversionArgs -match '--source-database AGB2B_SOURCE_SNAPSHOT .*--source-backup-set-guid backup-guid') "Verify reads the snapshot ($script:ConversionArgs)"
     Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'complete' 'The run completes'
