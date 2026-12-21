@@ -418,7 +418,12 @@ Invoke-TestCase 'Refresh converts from its own read-only snapshot, restored once
     Assert-True ($restores[0].StartsWith('RESTORE DATABASE [AGB2B_SOURCE_SNAPSHOT] FROM DISK=N''' + ([string]$run.backup_path).Replace("'","''") + ''' WITH CHECKSUM, RECOVERY, MOVE')) "From exactly this run's verified backup ($($restores[0]))"
     Assert-True ($restores[0] -notmatch 'REPLACE') 'Never REPLACE'
     Assert-True ($restores[0] -notmatch '\[AGB2B\]|\[AGB2B_COPY\]') 'The restore targets only the snapshot'
-    Assert-True (@($script:SqlLog | Where-Object { $_ -match '^(RESTORE DATABASE|ALTER DATABASE|DROP DATABASE|BACKUP DATABASE) \[AGB2B\]' }).Count -eq 0) 'Production AGB2B is never restored, altered, dropped or backed up into'
+    # [AGB2B] matches only the exact production identifier (not [AGB2B_COPY] or [AGB2B_SOURCE_SNAPSHOT]).
+    # The only statement allowed to name it is the run's single read-only COPY_ONLY verified source backup.
+    $production=@($script:SqlLog | Where-Object { $_ -match '\[AGB2B\]' })
+    Assert-Equal $production.Count 1 "Production AGB2B is named only by its one source backup ($($production -join ' | '))"
+    Assert-Equal $production[0] ('BACKUP DATABASE [AGB2B] TO DISK=N''' + ([string]$run.backup_path).Replace("'","''") + ''' WITH COPY_ONLY,CHECKSUM,COMPRESSION,INIT,STATS=5;') 'Production AGB2B is only read by a COPY_ONLY backup to this run''s backup file'
+    Assert-True (@($script:SqlLog | Where-Object { $_ -match '^(RESTORE|ALTER|DROP|CREATE) DATABASE \[AGB2B\]|^BACKUP LOG|^USE \[AGB2B\]' }).Count -eq 0) 'Production AGB2B is never restored, altered, dropped, created or log-backed-up'
     Assert-True ($script:ConversionArgs -match ('--source-backup-set-guid ' + [regex]::Escape(([string]$run.backup_set_guid).Trim('{}')))) "The conversion proves the run's backup set ($script:ConversionArgs)"
     Assert-True (@($script:SqlLog | Where-Object { $_ -match 'ALTER DATABASE \[AGB2B_SOURCE_SNAPSHOT\] SET READ_ONLY' }).Count -eq 1) 'The snapshot is read-only'
     Assert-True ($script:ConversionArgs -match '--source-database AGB2B_SOURCE_SNAPSHOT .*--source-backup-set-guid backup-guid') "Verify reads the snapshot ($script:ConversionArgs)"
