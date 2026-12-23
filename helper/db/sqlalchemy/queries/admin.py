@@ -22,6 +22,7 @@ from helper.db.sqlalchemy.models import (
     Student,
     User,
 )
+from helper.log_sanitizer import clip
 
 
 def count_admins(session: Session) -> int:
@@ -47,6 +48,18 @@ def create_admin(session: Session, admin_name: str, token_hash: str, created_by:
     return admin.id
 
 
+def _log_phone(value: Any) -> str | None:
+    """A phone that fits ``admin_logs.target_phone`` (12 characters). A longer one is stored
+    without its ``+`` and separators; if it still does not fit it is left empty rather than cut
+    into another number. The value as sent stays in ``request_data``."""
+    if value is None or isinstance(value, (dict, list, tuple)):
+        return None
+    phone = str(value)
+    if len(phone) > 12:
+        phone = "".join(char for char in phone if char.isdigit())
+    return phone if 0 < len(phone) <= 12 else None
+
+
 def create_admin_log(
     session: Session,
     admin_id: int | None,
@@ -59,16 +72,17 @@ def create_admin_log(
     response_message: str | None,
     tracking_code: str | None,
 ) -> int:
+    # Fitted to the columns: SQL Server refuses the whole row when one value is too long.
     admin_log = AdminLog(
         admin_id=admin_id,
-        admin_name=admin_name,
-        action_type=action_type,
-        target_phone=target_phone,
+        admin_name=clip(admin_name, 100),
+        action_type=clip(action_type, 100),
+        target_phone=_log_phone(target_phone),
         target_user_id=target_user_id,
         request_data=request_data,
-        response_status=response_status,
-        response_message=response_message,
-        tracking_code=tracking_code,
+        response_status=clip(response_status, 20),
+        response_message=clip(response_message, 500),
+        tracking_code=clip(tracking_code, 100),
     )
     session.add(admin_log)
     session.flush()

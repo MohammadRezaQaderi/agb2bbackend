@@ -44,9 +44,9 @@ async def run_endpoint(endpoint: str, func_name: str, method_type: str, handler:
     try:
         return await _maybe_await(handler())
     except KeyError as exc:
-        return await service_errors.key_error_logging(endpoint, func_name, str(exc), method_type)
+        return await service_errors.key_error_logging(endpoint, func_name, str(exc), method_type, error=exc)
     except Exception as exc:
-        return await service_errors.exception_error_logging(endpoint, func_name, str(exc), method_type)
+        return await service_errors.exception_error_logging(endpoint, func_name, str(exc), method_type, error=exc)
 
 
 async def dispatch_single_action(

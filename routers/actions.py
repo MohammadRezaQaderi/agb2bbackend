@@ -410,4 +410,15 @@ async def _dispatch_admin_action(request: Request):
     if admin_context.get("auth") != "session" and action not in ADMIN_STATIC_TOKEN_ACTIONS:
         return service_errors.not_auth_return(message="شما به این سرویس دسترسی ندارید.", method_type=method_type)
 
-    return handler(request_data=request_data, admin_context=admin_context, action_type=action)
+    try:
+        return handler(request_data=request_data, admin_context=admin_context, action_type=action)
+    except Exception as exc:
+        # run_endpoint logs the error and answers; the log keeps who did what (never the token).
+        service_errors.attach_error_context(
+            exc,
+            action_type=action,
+            admin_id=admin_context.get("id"),
+            admin_name=admin_context.get("admin_name"),
+            admin_auth=admin_context.get("auth"),
+        )
+        raise

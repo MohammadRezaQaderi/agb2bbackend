@@ -14,7 +14,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Integer, and_, case, cast, func, inspect, or_, select, true
+from sqlalchemy import Integer, and_, case, cast, false, func, inspect, or_, select, true
 
 import config
 from helper import nama
@@ -182,7 +182,7 @@ def dashboard(request_data, admin_context=None, action_type="ag_admin_dashboard"
                 ).all()
             )
             students_total, students_active = session.execute(
-                select(func.count(), func.sum(case((Student.is_archived.is_(True), 0), else_=1))).select_from(Student)
+                select(func.count(), func.sum(case((Student.is_archived == true(), 0), else_=1))).select_from(Student)
             ).one()
             by_owner_role = [
                 {"role": role, "students": int(count)}
@@ -190,7 +190,7 @@ def dashboard(request_data, admin_context=None, action_type="ag_admin_dashboard"
                     select(User.role, func.count())
                     .select_from(Student)
                     .join(User, User.user_id == Student.owner_user_id)
-                    .where(Student.is_archived.is_(False))
+                    .where(Student.is_archived == false())
                     .group_by(User.role)
                 ).all()
                 if role in ACCOUNT_ROLES
@@ -325,7 +325,7 @@ def _student_counts(session, ids: list[int]) -> dict[int, dict[str, int]]:
         select(
             Student.owner_user_id,
             func.count(),
-            func.sum(case((Student.is_archived.is_(True), 0), else_=1)),
+            func.sum(case((Student.is_archived == true(), 0), else_=1)),
         )
         .where(Student.owner_user_id.in_(ids))
         .group_by(Student.owner_user_id)
@@ -716,7 +716,7 @@ def _require_pricing_schema(session) -> None:
         raise PanelError("جدول‌های قیمت‌گذاری هنوز ایجاد نشده‌اند (مرحله 2027_03_10_create_nama_pricing).")
 
 
-def save_pricing_draft(request_data, admin_context=None, action_type="ag_admin_save_pricing_draft") -> dict:
+def save_pricing_draft(request_data, admin_context=None, action_type="ag_admin_save_pricing_draft", audit=None) -> dict:
     """Save a validated tier table as an immutable, inactive schedule."""
     from helper import nama_pricing
 
@@ -728,12 +728,14 @@ def save_pricing_draft(request_data, admin_context=None, action_type="ag_admin_s
             _require_pricing_schema(session)
             schedule_id = nama_pricing.save_draft(session, admin_id, data.get("tiers"), data.get("note"))
             tiers = nama_pricing.tier_ranges(nama_pricing._schedule_tiers(session, schedule_id))
+            if audit is not None:
+                audit.record(session)
         return {"schedule_id": schedule_id, "version": nama_pricing.schedule_version(schedule_id), "tiers": tiers}
 
     return _pricing_call("INSERT", work)
 
 
-def activate_pricing(request_data, admin_context=None, action_type="ag_admin_activate_pricing") -> dict:
+def activate_pricing(request_data, admin_context=None, action_type="ag_admin_activate_pricing", audit=None) -> dict:
     """Publish a saved schedule, or close checkout with ``schedule_id: null``.
 
     Requires ``expected_revision`` (the revision the admin reviewed) and a ``request_key``."""
@@ -750,6 +752,8 @@ def activate_pricing(request_data, admin_context=None, action_type="ag_admin_act
             result = nama_pricing.activate(
                 session, admin_id, data.get("schedule_id"), data.get("expected_revision"), data.get("request_key")
             )
+            if audit is not None:
+                audit.record(session)
         return {**result, "checkout_open": bool(config.NAMA_ENABLED and result["active_schedule_id"] is not None)}
 
     return _pricing_call("UPDATE", work)

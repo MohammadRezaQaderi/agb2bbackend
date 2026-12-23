@@ -19,6 +19,7 @@ from helper import nama
 from helper.api_responses import business_error, service_response
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.models import NamaAssignment
+from helper.log_sanitizer import exception_text
 from helper.tracking import get_tracking_code
 
 logger = logging.getLogger(__name__)
@@ -46,8 +47,8 @@ def _guarded(method_type: str, work: Callable[[], Any], message: str = "") -> di
         return _ok(method_type, work(), message)
     except nama.NamaError as exc:
         return _error(method_type, exc)
-    except OperationalError:
-        logger.exception("NAMA operation hit a lock or connection error")
+    except OperationalError as exc:
+        logger.error("NAMA operation hit a lock or connection error: %s", exception_text(exc))
         return _error(method_type, nama.NamaError("busy"))
 
 
@@ -75,7 +76,7 @@ def run_idempotent(
                 return nama.replay(existing, action, target)
             request = nama.open_request(session, actor, key, action, target)
             return work(session, request)
-    except IntegrityError:
+    except IntegrityError as exc:
         # A concurrent request with the same key, or a constraint (e.g. one NAMA per student)
         # that the other request satisfied first. The transaction was rolled back entirely.
         with session_scope() as session:
@@ -84,6 +85,7 @@ def run_idempotent(
                 return nama.replay(existing, action, target)
         if on_conflict is not None:
             on_conflict()
+        logger.error("NAMA %s was rolled back by a constraint: %s", action, exception_text(exc))
         raise nama.NamaError("busy") from None
 
 
@@ -99,7 +101,18 @@ def _account(phone: Any) -> dict:
         return nama.account_by_phone(session, str(phone or ""))
 
 
-def admin_charge(request_data: dict, admin_context=None) -> dict:
+CHARGED = "ظرفیت نما با موفقیت افزوده شد."
+POLICY_CHANGED = "سیاست دسترسی حساب به‌روزرسانی شد."
+
+
+def _audited(audit, session, result: dict, user_id: int, message: str) -> dict:
+    """Commit the admin audit row together with the change it describes."""
+    if audit is not None:
+        audit.record(session, target_user_id=user_id, message=message)
+    return result
+
+
+def admin_charge(request_data: dict, admin_context=None, audit=None) -> dict:
     def work():
         reason = request_data.get("reason")
         if reason is not None and (not isinstance(reason, str) or len(reason.strip()) > 300):
@@ -111,11 +124,17 @@ def admin_charge(request_data: dict, admin_context=None) -> dict:
             request_data.get("request_key"),
             "admin_charge",
             f"account:{account['user_id']}:count:{request_data.get('count')}",
-            lambda session, request: nama.charge(session, request, account["user_id"], request_data.get("count")),
+            lambda session, request: _audited(
+                audit,
+                session,
+                nama.charge(session, request, account["user_id"], request_data.get("count")),
+                account["user_id"],
+                CHARGED,
+            ),
         )
         return {"user_id": account["user_id"], **result}
 
-    return _guarded("UPDATE", work, "ظرفیت نما با موفقیت افزوده شد.")
+    return _guarded("UPDATE", work, CHARGED)
 
 
 def admin_get_balance(request_data: dict, admin_context=None) -> dict:
@@ -136,7 +155,7 @@ def admin_get_policy(request_data: dict, admin_context=None) -> dict:
     return _guarded("SELECT", work)
 
 
-def admin_set_policy(request_data: dict, admin_context=None) -> dict:
+def admin_set_policy(request_data: dict, admin_context=None, audit=None) -> dict:
     def work():
         account = _account(request_data.get("phone"))
         changes = {field: request_data.get(field) for field in ("ag", "scl", "psy_default", "psy")}
@@ -146,10 +165,16 @@ def admin_set_policy(request_data: dict, admin_context=None) -> dict:
             key,
             "policy_update",
             f"account:{account['user_id']}",
-            lambda session, request: _policy_work(session, request, account["user_id"], changes),
+            lambda session, request: _audited(
+                audit,
+                session,
+                _policy_work(session, request, account["user_id"], changes),
+                account["user_id"],
+                POLICY_CHANGED,
+            ),
         )
 
-    return _guarded("UPDATE", work, "سیاست دسترسی حساب به‌روزرسانی شد.")
+    return _guarded("UPDATE", work, POLICY_CHANGED)
 
 
 def _policy_work(session, request, owner_user_id, changes):

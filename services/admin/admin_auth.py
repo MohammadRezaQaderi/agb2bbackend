@@ -23,6 +23,7 @@ import config
 from helper.api_responses import api_error, api_success
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.models import Admin, AdminLog, AdminSession
+from helper.log_sanitizer import exception_text
 from helper.tracking import get_tracking_code
 
 logger = logging.getLogger(__name__)
@@ -215,5 +216,5 @@ def _audit(admin_id, admin_name, action_type, status, message) -> None:
                 response_message=message,
                 tracking_code=None,
             )
-    except Exception:
-        logger.exception("Admin sign-in audit failed")
+    except Exception as exc:
+        logger.error("Admin sign-in audit failed: %s", exception_text(exc))
