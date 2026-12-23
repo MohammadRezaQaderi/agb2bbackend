@@ -50,7 +50,8 @@ async def key_error_logging(
                 error_p=f"{error_message} با اطلاعات شما ارسال نشده است.",
             )
     except Exception:
-        logger.exception("key_error_logging failed")
+        # The database log is unavailable: keep the original error in the process log.
+        logger.exception("key_error_logging failed; original error at %s (%s): %s", end_point, func_name, error_message)
 
     return key_error_message_return(error_message, method_type)
 
@@ -74,7 +75,8 @@ async def exception_error_logging(
                 error_p=str(error_message),
             )
     except Exception:
-        logger.exception("exception_error_logging failed")
+        # The database log is unavailable: keep the original error in the process log.
+        logger.exception("exception_error_logging failed; original error at %s (%s): %s", end_point, func_name, error_message)
 
     return exception_error_message_return(error_message, method_type)
 
@@ -100,4 +102,5 @@ def service_exception_error_logging(
                 error_p=str(error_message),
             )
     except Exception:
-        logger.exception("service_exception_error_logging failed")
+        # The database log is unavailable: keep the original error in the process log.
+        logger.exception("service_exception_error_logging failed; original error at %s (%s): %s", end_point, func_name, error_message)

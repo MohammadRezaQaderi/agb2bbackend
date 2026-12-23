@@ -14,7 +14,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Integer, and_, case, cast, func, inspect, or_, select, true
+from sqlalchemy import Integer, and_, case, cast, false, func, inspect, or_, select, true
 
 import config
 from helper import nama
@@ -182,7 +182,7 @@ def dashboard(request_data, admin_context=None, action_type="ag_admin_dashboard"
                 ).all()
             )
             students_total, students_active = session.execute(
-                select(func.count(), func.sum(case((Student.is_archived.is_(True), 0), else_=1))).select_from(Student)
+                select(func.count(), func.sum(case((Student.is_archived == true(), 0), else_=1))).select_from(Student)
             ).one()
             by_owner_role = [
                 {"role": role, "students": int(count)}
@@ -190,7 +190,7 @@ def dashboard(request_data, admin_context=None, action_type="ag_admin_dashboard"
                     select(User.role, func.count())
                     .select_from(Student)
                     .join(User, User.user_id == Student.owner_user_id)
-                    .where(Student.is_archived.is_(False))
+                    .where(Student.is_archived == false())
                     .group_by(User.role)
                 ).all()
                 if role in ACCOUNT_ROLES
@@ -325,7 +325,7 @@ def _student_counts(session, ids: list[int]) -> dict[int, dict[str, int]]:
         select(
             Student.owner_user_id,
             func.count(),
-            func.sum(case((Student.is_archived.is_(True), 0), else_=1)),
+            func.sum(case((Student.is_archived == true(), 0), else_=1)),
         )
         .where(Student.owner_user_id.in_(ids))
         .group_by(Student.owner_user_id)

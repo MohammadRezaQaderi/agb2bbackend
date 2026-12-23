@@ -18,4 +18,7 @@ def get_engine() -> Engine:
         pool_pre_ping=True,
         pool_recycle=1800,
         future=True,
+        # Error messages are stored in api_logs and the process logs; bound values can hold
+        # phone numbers, names and token hashes. The SQL text and the driver error stay.
+        hide_parameters=True,
     )
