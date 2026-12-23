@@ -45,6 +45,41 @@ change capacity, policy, payment, report or conversion rules.
 - Tests assert that neither personal keys nor session tokens appear in `admin_logs` or in
   application logs.
 
+**Audit rows (`admin_logs`)**
+
+- A successful mutation (`ag_nama_charge`, `ag_nama_set_policy`, `ag_change_capacity`,
+  `ag_admin_save_pricing_draft`, `ag_admin_activate_pricing`) commits its audit row in the same
+  transaction. If the row cannot be written, the change is rolled back and the admin gets an error.
+- Refusals, replays, reads and unexpected failures are written in a separate transaction. If that
+  write fails, the outcome goes to the process log. An unexpected failure has status `500` and only
+  the exception type.
+- Values are fitted to the columns. Messages longer than 500 characters end with `…`. A phone
+  longer than 12 characters is stored as digits only, or left empty if it still does not fit; the
+  phone as sent stays in `request_data`.
+
+**Unexpected errors (`api_logs`)**
+
+- `error_p` holds the sanitized message. For endpoint errors `data` holds JSON with `exceptions`
+  (type, message and code locations of the error and its causes) and, for admin actions,
+  `action_type`, `admin_id`, `admin_name` and `admin_auth`. Request data is not included.
+- Messages lose values that drivers copy into them: bound parameters, duplicate-key and truncated
+  values, credentials, tokens, mobile numbers and e-mail addresses.
+- If the row cannot be written, the same sanitized details go to the process log. The logger never
+  raises and never retries through the database.
+
+**Future correlation identifiers (not implemented)**
+
+Error responses keep `tracking_code: null`, because clients test `tracking_code != null` when they
+read responses. A correlation identifier can be added later without changing that field:
+
+1. Generate a random UUID per request in a middleware and keep it in a `ContextVar`. Do not accept
+   the client's value.
+2. Store it as `correlation_id` in the `api_logs.data` JSON and in process log lines. This needs no
+   migration. `admin_logs` has no free metadata column, so linking it needs a new nullable column.
+3. Return it only as an `X-Request-ID` response header. U and S ignore unknown headers. If they are
+   on another origin, reading it there also needs `Access-Control-Expose-Headers`.
+4. Show it in the clients later as a support code. Never reuse `tracking_code` for it.
+
 ### 1c. Recommended IIS, HTTPS, CORS and network restrictions
 
 - Serve the panel and `/ag_api` only over HTTPS. Enable HSTS on the panel's host and redirect

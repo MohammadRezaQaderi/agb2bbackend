@@ -716,7 +716,7 @@ def _require_pricing_schema(session) -> None:
         raise PanelError("جدول‌های قیمت‌گذاری هنوز ایجاد نشده‌اند (مرحله 2027_03_10_create_nama_pricing).")
 
 
-def save_pricing_draft(request_data, admin_context=None, action_type="ag_admin_save_pricing_draft") -> dict:
+def save_pricing_draft(request_data, admin_context=None, action_type="ag_admin_save_pricing_draft", audit=None) -> dict:
     """Save a validated tier table as an immutable, inactive schedule."""
     from helper import nama_pricing
 
@@ -728,12 +728,14 @@ def save_pricing_draft(request_data, admin_context=None, action_type="ag_admin_s
             _require_pricing_schema(session)
             schedule_id = nama_pricing.save_draft(session, admin_id, data.get("tiers"), data.get("note"))
             tiers = nama_pricing.tier_ranges(nama_pricing._schedule_tiers(session, schedule_id))
+            if audit is not None:
+                audit.record(session)
         return {"schedule_id": schedule_id, "version": nama_pricing.schedule_version(schedule_id), "tiers": tiers}
 
     return _pricing_call("INSERT", work)
 
 
-def activate_pricing(request_data, admin_context=None, action_type="ag_admin_activate_pricing") -> dict:
+def activate_pricing(request_data, admin_context=None, action_type="ag_admin_activate_pricing", audit=None) -> dict:
     """Publish a saved schedule, or close checkout with ``schedule_id: null``.
 
     Requires ``expected_revision`` (the revision the admin reviewed) and a ``request_key``."""
@@ -750,6 +752,8 @@ def activate_pricing(request_data, admin_context=None, action_type="ag_admin_act
             result = nama_pricing.activate(
                 session, admin_id, data.get("schedule_id"), data.get("expected_revision"), data.get("request_key")
             )
+            if audit is not None:
+                audit.record(session)
         return {**result, "checkout_open": bool(config.NAMA_ENABLED and result["active_schedule_id"] is not None)}
 
     return _pricing_call("UPDATE", work)
