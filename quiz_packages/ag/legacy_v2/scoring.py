@@ -8,8 +8,8 @@ Differences from legacy-v1; every other AG scale is scored identically:
 * Correct, wrong and unanswered count those 50 questions, not all 61.
 * The two choices of a classification question (19-32) are correct in either order. legacy-v1
   compared them in the order the student clicked.
-* The norm age is the student's age when Cattell was taken, and a report without a usable birth
-  year or norm value is held (see norms.py).
+* The norm age is the student's age when Cattell was taken, or 14 without a usable birth year.
+  The one unconfirmed norm value holds the report (see norms.py).
 * IQ 85-119 gets its own explanation in Report 1 (see reports.py).
 """
 

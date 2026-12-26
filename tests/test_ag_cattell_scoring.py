@@ -204,23 +204,32 @@ def test_norm_age_is_the_completed_years_at_the_test_clamped_to_the_table(born, 
 
 
 @pytest.mark.parametrize(
-    "born", [None, "", "  ", "0", "90", "139", "abcd", "13.9", "-139", "²²²²", "1390/01/01", "0000", "1299", "2010"]
+    ("born", "reason"),
+    [
+        *[(born, "birth_year_missing") for born in (None, "", "  ")],
+        *[
+            (born, "birth_year_invalid")
+            for born in ("0", "90", "139", "abcd", "13.9", "-139", "²²²²", "1390/01/01", "0000", "1299")
+        ],
+        *[(born, "birth_year_not_before_test_year") for born in ("1405", "1406", "1500", "2010")],
+    ],
 )
-def test_an_unusable_birth_year_holds_the_result(score, born):
-    with pytest.raises(norms.NormAgeError) as held:
-        score(ALL_RIGHT, born=born)
-    assert not (born or "").strip() or born not in str(held.value)
+def test_without_a_usable_birth_year_the_norm_age_is_14_and_says_so(score, born, reason):
+    answers = right(*CATTELL_QUESTION_IDS[:24])
+    labels, counts, _ = score(answers, born=born)
+    assert labels["Cattell_Norm_Age"] == {"source": "default", "reason": reason, "norm_age": 14}
+    assert labels["IQ_Number"] == check_score.iq_scores_ages[14][24][0] and counts == (24, 0, 26)
 
 
-@pytest.mark.parametrize("born", ["1405", "1406", "1500"])
-def test_a_birth_year_from_the_test_year_on_holds_the_result(score, born):
-    with pytest.raises(norms.NormAgeError, match="before the test year"):
-        score(ALL_RIGHT, born=born)
+def test_a_missing_test_date_uses_the_default_age(score):
+    labels = score(ALL_RIGHT, tested=None)[0]
+    assert labels["Cattell_Norm_Age"] == {"source": "default", "reason": "test_date_missing", "norm_age": 14}
 
 
-def test_a_missing_test_date_holds_the_result(score):
-    with pytest.raises(norms.NormAgeError, match="test date"):
-        score(ALL_RIGHT, tested=None)
+def test_the_default_age_can_never_meet_the_unconfirmed_norm(score):
+    assert all(norms.NORMS[norms.DEFAULT_NORM_AGE].values())
+    for count in range(51):
+        score(right(*CATTELL_QUESTION_IDS[:count]), born=None)
 
 
 def test_the_supported_ages_come_from_the_table():
@@ -241,7 +250,13 @@ def test_an_edited_birth_year_changes_a_later_scoring_and_the_basis_is_recorded(
     answers = right(*CATTELL_QUESTION_IDS[:26])
     first, corrected = score(answers, born="1391")[0], score(answers, born="1388")[0]
     assert (first["IQ_Number"], corrected["IQ_Number"]) == (136, 114)
-    assert first["Cattell_Norm_Age"] == {"birth_year": 1391, "test_year": 1405, "age": 13, "norm_age": 13}
+    assert first["Cattell_Norm_Age"] == {
+        "source": "calculated",
+        "birth_year": 1391,
+        "test_year": 1405,
+        "age": 13,
+        "norm_age": 13,
+    }
     assert corrected["Cattell_Norm_Age"]["birth_year"] == 1388
     assert score(answers, born="1391")[0] == first
 
@@ -372,11 +387,10 @@ def test_the_age_impact_query_uses_the_same_ages_as_v2(session):
     session.flush()
     expected = {}
     for user, year in born.items():
-        try:
-            new = norms.norm_age(year, tested[user])["norm_age"]
-        except norms.NormAgeError:
+        new = norms.norm_age(year, tested[user])
+        if new["source"] == "default":
             continue
-        shift = new - min(max(1400 - int(year) - 1, 13), 16)
+        shift = new["norm_age"] - min(max(1400 - int(year) - 1, 13), 16)
         expected[shift] = expected.get(shift, 0) + 1
     session.connection().connection.driver_connection.create_function(
         "JSON_VALUE", 2, lambda value, path: json.loads(value)[path[2:]] if value else None
@@ -403,6 +417,6 @@ def test_v2_reads_the_birth_year_and_the_first_cattell_answer_from_the_database(
     row.created_time = datetime(2026, 3, 20, 12)  # started before Nowruz 1405, finished after it
     add(session, 1, "legacy-v2")
     add(session, 2, "legacy-v2")
-    assert norms.student_norm_age(1) == {"birth_year": 1390, "test_year": 1404, "age": 13, "norm_age": 13}
-    with pytest.raises(norms.NormAgeError, match="test date"):
-        norms.student_norm_age(2)
+    result = norms.student_norm_age(1)
+    assert (result["source"], result["test_year"], result["norm_age"]) == ("calculated", 1404, 13)
+    assert norms.student_norm_age(2)["reason"] == "birth_year_missing"

@@ -7,6 +7,7 @@ a timed section that runs out unanswered. Real package definitions on a syntheti
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
@@ -214,6 +215,21 @@ def test_every_timed_section_running_out_still_opens_the_next_questionnaire(ag, 
     assert expire(CATTELL, ag, question_id=52)[0]
     assert quiz_state(env["db"]) == 2 and stored(env["db"]) == []
     assert answer(62, ag, quiz_id=2)[0]
+
+
+def test_cattell_without_any_answer_is_dated_when_its_last_timer_ends(ag, env, monkeypatch):  # noqa: F811
+    """The scorer takes the test year from this row (quiz_packages/ag/legacy_v2/norms.py)."""
+    from quiz_packages.ag.legacy_v2 import norms
+
+    before = datetime.now()
+    assert expire(CATTELL, ag)[0] and stored(env["db"]) == []
+    created = q(env["db"], select(QuizAttempt.created_time).where(QuizAttempt.user_id == STU_INS))[0][0]
+    assert before <= created <= datetime.now()
+    monkeypatch.setattr(norms, "session_scope", create_session)
+    monkeypatch.setattr(norms, "get_student_birth_date", lambda **_kwargs: "1390")
+    assert norms.student_norm_age(STU_INS) == norms.norm_age("1390", created)
+    assert expire(CATTELL, ag)[0]  # a retry does not move the date
+    assert q(env["db"], select(QuizAttempt.created_time).where(QuizAttempt.user_id == STU_INS)) == [(created,)]
 
 
 def answer_values(engine):
