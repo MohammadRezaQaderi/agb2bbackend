@@ -77,7 +77,7 @@ sqlcmd -S <server> -d AGB2B_COPY -E -b -W -s "|" -f o:65001 -i "%TEMP%\payment_a
 type "%TEMP%\payment_before.txt"
 ```
 
-`tests/powershell/PaymentCleanup.Tests.ps1` runs it, and both scripts below, on a disposable SQL Server LocalDB in CI.
+`tests/powershell/PaymentCleanup.Tests.ps1` runs it, and the three scripts below, on a disposable SQL Server LocalDB in CI.
 
 | Query | Question | Go on with option A when | Otherwise |
 |---|---|---|---|
@@ -94,84 +94,192 @@ type "%TEMP%\payment_before.txt"
 ## 5. The cleanup script
 
 [payment_cleanup_agb2b_copy.sql](payment_cleanup_agb2b_copy.sql) deletes `payment` ids 1-15 and `payment_log`
-ids 1-6 in one transaction. **It rolls back unless the exact commit variable is given.** It stops, and undoes everything, when:
+ids 1-6 on `AGB2B_COPY`, in one transaction, and nothing else. It disables no trigger. It prints only table names,
+counts and one fingerprint.
+
+### What stops it
+
+Each of these undoes everything:
 
 - the server is not `AFRANET-1HD5S7I`, the database is not `AGB2B_COPY`, or the login can't see all dependencies;
-- a foreign key, trigger, view or procedure involves the two tables, or they are replicated or versioned;
-- row counts, ids or results differ from section 0, or a purchase table is no longer empty;
-- any row of a protected table differs after the deletion. Protected: `capacity`, `capacity_package`,
-  `capacity_logs`, `student_package_access`, `stu.access`, the purchase and allocation tables, and the NAMA policy, request,
-  assignment, entitlement and attempt tables. They are compared row by row, not by totals, and stay locked against changes until the end;
-- a lock is not available within 15 seconds;
-- on commit: no `COPY_ONLY` backup with `CHECKSUM` was made in the last 24 hours.
+- a foreign key, trigger, view or procedure involves the two tables, or they are replicated or versioned
+  (dynamic SQL and code in other databases can't be detected);
+- the ids or the counts per result differ from section 0, or a purchase table is no longer empty;
+- on commit: the fingerprint differs from the approved rehearsal;
+- on commit: `msdb` has no record of a `COPY_ONLY` backup with `CHECKSUM` from the last 24 hours;
+- a protected table differs after the deletion;
+- a lock is not available within 15 seconds.
 
-It disables no trigger and prints only table names and counts. Table locks last as long as the script runs.
+### What the fingerprint proves
 
-### Steps
+It is one SHA-256 over every column of all 21 rows. Changing any value, even letter case, changes it. It does not
+reveal the rows. The rehearsal prints it, and the commit requires it.
 
-Mellat and `report-scheduler-*` stay off throughout. `<folder>` must be readable by the SQL Server service.
+**Limit:** the assessment recorded only counts and totals. The fingerprint therefore proves that the rows are
+unchanged *since the approved rehearsal*, not since the assessment. Between those two, only ids, counts per
+result and the other query 2 totals can be compared. What the owner approves is these 21 ids with the
+contents seen by the rehearsal.
 
-1. Get the reviewed files without changing the deployed version:
+### What is compared row by row
+
+Every row, in both directions, before and after the deletion. The 15 entries in the output are:
+
+| Tables | Columns |
+|---|---|
+| `capacity`, `capacity_package`, `capacity_logs`, `student_package_access` | all |
+| `purchase_order`, `purchase_order_item`, `payment_attempt`, `payment_verification`, `capacity_allocation` | all (and they must be empty) |
+| `nama_account_policy`, `nama_request`, `nama_assignment`, `nama_entitlement`, `nama_package_attempt` | all |
+| `stu` | `user_id` and `access` only |
+
+**Not compared:** the other `stu` columns, `nama_conversion_run`, `nama_attempt_quality`, `nama_price_schedule`,
+`nama_price_tier`, `nama_price_state`, `nama_price_activation`, `admin_session`, and every other table such as users,
+answers, scores and reports. The script contains no statement that writes to them, and it stops if the two payment tables
+have a trigger or foreign key that could.
+
+The comparison follows the database collation, so a change only in letter case or trailing spaces of a text column
+would not be seen. Numbers and dates are compared exactly.
+
+### What a rehearsal does
+
+A rehearsal is **not read-only**. It runs both `DELETE` statements inside the transaction, compares the tables, and then rolls back.
+
+- `payment` and `payment_log` are locked exclusively. All tables in the list above, including the whole `stu`
+  table, are locked against writes until the script ends.
+- Requests that need those tables wait or fail meanwhile, which is why the two test APIs are stopped.
+- It writes to the transaction log and `tempdb`, but keeps no data change.
+- On an error, Ctrl+C, a closed window or a lost connection, SQL Server rolls the transaction back.
+
+### Window 1: rehearsal
+
+Mellat and `report-scheduler-*` stay off throughout. Run the commands in one `cmd` window, in the backend test checkout.
+
+1. Get the files. The printed commit must be the reviewed one. This does not change the deployed version:
 
 ```bat
 git fetch origin fix/mellat-payment-recovery
+git rev-parse FETCH_HEAD
 git show FETCH_HEAD:docs/payment_cleanup_agb2b_copy.sql > "%TEMP%\payment_cleanup.sql"
+git show FETCH_HEAD:docs/payment_cleanup_verify_backup.sql > "%TEMP%\payment_verify_backup.sql"
 git show FETCH_HEAD:docs/payment_cleanup_restore.sql > "%TEMP%\payment_restore.sql"
 ```
 
-2. Stop the APIs that use `AGB2B_COPY` (see `pm2 list` for all of them). Leave production running:
+2. Note which processes are online, then stop the two test APIs. If another process uses `AGB2B_COPY`, stop here and review it first:
 
 ```bat
+pm2 list
 pm2 stop ag-test-api-primary-1
 pm2 stop ags-test-student-api-primary-1
 ```
 
-3. Rehearse. Expect `REHEARSAL: rolled back`, 15 and 6 rows, and `unchanged` for 15 protected entries:
+3. Rehearse. Errors also go to the output file:
 
 ```bat
-sqlcmd -S AFRANET-1HD5S7I -d AGB2B_COPY -E -I -b -W -s "|" -v CleanupMode=REHEARSAL -i "%TEMP%\payment_cleanup.sql"
+sqlcmd -S AFRANET-1HD5S7I -d AGB2B_COPY -E -I -b -W -s "|" -v CleanupMode=REHEARSAL ApprovedFingerprint=NONE -i "%TEMP%\payment_cleanup.sql" -o "%TEMP%\payment_rehearsal.txt"
+type "%TEMP%\payment_rehearsal.txt"
 ```
 
-4. Back up and check the backup:
+4. **Restart the APIs whatever step 3 printed**, as below.
 
-```bat
-sqlcmd -S AFRANET-1HD5S7I -d master -E -b -Q "BACKUP DATABASE [AGB2B_COPY] TO DISK = N'<folder>\AGB2B_COPY_before_payment_cleanup.bak' WITH COPY_ONLY, CHECKSUM"
-sqlcmd -S AFRANET-1HD5S7I -d master -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'<folder>\AGB2B_COPY_before_payment_cleanup.bak' WITH CHECKSUM"
-```
+Success is `REHEARSAL: rolled back, nothing was deleted`, 15 and 6 rows, 15 entries marked `unchanged`, and a
+64-character fingerprint. Any other output means the rehearsal failed; keep the file and don't continue.
 
-5. Restore it once under a separate name, as in section 6, to prove that it can be used.
-6. **Only after the owner approves the commit:** run step 3 again with
-   `CleanupMode=COMMIT_21_PAYMENT_ROWS_ON_AGB2B_COPY`. Expect `COMMITTED: 21 rows deleted` and 0 and 0 rows.
-7. Run the assessment again. Queries 3 to 5, 7 to 10 and 13 must equal the first output.
-8. Start the APIs again and check that balances are right and the old transaction list is empty:
+### Restarting the test APIs, also after a failure
+
+The rehearsal never stops or starts a process, so nothing restarts by itself. Wait until `sqlcmd` has returned to the prompt.
+If it hangs, press Ctrl+C once. If the window was closed, open a new one. Then start only the processes that were online before:
 
 ```bat
 pm2 start ag-test-api-primary-1
 pm2 start ags-test-student-api-primary-1
+pm2 list
+curl -f http://localhost:5559/ag_api/health
+curl -f http://localhost:5560/ags_api/health
 ```
 
-## 6. Backup and rollback
+Both must be `online` and both health checks must succeed. If one fails, read
+`pm2 logs <name> --lines 50 --nostream`; a rolled-back rehearsal leaves no data to repair.
 
-- **Before commit:** any failed check rolls everything back. Nothing needs to be restored.
-- **After commit:** never restore over `AGB2B_COPY`; that would undo later capacity changes. Restore the backup as
-  `AGB2B_COPY_PAYMENT_RESTORE` and copy the 21 rows back.
+### Window 2: backup, test restore and commit
 
-Read the logical file names, then restore under the separate name. Don't add `REPLACE`:
+Only after the owner has approved the rehearsal output. The APIs stay stopped from step 1 to step 7, so that the
+backup and the live copy can be compared. **If any step fails, don't commit; restart the APIs.**
+
+The `msdb` check in the script reads metadata only. It does **not** prove that the file exists, that it passes
+`RESTORE VERIFYONLY`, or that it can be restored. Steps 2 to 5 prove that, and a person must review their output.
+
+1. Stop the two test APIs as in window 1.
+2. Choose a new file name. `dir` must report `File Not Found`: SQL Server adds to an existing file, and a later
+   restore would then read the older backup in it. `<folder>` is on the database server and readable by the SQL Server service:
 
 ```bat
-sqlcmd -S AFRANET-1HD5S7I -d master -E -b -W -Q "RESTORE FILELISTONLY FROM DISK = N'<folder>\AGB2B_COPY_before_payment_cleanup.bak'"
-sqlcmd -S AFRANET-1HD5S7I -d master -E -b -Q "RESTORE DATABASE [AGB2B_COPY_PAYMENT_RESTORE] FROM DISK = N'<folder>\AGB2B_COPY_before_payment_cleanup.bak' WITH CHECKSUM, MOVE N'<data name>' TO N'<folder>\payment_restore.mdf', MOVE N'<log name>' TO N'<folder>\payment_restore.ldf'"
+dir "<folder>\<new name>.bak"
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -Q "BACKUP DATABASE [AGB2B_COPY] TO DISK = N'<folder>\<new name>.bak' WITH COPY_ONLY, CHECKSUM"
 ```
 
-[payment_cleanup_restore.sql](payment_cleanup_restore.sql) then puts the rows back with their original ids. It also rolls back by default:
+3. Check that the file exists, holds exactly one backup, of `AGB2B_COPY`, and is readable. Keep the file hash:
+
+```bat
+dir "<folder>\<new name>.bak"
+certutil -hashfile "<folder>\<new name>.bak" SHA256
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -W -s "|" -Q "RESTORE HEADERONLY FROM DISK = N'<folder>\<new name>.bak'"
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'<folder>\<new name>.bak' WITH CHECKSUM"
+```
+
+4. Restore that file under a separate name. First, the query must print `free`; if it prints `exists`, stop. Take the logical names from
+   `FILELISTONLY`, use new file names, and never add `REPLACE`:
+
+```bat
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -W -h -1 -Q "SET NOCOUNT ON; SELECT CASE WHEN DB_ID(N'AGB2B_COPY_PAYMENT_RESTORE') IS NULL THEN 'free' ELSE 'exists' END"
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -W -s "|" -Q "RESTORE FILELISTONLY FROM DISK = N'<folder>\<new name>.bak'"
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -Q "RESTORE DATABASE [AGB2B_COPY_PAYMENT_RESTORE] FROM DISK = N'<folder>\<new name>.bak' WITH CHECKSUM, MOVE N'<data name>' TO N'<folder>\payment_restore.mdf', MOVE N'<log name>' TO N'<folder>\payment_restore.ldf'"
+```
+
+5. Compare the restored database with `AGB2B_COPY`. [The script](payment_cleanup_verify_backup.sql) is read-only:
+
+```bat
+sqlcmd -S AFRANET-1HD5S7I -d AGB2B_COPY -E -I -b -W -s "|" -i "%TEMP%\payment_verify_backup.sql"
+```
+
+   Expect 17 entries marked `same`, `BACKUP MATCHES AGB2B_COPY`, the file from step 2, and **the same fingerprint as the
+   approved rehearsal**. It covers the same tables, with the same limits, as the cleanup.
+
+6. Commit, only when every row of this checklist is filled in and approved:
+
+| Evidence | Value |
+|---|---|
+| Reviewed commit | |
+| Approved fingerprint | |
+| Backup file, size and SHA-256 | |
+| `HEADERONLY`: one backup, of `AGB2B_COPY` | |
+| `VERIFYONLY`: `The backup set on file 1 is valid.` | |
+| Test restore: `BACKUP MATCHES AGB2B_COPY`, same file and fingerprint | |
+| Approved by, date | |
+
+   The command is step 3 of window 1 with a new output file and
+   `-v CleanupMode=COMMIT_21_PAYMENT_ROWS_ON_AGB2B_COPY ApprovedFingerprint=<approved fingerprint>`.
+   Expect `COMMITTED: 21 rows deleted` with 0 and 0 rows. If the connection is lost, run the assessment to see whether it
+   committed before doing anything else.
+
+7. Run the assessment again. Queries 3 to 5, 7 to 10 and 13 must equal the output from before. Then restart the APIs as above, and
+   check that balances are right and the old transaction list is empty.
+
+## 6. Rollback after a commit
+
+Before the commit, any failed check rolls everything back and nothing needs to be restored.
+
+After it, never restore over `AGB2B_COPY`; that would undo later capacity changes. Use `AGB2B_COPY_PAYMENT_RESTORE`
+from window 2, or restore the file again the same way. Stop the APIs, then run
+[payment_cleanup_restore.sql](payment_cleanup_restore.sql). It puts back only the 21 rows, with their original ids, and rolls back by default:
 
 ```bat
 sqlcmd -S AFRANET-1HD5S7I -d AGB2B_COPY -E -I -b -W -s "|" -v RestoreMode=REHEARSAL -i "%TEMP%\payment_restore.sql"
 ```
 
-To keep the result, use `RestoreMode=COMMIT_21_PAYMENT_ROWS_BACK_TO_AGB2B_COPY`.
+The printed fingerprint must be the approved one. To keep the result, use
+`RestoreMode=COMMIT_21_PAYMENT_ROWS_BACK_TO_AGB2B_COPY`. Then restart the APIs.
 
-The backup and the restored database hold phone numbers and old gateway tokens. Restrict access, and agree when both are removed.
+The backup and the restored database are full copies with personal data and old gateway tokens. Restrict access, and
+agree when both are removed.
 
 ## 7. Choosing the database
 
@@ -182,6 +290,6 @@ The backup and the restored database hold phone numbers and old gateway tokens. 
 ## 8. Needed from the owner
 
 1. Confirmation that the one successful, settled payment is a test, and that no accounting or legal rule requires keeping it.
-2. The rehearsal output.
-3. Approval to commit the deletion of these 21 rows on `AGB2B_COPY`.
+2. Approval of the rehearsal output and its fingerprint.
+3. After the backup checks, approval to commit the deletion of these 21 rows on `AGB2B_COPY`.
 4. Who may keep the backup, and for how long.

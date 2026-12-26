@@ -13,6 +13,7 @@ SET LOCK_TIMEOUT 15000;
 
 DECLARE @mode NVARCHAR(100) = N'$(RestoreMode)';
 DECLARE @commit BIT = CASE WHEN @mode = N'COMMIT_21_PAYMENT_ROWS_BACK_TO_AGB2B_COPY' THEN 1 ELSE 0 END;
+DECLARE @fingerprint CHAR(64);
 
 BEGIN TRY
     IF @@SERVERNAME <> N'AFRANET-1HD5S7I' THROW 51100, 'Stopped: this is not the reviewed server.', 1;
@@ -59,6 +60,14 @@ BEGIN TRY
     IF EXISTS (SELECT id, payment_id, user_id, phone, state, status, price, discount_price, track_id, discount_id, result, saleReferenceId, CAST(message AS NVARCHAR(MAX)) AS message, token, product_data, created_time, edited_time FROM AGB2B_COPY_PAYMENT_RESTORE.dbo.payment_log WHERE id BETWEEN 1 AND 6
                EXCEPT SELECT id, payment_id, user_id, phone, state, status, price, discount_price, track_id, discount_id, result, saleReferenceId, CAST(message AS NVARCHAR(MAX)) AS message, token, product_data, created_time, edited_time FROM dbo.payment_log)
         THROW 51208, 'Stopped: restored payment_log rows differ from the backup.', 1;
+    -- Must equal the approved cleanup fingerprint; it also covers differences in letter case
+    SET @fingerprint = CONVERT(CHAR(64), HASHBYTES('SHA2_256', CONCAT(
+        CAST((SELECT * FROM dbo.payment WHERE id BETWEEN 1 AND 15 ORDER BY id FOR JSON PATH, INCLUDE_NULL_VALUES) AS NVARCHAR(MAX)), N'|',
+        CAST((SELECT * FROM dbo.payment_log WHERE id BETWEEN 1 AND 6 ORDER BY id FOR JSON PATH, INCLUDE_NULL_VALUES) AS NVARCHAR(MAX)))), 2);
+    IF @fingerprint IS NULL OR @fingerprint <> CONVERT(CHAR(64), HASHBYTES('SHA2_256', CONCAT(
+        CAST((SELECT * FROM AGB2B_COPY_PAYMENT_RESTORE.dbo.payment WHERE id BETWEEN 1 AND 15 ORDER BY id FOR JSON PATH, INCLUDE_NULL_VALUES) AS NVARCHAR(MAX)), N'|',
+        CAST((SELECT * FROM AGB2B_COPY_PAYMENT_RESTORE.dbo.payment_log WHERE id BETWEEN 1 AND 6 ORDER BY id FOR JSON PATH, INCLUDE_NULL_VALUES) AS NVARCHAR(MAX)))), 2)
+        THROW 51209, 'Stopped: the restored rows differ from the backup.', 1;
 
     IF @commit = 1 COMMIT TRANSACTION; ELSE ROLLBACK TRANSACTION;
 END TRY
@@ -68,4 +77,5 @@ BEGIN CATCH
 END CATCH;
 
 SELECT CASE WHEN @commit = 1 THEN 'COMMITTED: 21 rows restored' ELSE 'REHEARSAL: rolled back, nothing was restored' END AS outcome,
-       (SELECT COUNT(*) FROM dbo.payment) AS payment_rows_now, (SELECT COUNT(*) FROM dbo.payment_log) AS payment_log_rows_now;
+       (SELECT COUNT(*) FROM dbo.payment) AS payment_rows_now, (SELECT COUNT(*) FROM dbo.payment_log) AS payment_log_rows_now,
+       @fingerprint AS fingerprint;

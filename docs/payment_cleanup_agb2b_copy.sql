@@ -1,10 +1,17 @@
 -- Deletes the 21 reviewed rows of dbo.payment (ids 1-15) and dbo.payment_log (ids 1-6) on
 -- AFRANET-1HD5S7I / AGB2B_COPY, and nothing else. See docs/payment_cleanup_plan.md.
 --
--- IT ROLLS BACK BY DEFAULT. It commits only with this exact sqlcmd variable:
+-- IT ROLLS BACK BY DEFAULT, but a rehearsal really runs the DELETE inside its transaction and holds
+-- table locks until it rolls back. It commits only with both of these sqlcmd variables:
 --     CleanupMode=COMMIT_21_PAYMENT_ROWS_ON_AGB2B_COPY
--- It stops and rolls back when the server, database, rows or dependencies differ from the reviewed
--- assessment, or when any protected table changes. Its output holds only table names and counts.
+--     ApprovedFingerprint=<the 64 characters printed by the approved rehearsal>
+-- For a rehearsal use CleanupMode=REHEARSAL ApprovedFingerprint=NONE.
+--
+-- The fingerprint is one SHA-256 over every column of the 21 rows. The assessment recorded only counts,
+-- so it proves "unchanged since the rehearsal", not "unchanged since the assessment".
+-- The backup check below reads msdb records only. It does not prove that the file exists, passes
+-- RESTORE VERIFYONLY or can be restored; docs/payment_cleanup_plan.md has the steps for that.
+-- The output holds only table names, counts and the fingerprint.
 SET QUOTED_IDENTIFIER ON;
 SET ANSI_NULLS ON;
 GO
@@ -14,6 +21,7 @@ SET LOCK_TIMEOUT 15000;
 
 DECLARE @mode NVARCHAR(100) = N'$(CleanupMode)';
 DECLARE @commit BIT = CASE WHEN @mode = N'COMMIT_21_PAYMENT_ROWS_ON_AGB2B_COPY' THEN 1 ELSE 0 END;
+DECLARE @approved NVARCHAR(100) = N'$(ApprovedFingerprint)', @fingerprint CHAR(64);
 DECLARE @payments INT, @logs INT, @before INT, @after INT;
 DECLARE @report TABLE (table_name SYSNAME, rows_before INT, rows_after INT, result VARCHAR(20));
 
@@ -57,17 +65,17 @@ BEGIN TRY
                AND (is_published = 1 OR is_tracked_by_cdc = 1 OR temporal_type <> 0))
         THROW 51109, 'Stopped: payment or payment_log is replicated, tracked or versioned.', 1;
 
-    -- 3. A commit needs a recent backup of this database
+    -- 3. A commit needs a recent backup on record (metadata only; the file itself is not checked here)
     IF @commit = 1 AND NOT EXISTS (
         SELECT 1 FROM msdb.dbo.backupset b JOIN sys.databases d ON d.name = b.database_name
         WHERE b.database_name = DB_NAME() AND b.server_name = @@SERVERNAME AND b.type = 'D'
           AND b.is_copy_only = 1 AND b.has_backup_checksums = 1 AND b.is_damaged = 0
           AND b.backup_start_date >= d.create_date AND b.backup_finish_date >= DATEADD(HOUR, -24, GETDATE()))
-        THROW 51110, 'Stopped: no COPY_ONLY backup with CHECKSUM from the last 24 hours.', 1;
+        THROW 51110, 'Stopped: no COPY_ONLY backup with CHECKSUM on record from the last 24 hours.', 1;
 
     BEGIN TRANSACTION;
 
-    -- 4. Lock the two tables, then check that they hold exactly the reviewed rows
+    -- 4. Lock the two tables, then check ids and result counts against the assessment
     SELECT @payments = COUNT(*) FROM dbo.payment WITH (TABLOCKX, HOLDLOCK);
     SELECT @logs = COUNT(*) FROM dbo.payment_log WITH (TABLOCKX, HOLDLOCK);
     IF @payments <> 15 OR @logs <> 6
@@ -78,7 +86,14 @@ BEGIN TRY
        OR (SELECT COUNT(*) FROM dbo.payment WHERE state = N'SendPaymentGateway' AND status = N'PEND') <> 9
        OR (SELECT COUNT(*) FROM dbo.payment_log WHERE state = N'MellatNotPay' AND status = N'FAILED') <> 5
        OR (SELECT COUNT(*) FROM dbo.payment_log WHERE state = N'MellatSettle' AND status = N'SUCCESS') <> 1
-        THROW 51111, 'Stopped: payment or payment_log differs from the reviewed assessment.', 1;
+        THROW 51111, 'Stopped: payment or payment_log ids or result counts differ from the assessment.', 1;
+    -- Every column of the 21 rows must be what the approved rehearsal saw
+    SET @fingerprint = CONVERT(CHAR(64), HASHBYTES('SHA2_256', CONCAT(
+        CAST((SELECT * FROM dbo.payment WHERE id BETWEEN 1 AND 15 ORDER BY id FOR JSON PATH, INCLUDE_NULL_VALUES) AS NVARCHAR(MAX)), N'|',
+        CAST((SELECT * FROM dbo.payment_log WHERE id BETWEEN 1 AND 6 ORDER BY id FOR JSON PATH, INCLUDE_NULL_VALUES) AS NVARCHAR(MAX)))), 2);
+    IF @fingerprint IS NULL THROW 51116, 'Stopped: the fingerprint could not be calculated.', 1;
+    IF (@commit = 1 OR @approved <> N'NONE') AND @approved <> @fingerprint
+        THROW 51117, 'Stopped: the 21 rows are not the ones in the approved rehearsal.', 1;
 
     -- 5. Copy every protected table; the shared locks keep others from changing them until the end
     SELECT * INTO #capacity FROM dbo.capacity WITH (TABLOCK, HOLDLOCK);
@@ -186,4 +201,5 @@ END CATCH;
 
 SELECT table_name, rows_before, rows_after, result FROM @report;
 SELECT CASE WHEN @commit = 1 THEN 'COMMITTED: 21 rows deleted' ELSE 'REHEARSAL: rolled back, nothing was deleted' END AS outcome,
-       (SELECT COUNT(*) FROM dbo.payment) AS payment_rows_now, (SELECT COUNT(*) FROM dbo.payment_log) AS payment_log_rows_now;
+       (SELECT COUNT(*) FROM dbo.payment) AS payment_rows_now, (SELECT COUNT(*) FROM dbo.payment_log) AS payment_log_rows_now,
+       @fingerprint AS fingerprint;

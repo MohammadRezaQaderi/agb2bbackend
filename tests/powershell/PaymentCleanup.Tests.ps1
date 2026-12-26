@@ -8,7 +8,8 @@ $Docs = Join-Path $Repository 'docs'
 $Instance = 'AGB2BPaymentCleanupTest'
 $Server = "(localdb)\$Instance"
 $Root = Join-Path ([IO.Path]::GetTempPath()) ('agb2b-payment-cleanup-' + [guid]::NewGuid().ToString('N'))
-$CommitCleanup = 'CleanupMode=COMMIT_21_PAYMENT_ROWS_ON_AGB2B_COPY'
+$CommitMode = 'CleanupMode=COMMIT_21_PAYMENT_ROWS_ON_AGB2B_COPY'
+$Rehearsal = @('CleanupMode=REHEARSAL', 'ApprovedFingerprint=NONE')
 $CommitRestore = 'RestoreMode=COMMIT_21_PAYMENT_ROWS_BACK_TO_AGB2B_COPY'
 $Secrets = @('09120000001', 'synthetic-token', 'SYNTH-BANK-REF')
 $script:Passed = 0
@@ -26,9 +27,9 @@ function Invoke-Native([string]$Tool, [string[]]$Arguments) {
     $output = (& $Tool @Arguments 2>&1 | ForEach-Object { "$_" }) -join "`n"
     return [pscustomobject]@{ Code = $LASTEXITCODE; Output = $output }
 }
-function Invoke-File([string]$Path, [string]$Database, [string]$Variable) {
+function Invoke-File([string]$Path, [string]$Database, [string[]]$Variable) {
     $arguments = @('-S', $Server, '-E', '-d', $Database, '-I', '-b', '-W', '-s', '|', '-i', $Path)
-    if ($Variable) { $arguments += @('-v', $Variable) }
+    if ($Variable) { $arguments += @('-v') + $Variable }
     $result = Invoke-Native $Sqlcmd $arguments
     $script:AllOutput.Add($result.Output)
     return $result
@@ -128,7 +129,7 @@ FROM (SELECT TOP (6) ROW_NUMBER() OVER (ORDER BY object_id) AS n FROM sys.all_ob
     foreach ($database in @('AGB2B_COPY', 'AGB2B')) {
         Invoke-Sql "CREATE DATABASE [$database] ON (NAME = data, FILENAME = '$Root\$database.mdf') LOG ON (NAME = logs, FILENAME = '$Root\$database.ldf')" 'master' | Out-Null
         foreach ($file in @($schemaFile, (Join-Path $Repository 'helper\db\migrations\2026_12_02_purchase_orders.sql'))) {
-            $result = Invoke-File $file $database ''
+            $result = Invoke-File $file $database @()
             Assert ($result.Code -eq 0) $result.Output
         }
     }
@@ -136,16 +137,20 @@ FROM (SELECT TOP (6) ROW_NUMBER() OVER (ORDER BY object_id) AS n FROM sys.all_ob
     $OriginalCapacity = Invoke-Sql $CapacityQuery
     $ProductionBefore = (Invoke-Sql $StateQuery 'AGB2B') + (Invoke-Sql $CapacityQuery 'AGB2B')
     $Cleanup = New-Copy 'payment_cleanup_agb2b_copy.sql' @()
+    $first = Invoke-File $Cleanup 'AGB2B_COPY' $Rehearsal
+    Assert ($first.Code -eq 0 -and $first.Output -match 'nothing was deleted\|15\|6\|([0-9A-F]{64})') $first.Output
+    $Fingerprint = $Matches[1]
+    $CommitCleanup = @($CommitMode, "ApprovedFingerprint=$Fingerprint")
     $Assessment = Join-Path $Docs 'payment_cleanup_assessment.sql'
 
     Test 'Assessment runs on SQL Server for AGB2B_COPY and reads nothing elsewhere' {
-        $result = Invoke-File $Assessment 'AGB2B_COPY' ''
+        $result = Invoke-File $Assessment 'AGB2B_COPY' @()
         Assert ($result.Code -eq 0) $result.Output
         foreach ($expected in @('payment|MellatSettle|SUCCESS|1|1|1', 'payment|SendPaymentGateway|PEND|9', 'trg_purchase_order_no_delete', 'nama_entitlement|1')) {
             Assert ($result.Output.Contains($expected)) "Missing '$expected': $($result.Output)"
         }
         $script:ProtectedBefore = Get-Protected $result.Output
-        $other = Invoke-File $Assessment 'AGB2B' ''
+        $other = Invoke-File $Assessment 'AGB2B' @()
         Assert ($other.Code -ne 0 -and $other.Output -match 'AGB2B_COPY only' -and $other.Output -notmatch 'row_count') $other.Output
     }
     Test 'The reviewed script refuses any other server' {
@@ -155,14 +160,14 @@ FROM (SELECT TOP (6) ROW_NUMBER() OVER (ORDER BY object_id) AS n FROM sys.all_ob
         Assert-Refused (Invoke-File $Cleanup 'AGB2B' $CommitCleanup) 'not AGB2B_COPY'
     }
     Test 'Without the exact variable nothing is deleted' {
-        foreach ($variable in @('CleanupMode=REHEARSAL', 'CleanupMode=COMMIT')) {
-            $result = Invoke-File $Cleanup 'AGB2B_COPY' $variable
+        foreach ($mode in @('CleanupMode=REHEARSAL', 'CleanupMode=COMMIT')) {
+            $result = Invoke-File $Cleanup 'AGB2B_COPY' @($mode, 'ApprovedFingerprint=NONE')
             Assert ($result.Code -eq 0) $result.Output
             Assert ($result.Output -match 'REHEARSAL: rolled back, nothing was deleted\|15\|6') $result.Output
             Assert (([regex]::Matches($result.Output, '\|unchanged')).Count -eq 15) $result.Output
             Assert ((Invoke-Sql $StateQuery) -eq $OriginalPayments) 'The rehearsal changed payments.'
         }
-        Invoke-File $Cleanup 'AGB2B_COPY' '' | Out-Null
+        Invoke-File $Cleanup 'AGB2B_COPY' @() | Out-Null
         Assert ((Invoke-Sql $StateQuery) -eq $OriginalPayments) 'A run without a variable changed payments.'
     }
     Test 'A commit needs a recent checksummed COPY_ONLY backup' {
@@ -181,7 +186,25 @@ FROM (SELECT TOP (6) ROW_NUMBER() OVER (ORDER BY object_id) AS n FROM sys.all_ob
             Invoke-Sql $drift[0] | Out-Null
             $drifted = Invoke-Sql $StateQuery
             $result = Invoke-File $Cleanup 'AGB2B_COPY' $CommitCleanup
-            Assert ($result.Code -ne 0 -and $result.Output -match 'differs from the reviewed assessment') $result.Output
+            Assert ($result.Code -ne 0 -and $result.Output -match 'ids or result counts differ from the assessment') $result.Output
+            Assert ((Invoke-Sql $StateQuery) -eq $drifted) 'Payments changed.'
+            Invoke-Sql $drift[1] | Out-Null
+        }
+        Assert ((Invoke-Sql $StateQuery) -eq $OriginalPayments) 'The test did not undo its drift.'
+    }
+    Test 'A commit refuses any changed column, even when all counts still match' {
+        Assert-Refused (Invoke-File $Cleanup 'AGB2B_COPY' @($CommitMode, 'ApprovedFingerprint=NONE')) 'not the ones in the approved rehearsal'
+        foreach ($drift in @(
+                @('UPDATE payment SET price = price + 1 WHERE id = 3', 'UPDATE payment SET price = price - 1 WHERE id = 3'),
+                @("UPDATE payment SET token = N'Synthetic-token' WHERE id = 9", "UPDATE payment SET token = N'synthetic-token' WHERE id = 9"),
+                @("UPDATE payment SET message = 'other' WHERE id = 1", "UPDATE payment SET message = 'message' WHERE id = 1"),
+                @("UPDATE payment_log SET result = N'' WHERE id = 2", 'UPDATE payment_log SET result = NULL WHERE id = 2')
+            )) {
+            Invoke-Sql $drift[0] | Out-Null
+            $drifted = Invoke-Sql $StateQuery
+            Assert ($drifted -ne $OriginalPayments) 'The drift had no effect.'
+            $result = Invoke-File $Cleanup 'AGB2B_COPY' $CommitCleanup
+            Assert ($result.Code -ne 0 -and $result.Output -match 'not the ones in the approved rehearsal') $result.Output
             Assert ((Invoke-Sql $StateQuery) -eq $drifted) 'Payments changed.'
             Invoke-Sql $drift[1] | Out-Null
         }
@@ -206,6 +229,16 @@ FROM (SELECT TOP (6) ROW_NUMBER() OVER (ORDER BY object_id) AS n FROM sys.all_ob
         $faulty = New-Copy 'payment_cleanup_agb2b_copy.sql' @('    -- 7. Compare', "    SELECT @after = 1 / 0;`n    -- 7. Compare")
         Assert-Refused (Invoke-File $faulty 'AGB2B_COPY' $CommitCleanup) 'Divide by zero'
     }
+    Test 'Closing sqlcmd during the deletion rolls it back' {
+        $slow = New-Copy 'payment_cleanup_agb2b_copy.sql' @('    -- 7. Compare', "    WAITFOR DELAY '00:00:30';`n    -- 7. Compare")
+        $process = Start-Process $Sqlcmd -ArgumentList "-S `"$Server`" -E -d AGB2B_COPY -I -b -v $CommitMode ApprovedFingerprint=$Fingerprint -i `"$slow`"" -PassThru -WindowStyle Hidden
+        Start-Sleep -Seconds 4
+        $deleted = Invoke-Sql 'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; SELECT COUNT(*) FROM payment'
+        $process.Kill(); $process.WaitForExit()
+        Assert ($deleted -eq '0') "The deletion had not happened yet: $deleted"
+        Assert ((Invoke-Sql $StateQuery) -eq $OriginalPayments) 'The deletion was not rolled back.'
+        Assert ((Invoke-Sql $CapacityQuery) -eq $OriginalCapacity) 'Capacity changed.'
+    }
     Test 'It gives up when another session holds a table' {
         $blocker = Join-Path $Root 'blocker.sql'
         [IO.File]::WriteAllText($blocker, "BEGIN TRANSACTION; UPDATE dbo.capacity_package SET used = used WHERE user_id = 1; WAITFOR DELAY '00:00:12'; ROLLBACK;")
@@ -218,22 +251,41 @@ FROM (SELECT TOP (6) ROW_NUMBER() OVER (ORDER BY object_id) AS n FROM sys.all_ob
     }
     Test 'Nobody can change capacity while it runs' {
         $slow = New-Copy 'payment_cleanup_agb2b_copy.sql' @('    -- 6. Delete', "    WAITFOR DELAY '00:00:10';`n    -- 6. Delete")
-        $process = Start-Process $Sqlcmd -ArgumentList "-S `"$Server`" -E -d AGB2B_COPY -I -b -v CleanupMode=REHEARSAL -i `"$slow`"" -PassThru -WindowStyle Hidden
+        $process = Start-Process $Sqlcmd -ArgumentList "-S `"$Server`" -E -d AGB2B_COPY -I -b -v CleanupMode=REHEARSAL ApprovedFingerprint=NONE -i `"$slow`"" -PassThru -WindowStyle Hidden
         Start-Sleep -Seconds 4
         $writer = Invoke-Native $Sqlcmd @('-S', $Server, '-E', '-d', 'AGB2B_COPY', '-I', '-b', '-Q', 'SET LOCK_TIMEOUT 1000; UPDATE dbo.capacity_package SET allowed = 0')
         $process.WaitForExit()
         Assert-Refused $writer 'Lock request time out'
     }
+    Test 'A test restore is compared with the live copy' {
+        $verify = New-Copy 'payment_cleanup_verify_backup.sql' @()
+        $missing = Invoke-File $verify 'AGB2B_COPY' @()
+        Assert ($missing.Code -ne 0 -and $missing.Output -match 'the backup is not restored') $missing.Output
+        Invoke-Sql "RESTORE DATABASE AGB2B_COPY_PAYMENT_RESTORE FROM DISK = N'$Backup' WITH CHECKSUM, MOVE 'data' TO N'$Root\restore.mdf', MOVE 'logs' TO N'$Root\restore.ldf'" 'master' | Out-Null
+        $good = Invoke-File $verify 'AGB2B_COPY' @()
+        Assert ($good.Code -eq 0 -and $good.Output -match "BACKUP MATCHES AGB2B_COPY\|$Fingerprint") $good.Output
+        Assert (([regex]::Matches($good.Output, '\|same')).Count -eq 17) $good.Output
+        foreach ($drift in @(
+                @('UPDATE capacity_package SET allowed = allowed + 1 WHERE user_id = 1', 'UPDATE capacity_package SET allowed = allowed - 1 WHERE user_id = 1'),
+                @('UPDATE payment SET price = price + 1 WHERE id = 3', 'UPDATE payment SET price = price - 1 WHERE id = 3')
+            )) {
+            Invoke-Sql $drift[0] | Out-Null
+            $stale = Invoke-File $verify 'AGB2B_COPY' @()
+            Assert ($stale.Code -ne 0 -and $stale.Output -match 'the restored backup differs') $stale.Output
+            Invoke-Sql $drift[1] | Out-Null
+        }
+        Invoke-Sql 'DROP DATABASE AGB2B_COPY_PAYMENT_RESTORE' 'master' | Out-Null
+    }
     Test 'The explicit commit deletes only the 21 rows' {
         $result = Invoke-File $Cleanup 'AGB2B_COPY' $CommitCleanup
         Assert ($result.Code -eq 0 -and $result.Output -match 'COMMITTED: 21 rows deleted\|0\|0') $result.Output
         Assert ((Invoke-Sql $CapacityQuery) -eq $OriginalCapacity) 'Capacity changed.'
-        $after = Invoke-File $Assessment 'AGB2B_COPY' ''
+        $after = Invoke-File $Assessment 'AGB2B_COPY' @()
         Assert ($after.Code -eq 0) $after.Output
         Assert ((Get-Protected $after.Output) -eq $ProtectedBefore) 'The protected totals differ.'
         Assert ((Invoke-Sql 'SELECT COUNT(*) FROM sys.triggers WHERE is_disabled = 0') -eq '3') 'The audit triggers changed.'
         $again = Invoke-File $Cleanup 'AGB2B_COPY' $CommitCleanup
-        Assert ($again.Code -ne 0 -and $again.Output -match 'differs from the reviewed assessment') $again.Output
+        Assert ($again.Code -ne 0 -and $again.Output -match 'ids or result counts differ from the assessment') $again.Output
     }
     Test 'The rows can be restored without losing later capacity changes' {
         Invoke-Sql 'UPDATE capacity_package SET allowed = allowed + 7, total_allowed = total_allowed + 7 WHERE user_id = 2' | Out-Null
@@ -247,7 +299,7 @@ FROM (SELECT TOP (6) ROW_NUMBER() OVER (ORDER BY object_id) AS n FROM sys.all_ob
         $rehearsal = Invoke-File $Restore 'AGB2B_COPY' 'RestoreMode=REHEARSAL'
         Assert ($rehearsal.Code -eq 0 -and $rehearsal.Output -match 'nothing was restored\|0\|0') $rehearsal.Output
         $result = Invoke-File $Restore 'AGB2B_COPY' $CommitRestore
-        Assert ($result.Code -eq 0 -and $result.Output -match 'COMMITTED: 21 rows restored\|15\|6') $result.Output
+        Assert ($result.Code -eq 0 -and $result.Output -match "COMMITTED: 21 rows restored\|15\|6\|$Fingerprint") $result.Output
         Assert ((Invoke-Sql $StateQuery) -eq $OriginalPayments) 'The restored rows differ from the originals.'
         Assert ((Invoke-Sql $CapacityQuery) -eq $laterCapacity) 'A later capacity change was lost.'
         $again = Invoke-File $Restore 'AGB2B_COPY' $CommitRestore
