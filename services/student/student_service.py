@@ -34,6 +34,7 @@ from helper.quiz.quiz_data_extractor import (
     get_package_quiz_counts,
     get_quiz_info,
     get_quiz_table_info,
+    opening_question_ids,
 )
 from helper.quiz_metadata import get_quiz_name
 from helper.report_catalog import build_student_report_catalog
@@ -703,15 +704,9 @@ def submit_quiz_answer(request_data, info):
             if not quiz_info_obj:
                 return None, None, "quiz info not found"
 
-            first_q_id = None
-            for section in quiz_info_obj.get("sections", []):
-                for q in section.get("questions", []):
-                    qid = q.get("question_id")
-                    if first_q_id is None or (qid is not None and qid < first_q_id):
-                        first_q_id = qid
-
-            if first_q_id is not None and question_number != first_q_id:
-                return None, None, "this question number is not valid reload quiz"
+            opening = opening_question_ids(quiz_info_obj)
+            if opening and question_number not in opening:
+                return None, None, "پاسخ‌گویی به این پرسشنامه باید از اولین سؤال آن شروع شود؛ صفحه را دوباره بارگذاری کنید."
 
             owner_user_id, consultant_user_id = get_stu_other_info(user_id=info["user_id"])
             state = 2 if last_question_id is not None and question_number == last_question_id else 1

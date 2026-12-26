@@ -243,7 +243,7 @@ def test_completed_questionnaires_and_foreign_questions_are_refused(env):
     answer_all(1, quizzes=QUIZZES[:1])
     first_question = nama_attempts.quiz_question_ids(PKG, QUIZZES[0])[0]
     assert submit(QUIZZES[0], first_question, 3)[2] == nama.MESSAGES["quiz_completed"]
-    assert submit(99, 1, 1)[2] == nama.MESSAGES["invalid_question"]
+    assert submit(99, 1, 1)[2] == nama.MESSAGES["invalid_quiz"]
     foreign = nama_attempts.quiz_question_ids(PKG, QUIZZES[0])[1]
     assert submit(QUIZZES[1], foreign, 1)[2] == nama.MESSAGES["invalid_question"]
     # Skipping a questionnaire is refused.

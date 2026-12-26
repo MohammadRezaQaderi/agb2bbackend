@@ -91,10 +91,17 @@ answer is bound to one attempt:
 - no `attempt_id` → the unfinished attempt; allowed only for attempt 1 (older clients), so a
   stale page can never write into attempt 2+ (`attempt_required`). The very first attempt of
   a package may be started implicitly this way.
-- the questionnaire must belong to the package, the question to the questionnaire
+- the questionnaire must belong to the package (`invalid_quiz`), the question to the questionnaire
   (`invalid_question`), questionnaires go in order (`quiz_order`), a finished questionnaire
-  can't change (`quiz_completed`). The last question is taken from the definition, not the
-  client.
+  can't change (`quiz_completed`). The last question is the last real (non-example) one in the
+  definition, not the client's `last_question_id`.
+- the first stored answer of a questionnaire must be one the client can really send first
+  (`question_order`). Examples (`is_example`; today only in AG questionnaire 1) are shown by the
+  client and not submitted, so that is the first real question. A timed section that runs out
+  submits nothing for its unanswered questions, so the first real question of a later section is
+  valid too when every section before it is timed or holds only examples. For AG questionnaire 1
+  this gives 4, 19, 36 and 52, plus 1 for older clients that submitted the examples; every other
+  questionnaire starts only at its first question.
 
 **Completion:** when every questionnaire of the attempt is finished, one conditional UPDATE
 moves `in_progress → completed` and sets `report_status = pending` in the same transaction
@@ -159,7 +166,8 @@ no-store, private`; no tokens in URLs.
 ### Error codes added
 
 `schema_missing`, `start_disabled`, `attempt_required`, `attempt_not_active`,
-`attempt_not_found`, `invalid_question`, `quiz_completed`, `quiz_order`.
+`attempt_not_found`, `invalid_quiz`, `invalid_question`, `question_order`, `quiz_completed`,
+`quiz_order`.
 
 ## 6. Frontend notes (no frontend change in NAMA-03)
 

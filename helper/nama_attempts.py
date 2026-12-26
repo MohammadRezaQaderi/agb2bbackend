@@ -53,6 +53,8 @@ from helper.quiz.quiz_data_extractor import (
     get_quiz_info,
     get_quiz_table_info,
     get_scoring_version,
+    opening_question_ids,
+    real_question_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,7 +66,9 @@ nama.MESSAGES.update(
         "attempt_required": "لطفاً ابتدا آزمون را از فهرست آزمون‌ها شروع یا ادامه دهید.",
         "attempt_not_active": "این نوبت آزمون دیگر فعال نیست؛ صفحه را دوباره بارگذاری کنید.",
         "attempt_not_found": "نوبت آزمون موردنظر یافت نشد.",
-        "invalid_question": "این سؤال متعلق به این آزمون نیست.",
+        "invalid_quiz": "این پرسشنامه در این آزمون وجود ندارد؛ صفحه را دوباره بارگذاری کنید.",
+        "invalid_question": "این سؤال متعلق به این پرسشنامه نیست؛ صفحه را دوباره بارگذاری کنید.",
+        "question_order": "پاسخ‌گویی به این پرسشنامه باید از اولین سؤال آن شروع شود؛ صفحه را دوباره بارگذاری کنید.",
         "quiz_completed": "این پرسشنامه قبلاً به پایان رسیده و قابل تغییر نیست.",
         "quiz_order": "ابتدا باید پرسشنامه قبلی را به پایان برسانید.",
         "not_converted": "انتقال داده‌های قبلی به نما هنوز تأیید نشده است؛ با پشتیبانی تماس بگیرید.",
@@ -361,7 +365,8 @@ def submit_answer(session: Session, user_info: dict, request_data: dict) -> dict
 
     quiz_ids = package_quiz_ids(package_name)
     if quiz_id not in quiz_ids:
-        raise nama.NamaError("invalid_question")
+        raise nama.NamaError("invalid_quiz")
+    definition = get_quiz_info(quiz_id=quiz_id, kind=package_name)
     questions = quiz_question_ids(package_name, quiz_id)
     timed_out = bool(request_data.get("state"))
     if not timed_out and question_id not in questions:
@@ -379,8 +384,8 @@ def submit_answer(session: Session, user_info: dict, request_data: dict) -> dict
             )
             if previous is None or int(previous["state"] or 0) != 2:
                 raise nama.NamaError("quiz_order")
-        if not timed_out and question_id != questions[0]:
-            raise nama.NamaError("invalid_question", "a questionnaire starts at its first question")
+        if not timed_out and question_id not in opening_question_ids(definition):
+            raise nama.NamaError("question_order")
         student = session.get(Student, stu_user_id)
         row = save_attempt(
             session=session,
@@ -403,7 +408,7 @@ def submit_answer(session: Session, user_info: dict, request_data: dict) -> dict
             question_id=question_id,
             answer_value=encode_answer_value(normalize_answer_value(request_data.get("question_Answer"))),
         )
-        if question_id == questions[-1]:
+        if question_id == real_question_ids(definition)[-1]:
             mark_attempt_finished(session=session, user_id=stu_user_id, quiz_kind=kind, quiz_id=quiz_id)
 
     completed_now = complete_if_done(session, attempt)
