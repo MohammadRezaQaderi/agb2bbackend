@@ -283,8 +283,9 @@ agree when both are removed.
 
 ## 7. Choosing the database
 
-- `AGB2B_COPY`: every refresh rebuilds it from `AGB2B`, so any old rows in `AGB2B` come back. Clean it after
-  the last refresh before go-live.
+- `AGB2B_COPY`: every full refresh rebuilds it from `AGB2B` and then clears the old rows itself
+  (`deployment/DATABASE_REFRESH.md`, "Legacy payment history"). These one-time scripts are only for the
+  database that was assessed. After a refresh they are not needed, and they stop because the rows differ.
 - `AGB2B`: production. It needs its own approval, and the assessment must come from that database.
 
 ## 8. Needed from the owner
