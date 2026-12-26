@@ -177,6 +177,9 @@ MANAGEMENT_UPDATE_ACTIONS = {
 
 MANAGEMENT_DELETE_ACTIONS = {
     "ag_sign_out": auth_gateway.sign_out,
+    # Deprecated name of the same action, sent by management frontend builds up to 2026-12; see
+    # ags_remove_token. One token per account: this ends the session of everyone sharing it.
+    "ag_remove_token": auth_gateway.sign_out,
 }
 
 MANAGEMENT_INSERT_PRE_AUTH_ACTIONS = {

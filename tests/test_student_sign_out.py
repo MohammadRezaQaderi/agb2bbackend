@@ -1,4 +1,4 @@
-"""Student sign-out: the server-side token is deleted and refused afterwards."""
+"""Student and management sign-out: the server-side token is deleted and refused afterwards."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
+from helper import auth_context, service_errors
 from helper.db.sqlalchemy.models import Token
 from helper.db.sqlalchemy.session import create_session
 from routers import actions
@@ -87,6 +88,51 @@ def test_devices_share_one_token_so_sign_out_ends_all_of_them(client, db):  # no
     assert auth_service._create_token([STU_INS, "synthetic", "stu"]) != STUDENT  # a new sign-in
 
 
-def test_the_alias_is_the_same_handler_and_only_for_students():
-    assert actions.STUDENT_DELETE_ACTIONS["ags_remove_token"] is actions.STUDENT_DELETE_ACTIONS["ags_sign_out"]
-    assert set(actions.MANAGEMENT_DELETE_ACTIONS) == {"ag_sign_out"}
+def test_an_unreadable_session_is_an_error_and_not_an_ended_session(client, db, monkeypatch):  # noqa: F811
+    """Clients read 404 as "the session is over", so a database failure must not look like one."""
+
+    def unavailable(**_kwargs):
+        raise OperationalError("SELECT token FROM tokens", {"token": STUDENT}, Exception("database unavailable"))
+
+    logged = []
+    monkeypatch.setattr(service_errors, "create_api_log", lambda **row: logged.append(row))
+    with monkeypatch.context() as broken:
+        broken.setattr(auth_context, "get_user_identity_by_token", unavailable)
+        for endpoint, action in (("delete_request", "ags_sign_out"), ("select_request", "ags_get_access_product")):
+            response = call(client, endpoint, action)
+            assert response["status"] == 500 and response["tracking_code"] is None
+            assert "FROM tokens" not in str(response)
+        assert management(client, "delete_request", "ag_sign_out")["status"] == 500
+    assert len(logged) == 3 and STUDENT not in str(logged) and MANAGER not in str(logged)
+    assert tokens(db) == {STUDENT, OTHER, MANAGER} and protected(client) == 200
+
+
+# ----------------------------------------------------------------------------- management accounts
+
+
+def management(client, endpoint, action, token=MANAGER, user_id=INS):
+    body = {"action_type": action, "request_data": {"user_id": user_id, "token": token}}
+    return client.post(f"/ag_api/{endpoint}", json=body).json()
+
+
+@pytest.mark.parametrize("action", ["ag_sign_out", "ag_remove_token"])
+def test_management_sign_out_revokes_the_shared_token(client, db, action):  # noqa: F811
+    assert management(client, "select_request", "ag_get_psy_catalog")["status"] == 200
+    assert auth_service._create_token([INS, "synthetic", "ins"]) == MANAGER  # a second device or person
+    response = management(client, "delete_request", action)
+    assert response["status"] == 200 and response["tracking_code"], response
+    assert tokens(db) == {STUDENT, OTHER}  # the institute's students stay signed in
+    assert management(client, "select_request", "ag_get_psy_catalog")["status"] == 404
+    assert management(client, "delete_request", action)["status"] == 404
+
+
+@pytest.mark.parametrize("action", ["ag_sign_out", "ag_remove_token"])
+def test_management_sign_out_needs_its_own_token(client, db, action):  # noqa: F811
+    assert management(client, "delete_request", action, STUDENT, INS)["status"] == 404
+    assert management(client, "delete_request", action, "unknown")["status"] == 404
+    assert tokens(db) == {STUDENT, OTHER, MANAGER}
+
+
+def test_the_aliases_are_the_same_handler():
+    for names in (actions.STUDENT_DELETE_ACTIONS, actions.MANAGEMENT_DELETE_ACTIONS):
+        assert len(names) == 2 and len(set(names.values())) == 1

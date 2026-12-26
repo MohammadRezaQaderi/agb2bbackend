@@ -215,6 +215,11 @@ Role service files now use the same local vocabulary:
 | Legacy action_type | Required action_type |
 | --- | --- |
 | `delete_token` | `ag_sign_out` |
+| `ag_remove_token` | `ag_sign_out` |
+
+`ag_remove_token` is still accepted as a deprecated alias, for the same reason as
+`ags_remove_token` below. An account has one token, shared by every device and every person signed
+in to it, so a successful sign-out ends all of those sessions.
 
 ## /ag_api/admin_request
 
@@ -262,8 +267,7 @@ Role service files now use the same local vocabulary:
 | `delete_token` | `ags_sign_out` |
 | `ags_remove_token` | `ags_sign_out` |
 
-`ags_remove_token` is the one old name the backend still accepts, as a deprecated alias of
-`ags_sign_out`: deployed student builds send it, and refusing it (405) left the token valid
+`ags_remove_token` is still accepted as a deprecated alias of `ags_sign_out`: deployed student builds send it, and refusing it (405) left the token valid
 after logout. New code must send `ags_sign_out`.
 
 ## Static GET endpoints

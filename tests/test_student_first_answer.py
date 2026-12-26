@@ -6,6 +6,7 @@ a timed section that runs out unanswered. Real package definitions on a syntheti
 
 from __future__ import annotations
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -17,7 +18,12 @@ import config
 from helper import nama, nama_attempts
 from helper.db.sqlalchemy.models import NamaPackageAttempt, QuizAttempt, QuizQuestionAnswer, Token
 from helper.db.sqlalchemy.session import create_session
-from helper.quiz.quiz_data_extractor import get_quiz_info, opening_question_ids, real_question_ids
+from helper.quiz.quiz_data_extractor import (
+    get_quiz_info,
+    opening_question_ids,
+    real_question_ids,
+    timeout_question_ids,
+)
 from routers import actions
 from services.student import student_service
 from tests.test_nama_attempts import (
@@ -30,7 +36,7 @@ from tests.test_nama_attempts import (
     student,
     submit,
 )
-from tests.test_nama_core import INS, STU_INS, data, db, q  # noqa: F401  (db is a fixture)
+from tests.test_nama_core import INS, STU_INS, allocate, data, db, q  # noqa: F401  (db is a fixture)
 
 CATTELL = 1
 CATTELL_EXAMPLES = [1, 2, 3, 17, 18, 33, 34, 35, 49, 50, 51]
@@ -49,12 +55,12 @@ def answer(question_id, attempt_id, quiz_id=CATTELL, package="AG", value=4):
     return submit(quiz_id, question_id, value, attempt_id, package=package)
 
 
-def expire(quiz_id, attempt_id, question_id=61, package="AG"):
+def expire(quiz_id, attempt_id, question_id=61, package="AG", selected=()):
     request = {
         "quiz_kind": package,
         "quiz_id": quiz_id,
         "question_Number": question_id,
-        "question_Answer": [],
+        "question_Answer": list(selected),
         "state": "time_expired",
         "attempt_id": attempt_id,
     }
@@ -208,12 +214,63 @@ def test_every_timed_section_running_out_still_opens_the_next_questionnaire(ag, 
     assert expire(CATTELL, ag, question_id=52)[0]
     assert quiz_state(env["db"]) == 2 and stored(env["db"]) == []
     assert answer(62, ag, quiz_id=2)[0]
-    assert expire(CATTELL, ag)[2] == nama.MESSAGES["quiz_completed"]
 
 
-def test_a_timeout_cannot_skip_a_questionnaire(ag, env):  # noqa: F811
-    assert expire(2, ag, question_id=62)[2] == nama.MESSAGES["quiz_order"]
+def answer_values(engine):
+    rows = q(engine, select(QuizQuestionAnswer.question_id, QuizQuestionAnswer.answer_value))
+    return {question: json.loads(value) for question, value in rows}
+
+
+def test_the_selection_pending_when_the_last_timer_ends_is_kept(ag, env):  # noqa: F811
+    assert answer(52, ag, value=2)[0]
+    assert expire(CATTELL, ag, 53, selected=[1])[0]
+    assert answer_values(env["db"]) == {52: [2], 53: [1]} and quiz_state(env["db"]) == 2
+
+
+@pytest.mark.parametrize("selected", [[], [None], [9], [1, 2], [1, 1], ["1"], [True]])
+def test_a_timeout_never_replaces_a_stored_answer_with_a_bad_one(ag, env, selected):  # noqa: F811
+    assert answer(52, ag, value=2)[0]
+    assert expire(CATTELL, ag, 52, selected=selected)[0]
+    assert answer_values(env["db"]) == {52: [2]} and quiz_state(env["db"]) == 2
+
+
+def test_a_retried_timeout_succeeds_and_changes_nothing(ag, env):  # noqa: F811
+    assert expire(CATTELL, ag, 53, selected=[1])[0]
+    assert expire(CATTELL, ag, 53, selected=[2])[0]  # the first reply was lost
+    assert answer_values(env["db"]) == {53: [1]}
+    assert answer(53, ag)[2] == nama.MESSAGES["quiz_completed"]  # an ordinary answer stays refused
+    assert answer(62, ag, quiz_id=2)[0]
+
+
+@pytest.mark.parametrize("question", [1, 4, 16, 19, 36, 48, 51])
+def test_a_timeout_before_the_last_section_cannot_finish_cattell(ag, env, question):  # noqa: F811
+    assert answer(4, ag)[0]
+    assert expire(CATTELL, ag, question)[2] == nama.MESSAGES["timeout_not_allowed"]
+    assert quiz_state(env["db"]) == 1 and stored(env["db"]) == [4]
+
+
+def test_an_untimed_questionnaire_cannot_time_out(ag, env):  # noqa: F811
+    assert expire(CATTELL, ag)[0]
+    assert expire(2, ag, 62)[2] == nama.MESSAGES["timeout_not_allowed"]
     assert quiz_state(env["db"], 2) is None
+    assert answer(62, ag, quiz_id=2)[0]
+    assert expire(2, ag, 141)[2] == nama.MESSAGES["timeout_not_allowed"]
+    assert quiz_state(env["db"], 2) == 1
+    assert expire(2, ag, 61)[2] == nama.MESSAGES["invalid_question"]
+
+
+def test_only_the_last_section_of_cattell_can_time_out():
+    allowed = {(name, quiz): timeout_question_ids(get_quiz_info(quiz, name)) for name, quiz in ALL_QUIZZES}
+    assert {key: ids for key, ids in allowed.items() if ids} == {("AG", CATTELL): set(range(52, 62))}
+
+
+def test_a_timeout_needs_the_students_own_active_attempt(ag, env):  # noqa: F811
+    other = {"user_id": STU_INS + 1, "phone": "x", "role": "stu"}
+    request = {"quiz_kind": "AG", "quiz_id": 1, "question_Number": 61, "state": "time_expired", "attempt_id": ag}
+    data(allocate(STU_INS + 1))
+    permissions(STU_INS + 1, "AG", start=1)
+    assert student_service.submit_quiz_answer(request, other)[2] == nama.MESSAGES["attempt_not_found"]
+    assert quiz_state(env["db"]) is None
 
 
 # ----------------------------------------------------------------------------- order and validation
@@ -284,13 +341,34 @@ def test_a_repeated_psy_attempt_keeps_the_same_rules(env):  # noqa: F811
 # ----------------------------------------------------------------------------- NAMA off
 
 
-@pytest.mark.parametrize(("question", "accepted"), [(4, True), (1, True), (19, True), (5, False), (61, False)])
-def test_the_legacy_path_uses_the_same_rule(db, monkeypatch, question, accepted):  # noqa: F811
+@pytest.fixture()
+def legacy(db, monkeypatch):  # noqa: F811
     monkeypatch.setattr(config, "NAMA_ENABLED", False)
     monkeypatch.setattr(student_service, "_load_student_access", lambda _user: {"AG": {"permission": 1, "limit": 0}})
     monkeypatch.setattr(student_service, "_enqueue_result_generation", Mock())
+    return db
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_the_legacy_path_finishes_a_timeout_once(legacy, opened):
+    if opened:
+        assert submit(CATTELL, 4, 2, package="AG")[0]
+    assert expire(CATTELL, None, 53, selected=[1])[0]
+    assert expire(CATTELL, None, 53, selected=[2])[0]
+    assert quiz_state(legacy) == 2  # also when nothing had been stored before
+    assert answer_values(legacy) == ({4: [2]} if opened else {}) | {53: [1]}
+
+
+@pytest.mark.parametrize(("quiz", "question"), [(CATTELL, 4), (CATTELL, 48), (2, 62), (2, 141)])
+def test_the_legacy_path_refuses_other_timeouts(legacy, quiz, question):
+    assert expire(quiz, None, question)[2] == nama.MESSAGES["timeout_not_allowed"]
+    assert quiz_state(legacy, quiz) is None
+
+
+@pytest.mark.parametrize(("question", "accepted"), [(4, True), (1, True), (19, True), (5, False), (61, False)])
+def test_the_legacy_path_uses_the_same_rule(legacy, question, accepted):
     token, _, message = submit(CATTELL, question, 4, package="AG")
     assert bool(token) is accepted
-    assert stored(db) == ([question] if accepted else [])
+    assert stored(legacy) == ([question] if accepted else [])
     if not accepted:
         assert message == nama.MESSAGES["question_order"]

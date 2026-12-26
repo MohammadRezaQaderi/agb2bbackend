@@ -53,8 +53,10 @@ from helper.quiz.quiz_data_extractor import (
     get_quiz_info,
     get_quiz_table_info,
     get_scoring_version,
+    is_acceptable_answer,
     opening_question_ids,
     real_question_ids,
+    timeout_question_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,7 @@ nama.MESSAGES.update(
         "attempt_not_found": "نوبت آزمون موردنظر یافت نشد.",
         "invalid_quiz": "این پرسشنامه در این آزمون وجود ندارد؛ صفحه را دوباره بارگذاری کنید.",
         "invalid_question": "این سؤال متعلق به این پرسشنامه نیست؛ صفحه را دوباره بارگذاری کنید.",
+        "timeout_not_allowed": "پایان زمان فقط برای آخرین بخش زمان‌دار پرسشنامه پذیرفته می‌شود.",
         "question_order": "پاسخ‌گویی به این پرسشنامه باید از اولین سؤال آن شروع شود؛ صفحه را دوباره بارگذاری کنید.",
         "quiz_completed": "این پرسشنامه قبلاً به پایان رسیده و قابل تغییر نیست.",
         "quiz_order": "ابتدا باید پرسشنامه قبلی را به پایان برسانید.",
@@ -369,12 +372,16 @@ def submit_answer(session: Session, user_info: dict, request_data: dict) -> dict
     definition = get_quiz_info(quiz_id=quiz_id, kind=package_name)
     questions = quiz_question_ids(package_name, quiz_id)
     timed_out = bool(request_data.get("state"))
-    if not timed_out and question_id not in questions:
+    if question_id not in questions:
         raise nama.NamaError("invalid_question")
+    if timed_out and question_id not in timeout_question_ids(definition):
+        raise nama.NamaError("timeout_not_allowed")
 
     kind = attempt.storage_kind
     row = get_attempt_for_user_kind_quiz(session=session, user_id=stu_user_id, quiz_kind=kind, quiz_id=quiz_id)
     if row is not None and int(row["state"] or 0) == 2:
+        if timed_out:  # a retry of a timeout whose reply was lost: already finished, nothing to write
+            return {**view(attempt), "completed_now": False, "timed_out": True}
         raise nama.NamaError("quiz_completed")
     if row is None:
         earlier = [item for item in quiz_ids if item < quiz_id]
@@ -399,17 +406,15 @@ def submit_answer(session: Session, user_info: dict, request_data: dict) -> dict
             consultant_user_id=student.consultant_user_id if student else None,
         )
 
-    if timed_out:
-        mark_attempt_finished(session=session, user_id=stu_user_id, quiz_kind=kind, quiz_id=quiz_id)
-    else:
+    answer = normalize_answer_value(request_data.get("question_Answer"))
+    # On a timeout the client sends the selection the student had not submitted yet: keep it when
+    # it is a complete answer, and never let an empty or invalid one replace a stored answer.
+    if not timed_out or is_acceptable_answer(definition, question_id, answer):
         save_question_answer(
-            session=session,
-            attempt=row,
-            question_id=question_id,
-            answer_value=encode_answer_value(normalize_answer_value(request_data.get("question_Answer"))),
+            session=session, attempt=row, question_id=question_id, answer_value=encode_answer_value(answer)
         )
-        if question_id == real_question_ids(definition)[-1]:
-            mark_attempt_finished(session=session, user_id=stu_user_id, quiz_kind=kind, quiz_id=quiz_id)
+    if timed_out or question_id == real_question_ids(definition)[-1]:
+        mark_attempt_finished(session=session, user_id=stu_user_id, quiz_kind=kind, quiz_id=quiz_id)
 
     completed_now = complete_if_done(session, attempt)
     return {**view(attempt), "completed_now": completed_now, "timed_out": timed_out}
