@@ -1,9 +1,23 @@
 # Cleaning up old payment records without changing capacity
 
-**Status: proposal for `AGB2B_COPY`. Nothing has been run or deleted.** The owner chose `AGB2B_COPY`
-for the read-only assessment only. Deleting there needs a separate approval of the exact rows, and the
-production database `AGB2B` is out of scope. The findings in sections 1 and 2 come from the source
-code; section 4 lists what only the database can answer.
+**Status: prepared for `AFRANET-1HD5S7I` / `AGB2B_COPY`. Nothing has been deleted.** The rehearsal rolls
+back. Committing needs the owner's separate approval. The production database `AGB2B` is out of scope.
+
+## 0. Assessment result
+
+Reported by the owner from the assessment at commit `1ecd6e8`:
+
+| Table | Rows | Last id | By result |
+|---|---|---|---|
+| `payment` | 15 | 15 | 5 MellatNotPay/FAILED, 1 MellatSettle/SUCCESS, 9 SendPaymentGateway/PEND |
+| `payment_log` | 6 | 6 | 5 MellatNotPay/FAILED, 1 MellatSettle/SUCCESS |
+| the five purchase tables | 0 | - | - |
+
+- No foreign key or trigger involves `payment` or `payment_log`. The visible triggers are on the purchase tables.
+- Because the purchase tables are empty, option A in section 3 already gives a completely fresh payment history.
+- **One payment is recorded as settled successfully, with a bank reference.** That is what a real payment looks
+  like. The owner says the records are test or legacy data; confirm this row specifically, for example in
+  the merchant panel, before committing. The backup is the only copy afterwards.
 
 ## 1. What the payment data is
 
@@ -63,8 +77,7 @@ sqlcmd -S <server> -d AGB2B_COPY -E -b -W -s "|" -f o:65001 -i "%TEMP%\payment_a
 type "%TEMP%\payment_before.txt"
 ```
 
-It has not been run on a SQL Server. The guard and queries 0, 11 and 12 are untested; the others were
-tested on SQLite.
+`tests/powershell/PaymentCleanup.Tests.ps1` runs it, and both scripts below, on a disposable SQL Server LocalDB in CI.
 
 | Query | Question | Go on with option A when | Otherwise |
 |---|---|---|---|
@@ -78,65 +91,87 @@ tested on SQLite.
 | 11 | Foreign keys | none on `payment` or `payment_log` | stop: a dependency this plan does not know |
 | 12 | Triggers and other code | none on or mentioning `payment` or `payment_log` | stop: same reason |
 
-## 5. Draft of the deletion, for review only
+## 5. The cleanup script
 
-It deliberately cannot run: the `<APPROVED_...>` values are not valid SQL until they are replaced from the
-reviewed output, and it rolls back unless `@commit` is changed. It will:
+[payment_cleanup_agb2b_copy.sql](payment_cleanup_agb2b_copy.sql) deletes `payment` ids 1-15 and `payment_log`
+ids 1-6 in one transaction. **It rolls back unless the exact commit variable is given.** It stops, and undoes everything, when:
 
-1. refuse to run unless `DB_NAME()` is exactly `AGB2B_COPY`;
-2. require the approved row count and last `id` of each table, and stop if they differ;
-3. open one transaction with `XACT_ABORT ON`, and copy `capacity`, `capacity_package`, `capacity_logs`,
-   `capacity_allocation`, `student_package_access` and all `nama_*` tables to temporary tables, under a lock that keeps them from changing;
-4. delete from `payment` and `payment_log` only the rows up to the approved `id`, with no `TRUNCATE` and no identity reset;
-5. compare every copied table **row by row in both directions** (`EXCEPT`), not only the totals, which could hide two opposite changes;
-6. check that the deleted counts equal the approved counts;
-7. roll back by default. It commits only with an explicit switch, after a rehearsal that rolled back.
+- the server is not `AFRANET-1HD5S7I`, the database is not `AGB2B_COPY`, or the login can't see all dependencies;
+- a foreign key, trigger, view or procedure involves the two tables, or they are replicated or versioned;
+- row counts, ids or results differ from section 0, or a purchase table is no longer empty;
+- any row of a protected table differs after the deletion. Protected: `capacity`, `capacity_package`,
+  `capacity_logs`, `student_package_access`, `stu.access`, the purchase and allocation tables, and the NAMA policy, request,
+  assignment, entitlement and attempt tables. They are compared row by row, not by totals, and stay locked against changes until the end;
+- a lock is not available within 15 seconds;
+- on commit: no `COPY_ONLY` backup with `CHECKSUM` was made in the last 24 hours.
 
-```sql
--- DRAFT. NOT APPROVED. DO NOT RUN.
-SET NOCOUNT ON;
-SET XACT_ABORT ON;
-DECLARE @commit BIT = 0;  -- rehearsal: always roll back
-IF DB_NAME() <> N'AGB2B_COPY' THROW 51100, 'Wrong database.', 1;
+It disables no trigger and prints only table names and counts. Table locks last as long as the script runs.
 
-BEGIN TRANSACTION;
+### Steps
 
--- Repeat for every protected table: capacity, capacity_package, capacity_logs, capacity_allocation,
--- student_package_access, nama_account_policy, nama_request, nama_assignment, nama_entitlement.
-SELECT * INTO #before_capacity_package FROM dbo.capacity_package WITH (TABLOCK, HOLDLOCK);
+Mellat and `report-scheduler-*` stay off throughout. `<folder>` must be readable by the SQL Server service.
 
-IF (SELECT COUNT(*) FROM dbo.payment WITH (TABLOCKX, HOLDLOCK)) <> <APPROVED_PAYMENT_ROWS>
-   OR (SELECT MAX(id) FROM dbo.payment) <> <APPROVED_PAYMENT_LAST_ID>
-   OR (SELECT COUNT(*) FROM dbo.payment_log WITH (TABLOCKX, HOLDLOCK)) <> <APPROVED_PAYMENT_LOG_ROWS>
-   OR (SELECT MAX(id) FROM dbo.payment_log) <> <APPROVED_PAYMENT_LOG_LAST_ID>
-    THROW 51101, 'The rows differ from the approved assessment.', 1;
+1. Get the reviewed files without changing the deployed version:
 
-DELETE FROM dbo.payment WHERE id <= <APPROVED_PAYMENT_LAST_ID>;
-IF @@ROWCOUNT <> <APPROVED_PAYMENT_ROWS> THROW 51102, 'Unexpected number of payment rows.', 1;
-DELETE FROM dbo.payment_log WHERE id <= <APPROVED_PAYMENT_LOG_LAST_ID>;
-IF @@ROWCOUNT <> <APPROVED_PAYMENT_LOG_ROWS> THROW 51103, 'Unexpected number of payment_log rows.', 1;
-
--- Repeat for every protected table.
-IF EXISTS (SELECT * FROM #before_capacity_package EXCEPT SELECT * FROM dbo.capacity_package)
-   OR EXISTS (SELECT * FROM dbo.capacity_package EXCEPT SELECT * FROM #before_capacity_package)
-    THROW 51104, 'capacity_package changed.', 1;
-
-IF @commit = 1 COMMIT TRANSACTION; ELSE ROLLBACK TRANSACTION;
+```bat
+git fetch origin fix/mellat-payment-recovery
+git show FETCH_HEAD:docs/payment_cleanup_agb2b_copy.sql > "%TEMP%\payment_cleanup.sql"
+git show FETCH_HEAD:docs/payment_cleanup_restore.sql > "%TEMP%\payment_restore.sql"
 ```
 
-If one of the two tables is empty, its statements are left out of the final script. The final script is
-rehearsed on a disposable SQL Server database first.
+2. Stop the APIs that use `AGB2B_COPY` (see `pm2 list` for all of them). Leave production running:
 
-Run it with the APIs of that database stopped, so that the capacity comparison is meaningful.
-Afterwards run the assessment again: queries 3 to 5, 7 to 10 and 13 must be identical.
+```bat
+pm2 stop ag-test-api-primary-1
+pm2 stop ags-test-student-api-primary-1
+```
+
+3. Rehearse. Expect `REHEARSAL: rolled back`, 15 and 6 rows, and `unchanged` for 15 protected entries:
+
+```bat
+sqlcmd -S AFRANET-1HD5S7I -d AGB2B_COPY -E -I -b -W -s "|" -v CleanupMode=REHEARSAL -i "%TEMP%\payment_cleanup.sql"
+```
+
+4. Back up and check the backup:
+
+```bat
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -Q "BACKUP DATABASE [AGB2B_COPY] TO DISK = N'<folder>\AGB2B_COPY_before_payment_cleanup.bak' WITH COPY_ONLY, CHECKSUM"
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'<folder>\AGB2B_COPY_before_payment_cleanup.bak' WITH CHECKSUM"
+```
+
+5. Restore it once under a separate name, as in section 6, to prove that it can be used.
+6. **Only after the owner approves the commit:** run step 3 again with
+   `CleanupMode=COMMIT_21_PAYMENT_ROWS_ON_AGB2B_COPY`. Expect `COMMITTED: 21 rows deleted` and 0 and 0 rows.
+7. Run the assessment again. Queries 3 to 5, 7 to 10 and 13 must equal the first output.
+8. Start the APIs again and check that balances are right and the old transaction list is empty:
+
+```bat
+pm2 start ag-test-api-primary-1
+pm2 start ags-test-student-api-primary-1
+```
 
 ## 6. Backup and rollback
 
-- **Before:** a `COPY_ONLY` backup with `CHECKSUM`, checked with `RESTORE VERIFYONLY` and restored once under another name.
-- **Before commit:** any failed check rolls everything back.
-- **After commit:** restore the backup **under another name** and insert the deleted rows back with their original
-  `id`. Don't restore over the live database: that would also undo later capacity changes.
-- The backup still holds phone numbers and old gateway tokens. Restrict access and agree when it is destroyed.
+- **Before commit:** any failed check rolls everything back. Nothing needs to be restored.
+- **After commit:** never restore over `AGB2B_COPY`; that would undo later capacity changes. Restore the backup as
+  `AGB2B_COPY_PAYMENT_RESTORE` and copy the 21 rows back.
+
+Read the logical file names, then restore under the separate name. Don't add `REPLACE`:
+
+```bat
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -W -Q "RESTORE FILELISTONLY FROM DISK = N'<folder>\AGB2B_COPY_before_payment_cleanup.bak'"
+sqlcmd -S AFRANET-1HD5S7I -d master -E -b -Q "RESTORE DATABASE [AGB2B_COPY_PAYMENT_RESTORE] FROM DISK = N'<folder>\AGB2B_COPY_before_payment_cleanup.bak' WITH CHECKSUM, MOVE N'<data name>' TO N'<folder>\payment_restore.mdf', MOVE N'<log name>' TO N'<folder>\payment_restore.ldf'"
+```
+
+[payment_cleanup_restore.sql](payment_cleanup_restore.sql) then puts the rows back with their original ids. It also rolls back by default:
+
+```bat
+sqlcmd -S AFRANET-1HD5S7I -d AGB2B_COPY -E -I -b -W -s "|" -v RestoreMode=REHEARSAL -i "%TEMP%\payment_restore.sql"
+```
+
+To keep the result, use `RestoreMode=COMMIT_21_PAYMENT_ROWS_BACK_TO_AGB2B_COPY`.
+
+The backup and the restored database hold phone numbers and old gateway tokens. Restrict access, and agree when both are removed.
 
 ## 7. Choosing the database
 
@@ -146,8 +181,7 @@ Afterwards run the assessment again: queries 3 to 5, 7 to 10 and 13 must be iden
 
 ## 8. Needed from the owner
 
-1. The output of the assessment on `AGB2B_COPY`, and confirmation that query 2 shows no real payments.
-2. Option A or B, and approval of the exact row counts and last `id`s.
-3. Approval to delete on `AGB2B_COPY`, given separately from the assessment.
-4. Whether accounting or legal rules require keeping any of these records.
-5. Who may keep the backup, and for how long.
+1. Confirmation that the one successful, settled payment is a test, and that no accounting or legal rule requires keeping it.
+2. The rehearsal output.
+3. Approval to commit the deletion of these 21 rows on `AGB2B_COPY`.
+4. Who may keep the backup, and for how long.
