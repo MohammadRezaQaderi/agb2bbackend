@@ -320,10 +320,11 @@ function Assert-StateSchema($State) {
     if ([bool]$State.rollback_backup_path -ne [bool]$State.rollback_backup_set_guid -or ($State.rollback_backup_path -and -not $State.destination_existed)) {
         throw 'Durable state has incomplete rollback backup evidence for the previous AGB2B_COPY.'
     }
-    $known = @(Get-MigrationCheckpointNames); $recorded = @($State.checkpoints)
+    $known = @(Get-StateCheckpointNames $State); $recorded = @($State.checkpoints)
     if ($recorded.Count -gt $known.Count) { throw 'Durable state contains unknown migration checkpoints.' }
     for ($i = 0; $i -lt $recorded.Count; $i++) { if ([string]$recorded[$i] -cne $known[$i]) { throw 'Durable migration checkpoints are not the ordered NAMA-09.0 chain.' } }
     if ($recorded.Count -gt 0 -and $State.stage -notin @('migration_in_progress', 'migration_verified', 'complete')) { throw 'Migration checkpoints exist before the migration stage.' }
+    if ($State.stage -in @('migration_verified', 'complete') -and $recorded.Count -ne $known.Count) { throw 'Durable state is marked verified without every migration checkpoint.' }
     if ((@($State.checkpoints) -contains 'conversion_applied') -and (-not $State.pre_conversion_backup_path -or -not $State.pre_conversion_backup_set_guid -or -not $State.conversion_plan_path)) {
         throw 'Durable state records a NAMA conversion without its verified pre-conversion backup and plan.'
     }
@@ -331,15 +332,28 @@ function Assert-StateSchema($State) {
 
 function Get-MigrationCheckpointNames() {
     # The ordered NAMA-09.0 chain after the restore; each name is recorded once its stage passed.
-    return @('copy_migrated', 'nama_schema', 'conversion_preflight', 'pre_conversion_backup', 'conversion_applied',
-        'conversion_verified', 'reports_verified', 'completion_gates')
+    return @('copy_migrated', 'nama_schema', 'conversion_preflight', 'legacy_payments_planned', 'pre_conversion_backup',
+        'conversion_applied', 'conversion_verified', 'legacy_payments_cleared', 'reports_verified', 'completion_gates')
+}
+
+function Test-ChainWithoutPaymentCleanup($State) {
+    # True for a run recorded before the legacy payment cleanup joined the chain: its backup was
+    # taken without a payment plan. Up to the conversion preflight both chains are the same.
+    $recorded = @($State.checkpoints)
+    return (($recorded -contains 'pre_conversion_backup') -and ($recorded -notcontains 'legacy_payments_planned'))
+}
+
+function Get-StateCheckpointNames($State) {
+    $names = @(Get-MigrationCheckpointNames)
+    if (Test-ChainWithoutPaymentCleanup $State) { return @($names | Where-Object { $_ -notlike 'legacy_payments_*' }) }
+    return $names
 }
 
 function Test-Checkpoint($State, [string]$Name) { return (@($State.checkpoints) -contains $Name) }
 
 function Add-Checkpoint($State, [string]$Name) {
     if (Test-Checkpoint $State $Name) { return }
-    $names = @(Get-MigrationCheckpointNames)
+    $names = @(Get-StateCheckpointNames $State)
     $index = [Array]::IndexOf($names, $Name)
     if ($index -lt 0) { throw 'Unknown migration checkpoint.' }
     for ($i = 0; $i -lt $index; $i++) {
@@ -805,6 +819,14 @@ function Invoke-MigrationChain($Connection, $Policy, $State, [string]$Python, [s
             Set-PrivateFileAcl ([string]$State.conversion_plan_path)
             Add-Checkpoint $State 'conversion_preflight'; Save-State $State
         }
+        if (-not (Test-Checkpoint $State 'legacy_payments_planned')) {
+            # Planned before the backup, so the rows deleted later are exactly rows the backup holds.
+            Write-Host 'STAGE_START legacy_payment_plan'
+            Invoke-PythonModule $Python $Root 'helper.db.legacy_payment_cleanup' (@('--plan') + (Get-LegacyPaymentArguments $State)) -StreamOutput
+            Set-PrivateFileAcl (Get-LegacyPaymentPlanPath $State)
+            Assert-GenerationUnchanged $State $Python $Root 'the legacy payment plan'
+            Add-Checkpoint $State 'legacy_payments_planned'; Save-State $State
+        }
         if (-not (Test-Checkpoint $State 'pre_conversion_backup')) {
             Write-Host 'STAGE_START pre_conversion_copy_backup'
             $backup = New-VerifiedCopyBackup $Connection $Policy 'AGB2B_COPY_PRE_NAMA_'
@@ -823,12 +845,39 @@ function Invoke-MigrationChain($Connection, $Policy, $State, [string]$Python, [s
     Invoke-PythonModule $Python $Root 'helper.db.nama_conversion' (@('--verify') + $conversion + @('--plan-file', [string]$State.conversion_plan_path)) -StreamOutput
     Assert-GenerationUnchanged $State $Python $Root 'the NAMA conversion verification'
     Add-Checkpoint $State 'conversion_verified'; Save-State $State
+    Invoke-LegacyPaymentCleanup $Connection $Policy $State $Python $Root
     Write-Host 'STAGE_START reports_folder'
     Invoke-PythonScript $Python $Root 'scripts\reorganize_reports.py' @('--ensure')
     Add-Checkpoint $State 'reports_verified'; Save-State $State
-    Invoke-PythonModule $Python $Root 'helper.db.refresh_nama' @('--completion-gates') -StreamOutput
+    $gates = @('--completion-gates')
+    if (-not (Test-ChainWithoutPaymentCleanup $State)) { $gates += '--legacy-payments-cleared' }
+    Invoke-PythonModule $Python $Root 'helper.db.refresh_nama' $gates -StreamOutput
     Assert-GenerationUnchanged $State $Python $Root 'the completion gates'
     Add-Checkpoint $State 'completion_gates'; Save-State $State
+}
+
+function Get-LegacyPaymentPlanPath($State) { return (Join-Path $StateRoot ('legacy-payment-plan-' + $State.workflow_id + '.json')) }
+
+function Get-LegacyPaymentArguments($State) {
+    return ,@('--workflow-id', [string]$State.workflow_id, '--plan-file', (Get-LegacyPaymentPlanPath $State))
+}
+
+function Invoke-LegacyPaymentCleanup($Connection, $Policy, $State, [string]$Python, [string]$Root) {
+    # Deletes this run's legacy payment and payment_log rows from AGB2B_COPY, after the balances
+    # are final and while the verified pre-conversion backup still holds the rows. The deletion
+    # records its own marker, so a Resume after a crash never deletes twice or skips it.
+    if (Test-ChainWithoutPaymentCleanup $State) {
+        Write-Host 'LEGACY_PAYMENTS_NOT_PART_OF_THIS_RUN: this completed run predates the cleanup; the next Refresh clears them'
+        return
+    }
+    if (-not (Test-Checkpoint $State 'legacy_payments_cleared')) {
+        Write-Host 'STAGE_START legacy_payment_cleanup'
+        [void](Assert-VerifiedCopyBackup $Connection $Policy ([string]$State.pre_conversion_backup_path) ([string]$State.pre_conversion_backup_set_guid))
+        Invoke-PythonModule $Python $Root 'helper.db.legacy_payment_cleanup' (@('--apply', '--confirm-verified-backup') + (Get-LegacyPaymentArguments $State)) -StreamOutput
+        Assert-GenerationUnchanged $State $Python $Root 'the legacy payment cleanup'
+    }
+    Invoke-PythonModule $Python $Root 'helper.db.legacy_payment_cleanup' @('--verify', '--workflow-id', [string]$State.workflow_id) -StreamOutput
+    Add-Checkpoint $State 'legacy_payments_cleared'; Save-State $State
 }
 
 function Get-ConversionArguments($State, $Policy) {
@@ -1089,6 +1138,7 @@ function Invoke-RefreshWorkflow() {
             if ($state.stage -notin @('backup_verified','restore_verified','restored','migration_in_progress','migration_verified','complete') -or
                 $state.sql_connection_address -ine $env:AG_DB_SERVER -or $state.expected_server_name -cne $policy.expected_server_name -or
                 $state.account_policy_path -ine $policy.account_policy_path) { throw 'State is not a valid resumable checkpoint.' }
+            if ($state.stage -ne 'complete' -and (Test-ChainWithoutPaymentCleanup $state)) { throw 'This unfinished run took its backup before the legacy payment cleanup existed; start a new -Mode Refresh.' }
             if (-not (Test-Path ([string]$state.backup_path) -PathType Leaf) -or [string]$source['database_guid'] -ine [string]$state.source_database_guid) { throw 'Verified backup or protected source identity changed.' }
             Invoke-NonQuery $sql ('RESTORE VERIFYONLY FROM DISK='+ (Quote-SqlLiteral ([string]$state.backup_path)) +' WITH CHECKSUM;')
             $h=Invoke-Reader $sql ('RESTORE HEADERONLY FROM DISK='+ (Quote-SqlLiteral ([string]$state.backup_path)) +';')
@@ -1125,7 +1175,8 @@ function Invoke-RefreshWorkflow() {
         } else { $apiResult='left_stopped_pending_cutover_approval' }
         if (-not $alreadyComplete) { Set-RefreshStage $state 'complete';$state.completed_utc=[DateTime]::UtcNow.ToString('o');Save-State $state }
         $completed=$true
-        Write-Host 'FINAL_COPY_REFRESH_AND_MIGRATION_COMPLETE';Write-Host ('Report: '+($report|ConvertTo-Json -Compress)+" strict_phone_uniqueness=UNRESOLVED_REVIEWED_EXCEPTIONS nama_conversion=verified reports=verified pricing=unconfigured nama=off Mellat=disabled report_scheduler=not_started apis=$apiResult")
+        $legacyPayments = if (Test-ChainWithoutPaymentCleanup $state) { 'not_part_of_this_run' } else { 'cleared' }
+        Write-Host 'FINAL_COPY_REFRESH_AND_MIGRATION_COMPLETE';Write-Host ('Report: '+($report|ConvertTo-Json -Compress)+" strict_phone_uniqueness=UNRESOLVED_REVIEWED_EXCEPTIONS nama_conversion=verified legacy_payments=$legacyPayments reports=verified pricing=unconfigured nama=off Mellat=disabled report_scheduler=not_started apis=$apiResult")
     } catch { $errorText=$_.Exception.Message }
     finally {
         if (-not $completed -and ($apiStartAttempted -or $apiStopAttempted)) {

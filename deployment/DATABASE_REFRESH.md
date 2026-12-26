@@ -70,11 +70,13 @@ Without `-BackupFile` it reads the newest `AGB2B_FINAL_*.bak` in the policy back
    - `copy_migrated`: `helper.db.rebuild_database --final-copy` (all existing final-copy schema and data stages);
    - `nama_schema`: `helper.db.nama_migration` (the eight staged NAMA steps; idempotent);
    - `conversion_preflight`: `helper.db.nama_conversion --preflight`, plan written to `C:\ProgramData\AGB2B\nama-conversion-plan-<workflow>.json`; any blocking issue stops the run;
+   - `legacy_payments_planned`: counts, id ranges and a SHA-256 of this run's `payment` and `payment_log` rows (read only);
    - `pre_conversion_backup`: a verified COPY_ONLY/CHECKSUM backup `AGB2B_COPY_PRE_NAMA_<timestamp>.bak`;
    - `conversion_applied`: `--apply --confirm-verified-backup`;
    - `conversion_verified`: `--verify` (must print `NAMA_CONVERSION_VERIFIED`);
+   - `legacy_payments_cleared`: exactly the planned `payment` and `payment_log` rows are deleted from `AGB2B_COPY` (see below);
    - `reports_verified`: `scripts\reorganize_reports.py --ensure` on `AG_REPORTS_DIR`;
-   - `completion_gates`: `helper.db.refresh_nama --completion-gates` (conversion verified, NAMA off, Mellat off, commercial pricing unconfigured).
+   - `completion_gates`: `helper.db.refresh_nama --completion-gates` (conversion verified, NAMA off, Mellat off, commercial pricing unconfigured, no legacy payment rows left).
 6. Only after every stage passes is the state marked `complete` and `FINAL_COPY_REFRESH_AND_MIGRATION_COMPLETE` printed.
 
 The conversion keeps the accepted rules: remaining capacity is `max(remaining AG, remaining SCL)`; legacy students keep only their historical AG/SCL rights, are all first-cycle, receive no PSY entitlements and no signup grants; no historical assessment or report is regenerated; pricing stays unconfigured.
@@ -82,6 +84,37 @@ The conversion keeps the accepted rules: remaining capacity is `max(remaining AG
 **Applications stay stopped by default** (`apis=left_stopped_pending_cutover_approval`). Add `-StartApplications` to start the two COPY APIs in legacy mode (NAMA off, Mellat off) after all verification passes. The report scheduler, NAMA activation, real payments and production API startup stay gated by the cutover approval.
 
 Backups written per run: the verified source backup and the pre-conversion COPY backup required by the conversion safety contract (`--confirm-verified-backup`), plus the old-COPY rollback backup only with `-BackupExistingCopy`. They are kept for recovery; remove old ones manually once a later run is accepted.
+
+### Legacy payment history
+
+Every Refresh ends with empty `dbo.payment` and `dbo.payment_log` tables in `AGB2B_COPY`. No manual cleanup is needed. `AGB2B` keeps its rows: the step connects only to `AGB2B_COPY`. New-flow orders, attempts, verifications and allocations are never deleted. `helper.db.legacy_payment_cleanup` does the work in three parts:
+
+1. **Plan**, before the pre-conversion backup. It is read only and writes `legacy-payment-plan-<workflow>.json` next to the state file, bound to this workflow and restore generation. It holds counts, ids and hashes, no payment data. Nothing is fixed in advance, so zero, more or fewer rows are all fine. It runs after the final-copy migrations because those may rewrite a merged account's `user_id` in these tables.
+2. **Apply**, after `conversion_verified`, when all balances are final. The coordinator first verifies the pre-conversion backup file again. Then, in one transaction:
+   - prove the server, `AGB2B_COPY` and the restore generation, and lock both payment tables;
+   - stop unless the rows still equal the plan in every column, so every deleted row is also in the pre-conversion backup;
+   - stop on a foreign key, trigger, view, procedure, replication, change data capture or versioning involving either table;
+   - hash the protected tables, delete, and hash them again; any difference rolls everything back;
+   - write a marker with the workflow id and plan hash to `schema_migrations`, then commit.
+3. **Verify**: both tables are empty and the marker belongs to this workflow. The completion gates check the row count again.
+
+**Protected, every column of every row:** `users`, `stu`, `student_package_access`, `product`, `discounts`, `using_discount`, and every table whose name starts with `capacity`, `nama_`, `purchase_` or `payment_` (except `payment_log`). A later table in those families is covered automatically. **Not compared:** all other tables, such as answers, scores, reports, `ins`, `sch`, `con`, `ocon`, settings and logs. The step has no statement that writes to them, and it stops if the payment tables have a trigger or foreign key that could. It can't see dynamic SQL or code in other databases.
+
+**Locks:** `payment` and `payment_log` are locked completely, and the protected tables against writes, from the start of the transaction until it ends. This includes `users` and `stu`. The test APIs and COPY workers are already stopped. If another session holds a table for more than 15 seconds, the step fails and rolls back.
+
+| Interrupted | State of the rows | `-Mode Resume` |
+|---|---|---|
+| before the plan checkpoint | untouched | plans again |
+| between plan and deletion | untouched | continues; stops if the rows changed since the plan |
+| during the deletion | rolled back by SQL Server | deletes the planned rows |
+| after the commit, before the checkpoint | deleted | recognises its own marker, deletes nothing, verifies |
+| after the checkpoint | deleted | verifies only |
+
+A failure leaves the run incomplete and the APIs stopped. Fix the printed cause and use `-Mode Resume`. If the rows, plan or restore generation changed, start a new `Refresh`; never edit the plan or the marker.
+
+**Getting the rows back:** they stay in `AGB2B`, in the run's source backup, and in its `AGB2B_COPY_PRE_NAMA_<timestamp>.bak`. To look at them, restore the pre-conversion backup under another database name, never over `AGB2B_COPY` or `AGB2B`: that would lose later capacity changes. These backups hold personal data; restrict access.
+
+**Runs from before this step existed:** a completed one can still be resumed (verification only, `LEGACY_PAYMENTS_NOT_PART_OF_THIS_RUN`), locked, or have its snapshot removed; its payment rows stay until the next Refresh. An unfinished one that already took its pre-conversion backup is refused before anything stops: start a new `Refresh`.
 
 ### Reports folder
 
@@ -93,7 +126,7 @@ After an interruption, use the same command with `-Mode Resume`:
 D:\WebSites\TestProjects\agb2bbackend\deployment\refresh-and-migrate.cmd -Mode Resume
 ```
 
-Resume continues only the same interrupted refresh generation; it is never a substitute for a fresh Refresh. Completed checkpoints are skipped (the final-copy migrations and the conversion apply never run twice); the NAMA schema steps, conversion verification, Reports check and completion gates always run again. State files written before NAMA-09.0 lack the new fields and are not resumable: run a new Refresh.
+Resume continues only the same interrupted refresh generation; it is never a substitute for a fresh Refresh. Completed checkpoints are skipped (the final-copy migrations and the conversion apply never run twice); the NAMA schema steps, conversion verification, legacy payment verification, Reports check and completion gates always run again. State files written before NAMA-09.0 lack the new fields and are not resumable: run a new Refresh.
 
 Resume requires the protected state file and the exact database-generation fingerprint saved after restore. If a verified source backup was committed but RESTORE had not happened, it safely reuses that exact backup after confirming no later COPY restore exists. If RESTORE happened but generation capture was interrupted, it verifies the exact backup-set GUID and unique latest restore-history row before capturing the generation. Once captured, it refuses unexpected restore/generation changes and delegates to the durable markers/checkpoints in `helper.db.rebuild_database`; it does not restore again.
 
