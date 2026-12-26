@@ -15,6 +15,8 @@ class StaticQuizRuntimeProvider:
     scorer: Callable[[int], Any]
     report_handler: str
     report_calculator: Callable[[dict[str, Any]], Any] | None = None
+    # AG: explanation of an IQ score in Report 1 (None: the legacy-v1 one).
+    iq_text: Callable[[int], tuple] | None = None
     # NAMA package attempt a report job is bound to (None: the package's only/first attempt).
     attempt: Any = None
 

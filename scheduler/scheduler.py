@@ -313,9 +313,10 @@ class AGReportScheduler:
             institute_name: str,
             consultant_name: str,
             chart_data,
+            iq_text=None,
     ) -> Dict[str, str]:
         """Build all AG Report 1 text replacements without rendering charts."""
-        catel_explain, _, _, _ = catel_info(data["IQ_Number"])
+        catel_explain, _, _, _ = (iq_text or catel_info)(data["IQ_Number"])
         info = {
             "#name": data.get("student_name", ""),
             "#inst_name": institute_name,
@@ -1481,6 +1482,7 @@ class AGReportScheduler:
                     institute_name,
                     consultant_name,
                     chart_data,
+                    runtime_provider.iq_text,
                 )
                 with TemporaryDirectory(prefix="ag-report1-charts-", dir=user_directory) as chart_directory:
                     report_media = render_report_media(chart_data, chart_directory)

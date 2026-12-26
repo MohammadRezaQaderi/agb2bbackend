@@ -38,7 +38,12 @@ scoring references change. Do not edit a published version in place.
 
 Every new `quiz_attempt` stores both `definition_version` and
 `scoring_version`. Updating an attempt must preserve its original versions so a
-future scorer can reproduce the result that belonged to that attempt.
+future scorer can reproduce the result that belonged to that attempt. The questionnaires of one
+package attempt are scored together, so one started later copies the versions of the first.
+
+AG has two scoring versions over the same `legacy-v1` questions. `legacy-v2` corrects the Cattell
+scoring (`quiz_packages/ag/legacy_v2/scoring.py`) and applies to attempts started after it was
+deployed; `docs/cattell-scoring-v2.md` describes the differences and what they mean for older results.
 
 ## Future API source
 

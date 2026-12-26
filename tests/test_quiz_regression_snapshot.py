@@ -12,6 +12,8 @@ from helper.quiz_engine.registry import quiz_package_registry
 from quiz_packages.ag.legacy_v1 import reports as report_info
 from quiz_packages.ag.legacy_v1.scoring import quiz_labels as ag_labels
 from quiz_packages.ag.legacy_v1.scoring import quiz_questions_answer_schema as ag_schema
+from quiz_packages.ag.legacy_v2 import norms
+from quiz_packages.ag.legacy_v2.scoring import quiz_questions_answer_schema as ag_v2_schema
 from quiz_packages.scl.legacy_v1 import reports as scl_report_info
 from quiz_packages.scl.legacy_v1.scoring import quiz_labels as scl_labels
 from quiz_packages.scl.legacy_v1.scoring import quiz_questions_answer_schema as scl_schema
@@ -63,14 +65,15 @@ def _first_valid_answers(schema):
     return answers
 
 
-def _ag_scoring_snapshot(monkeypatch):
+def _ag_scoring_snapshot(monkeypatch, version="legacy-v1", ag_schema=ag_schema):
     answers = _first_valid_answers(ag_schema)
     monkeypatch.setattr(check_score, "session_scope", lambda: nullcontext(object()))
     monkeypatch.setattr(check_score, "get_student_birth_date", lambda **kwargs: None)
+    monkeypatch.setattr(norms, "student_norm_age", lambda _user: {"norm_age": 14})
     monkeypatch.setattr(check_score.answer_store, "get_completed_count", lambda *args: 7)
     monkeypatch.setattr(check_score.answer_store, "get_answers_for_user_kind", lambda *args: answers)
 
-    result = get_runtime_provider("AG", "legacy-v1").score_user(user_id=1)
+    result = get_runtime_provider("AG", version).score_user(user_id=1)
     labels = result[0]
     return {
         "label_count": len(ag_labels),
@@ -158,3 +161,8 @@ def test_published_legacy_v1_quiz_behavior_is_unchanged(monkeypatch):
     assert actual["packages"] == expected["packages"]
     assert actual["scoring"] == expected["scoring"]
     assert actual["reports"] == expected["reports"]
+
+
+def test_published_ag_scoring_v2_is_unchanged(monkeypatch):
+    expected = json.loads(FIXTURE_PATH.with_name("ag_scoring_legacy_v2.json").read_text())
+    assert _ag_scoring_snapshot(monkeypatch, "legacy-v2", ag_v2_schema) == expected

@@ -1,0 +1,25 @@
+{
+  "all_first_answers_result_sha256": "b3dd592d89248e42a16a91338f3ca904b8b827b888258792b7e2246ddbfc66ac",
+  "answer_stats": [
+    50,
+    0,
+    0
+  ],
+  "kind_counts": {
+    "ca": 61,
+    "sw": 18,
+    "sw1": 12,
+    "ws": 393
+  },
+  "label_count": 61,
+  "labels_sha256": "e1b47b6f69d82eb138163c9df62e93289b120d0ab51079c00af04aeb03cbcafe",
+  "schema_count": 484,
+  "schema_sha256": "ade5923921f5fbc1d7cfc6d6e9147c01ce6481c90469d0f2fe25d373a9044387",
+  "selected_result": {
+    "CATEL": 50,
+    "CATEL_Brain": 4,
+    "IQ_Number": 200,
+    "Linguistic_verbal": 10,
+    "Realistic": 5
+  }
+}

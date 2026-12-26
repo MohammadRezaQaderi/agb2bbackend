@@ -136,6 +136,17 @@ def save_attempt(
         session.flush()
         return _attempt_to_dict(attempt)
 
+    # The questionnaires of one package attempt are scored together, so a later one keeps the
+    # versions the attempt was started with even if a newer version is published meanwhile.
+    started = session.execute(
+        select(QuizAttempt.definition_version, QuizAttempt.scoring_version)
+        .where(QuizAttempt.user_id == user_id, QuizAttempt.quiz_kind == quiz_kind)
+        .order_by(QuizAttempt.quiz_id)
+        .limit(1)
+    ).first()
+    if started is not None:
+        definition_version, scoring_version = started
+
     attempt = QuizAttempt(
         user_id=user_id,
         quiz_kind=quiz_kind,

@@ -114,7 +114,7 @@ def test_legacy_packages_are_available_through_registry_boundary():
     assert get_last_question_id("SCL") is not None
     assert get_definition_version("AG") == "legacy-v1"
     assert get_definition_version("SCL") == "legacy-v1"
-    assert get_scoring_version("AG") == "legacy-v1"
+    assert get_scoring_version("AG") == "legacy-v2"  # legacy-v1 stays registered for older attempts
     assert get_scoring_version("SCL") == "legacy-v1"
 
 
