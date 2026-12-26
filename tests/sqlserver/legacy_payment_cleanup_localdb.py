@@ -9,6 +9,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -130,11 +131,13 @@ def add_legacy(ids, log_ids, database="AGB2B"):
 
 
 @pytest.fixture(scope="session")
-def server(tmp_path_factory):
+def server():
     tool = _tool("SqlLocalDB.exe")
     existing = subprocess.run([tool, "info"], capture_output=True, text=True, check=True).stdout.split()
     assert INSTANCE not in existing, f"{INSTANCE} already exists; not touching it"
-    folder = tmp_path_factory.mktemp("sql")
+    # Not a pytest temporary folder: its owner-only permissions keep LocalDB out.
+    folder = Path(tempfile.gettempdir()) / f"agb2b-legacy-payment-{uuid.uuid4().hex}"
+    folder.mkdir()
     subprocess.run([tool, "create", INSTANCE, "-s"], check=True, capture_output=True)
     try:
         run_sql(
@@ -159,6 +162,7 @@ def server(tmp_path_factory):
     finally:
         subprocess.run([tool, "stop", INSTANCE, "-k"], check=False, capture_output=True)
         subprocess.run([tool, "delete", INSTANCE], check=False, capture_output=True)
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 @pytest.fixture
