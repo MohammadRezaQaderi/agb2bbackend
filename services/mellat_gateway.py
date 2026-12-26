@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
@@ -20,13 +19,6 @@ WSDL_URL = "https://bpm.shaparak.ir/pgwchannel/services/pgw?wsdl"
 
 class MellatGatewayError(RuntimeError):
     """A safe, non-secret Bank Mellat integration error."""
-
-
-@dataclass(frozen=True)
-class MellatSettlementResult:
-    status: str
-    verify_code: str
-    settle_code: str | None = None
 
 
 def _require_configuration() -> None:
@@ -153,13 +145,17 @@ def create_payment_initialization(
     )
 
 
-def verify_and_settle(
-    attempt_id: int,
-    sale_reference_id: str,
-    *,
-    client_factory=None,
-) -> MellatSettlementResult:
-    """Verify and settle a callback server-to-server; never trusts callback success alone."""
+def verify_payment(attempt_id: int, sale_reference_id: str, *, client_factory=None) -> str:
+    """Ask the bank to confirm a payment; returns its raw code, where only "0" means confirmed."""
+    return _payment_request("bpVerifyRequest", attempt_id, sale_reference_id, client_factory)
+
+
+def settle_payment(attempt_id: int, sale_reference_id: str, *, client_factory=None) -> str:
+    """Ask the bank to settle a confirmed payment; returns its raw code, where only "0" means settled."""
+    return _payment_request("bpSettleRequest", attempt_id, sale_reference_id, client_factory)
+
+
+def _payment_request(method: str, attempt_id: int, sale_reference_id: str, client_factory) -> str:
     if type(attempt_id) is not int or attempt_id <= 0:
         raise ValueError("شناسه تلاش پرداخت معتبر نیست.")
     if (
@@ -168,26 +164,15 @@ def verify_and_settle(
         or len(sale_reference_id) > 50
     ):
         raise ValueError("شناسه تراکنش بانک ملت معتبر نیست.")
-
-    credentials = _credentials()
     params = {
-        **credentials,
+        **_credentials(),
         "orderId": attempt_id,
         "saleOrderId": attempt_id,
         "saleReferenceId": int(sale_reference_id),
     }
     client = (client_factory or _client)()
     try:
-        verify_code = str(client.service.bpVerifyRequest(**params)).strip()
+        return str(getattr(client.service, method)(**params)).strip()
     except Exception as exc:
-        raise MellatGatewayError("استعلام تأیید پرداخت از بانک ملت ناموفق بود.") from exc
-    if verify_code != "0":
-        return MellatSettlementResult("verification_pending", verify_code)
-
-    try:
-        settle_code = str(client.service.bpSettleRequest(**params)).strip()
-    except Exception as exc:
-        raise MellatGatewayError("تسویه پرداخت در بانک ملت قابل تأیید نیست.") from exc
-    if settle_code != "0":
-        return MellatSettlementResult("settlement_pending", verify_code, settle_code)
-    return MellatSettlementResult("settled", verify_code, settle_code)
+        # The bank may have done the work even though its answer did not arrive.
+        raise MellatGatewayError("پاسخ بانک ملت دریافت نشد؛ نتیجه پرداخت نامشخص است.") from exc

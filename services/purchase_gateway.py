@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -11,27 +13,39 @@ import config
 from helper.assessment_pricing import PURCHASER_ROLES, nama_price_tiers
 from helper.db.sqlalchemy.models import PaymentAttempt, PaymentVerification, PurchaseOrder
 from helper.db.sqlalchemy.session import create_session, session_scope
+from helper.service_errors import service_exception_error_logging
 from helper.tracking import get_tracking_code
 from services.gateway_helpers import error_response, service_response
 from services.mellat_gateway import (
     MellatGatewayError,
     build_redirect_url,
     create_payment_initialization,
-    verify_and_settle,
+    settle_payment,
+    verify_payment,
 )
 from services.payment_foundation import VerifiedPayment
 from services.purchase_orders import (
     OrderConflictError,
     PaymentInitialization,
     VerifiedPaymentEvidence,
+    confirmed_payment,
     create_payment_attempt,
     create_purchase_order,
     finalize_verified_payment_with_retry,
     get_purchase_order,
+    payment_transaction_with_retry,
+    purchase_order_summaries,
     record_payment_initialization,
+    record_payment_progress,
+    require_current_products,
     verified_payment_predicate,
 )
 
+logger = logging.getLogger(__name__)
+
+MAX_ORDER_PAGE = 10_000
+MAX_ORDER_PAGE_SIZE = 50
+PAYMENT_LOG_ENDPOINT = "payment/mellat"
 MELLAT_REDIRECT_HOSTS = {"mellat": {"bpm.shaparak.ir"}}
 
 
@@ -130,6 +144,166 @@ def get_purchase_order_action(request_data, user_info):
         return error_response("SELECT", str(exc))
 
 
+def list_purchase_orders_action(request_data, user_info):
+    """The purchaser's own recent orders, so an open payment can be found after its tab is closed."""
+    page = request_data.get("page", 1)
+    page_size = request_data.get("page_size", 20)
+    open_only = request_data.get("open_only", False)
+    if (
+        type(page) is not int
+        or type(page_size) is not int
+        or type(open_only) is not bool
+        or not 1 <= page <= MAX_ORDER_PAGE
+        or not 1 <= page_size <= MAX_ORDER_PAGE_SIZE
+    ):
+        return error_response("SELECT", "بازه فهرست سفارش معتبر نیست.")
+    try:
+        with session_scope() as session:
+            data = purchase_order_summaries(
+                session, user_info, page=page, page_size=page_size, open_only=open_only
+            )
+        return service_response("SELECT", get_tracking_code(), data, "")
+    except PermissionError as exc:
+        return error_response("SELECT", str(exc))
+
+
+def resume_purchase_payment_action(request_data, user_info):
+    """Finish an order of this purchaser that the bank has already confirmed. Never starts a payment."""
+    order_id = request_data.get("order_id")
+    if not isinstance(order_id, str) or not order_id.strip():
+        return error_response("INSERT", "شناسه سفارش معتبر نیست.")
+    order_id = order_id.strip()
+    try:
+        with session_scope() as session:
+            get_purchase_order(session, order_id, user_info)  # ownership
+        payment_status = resume_confirmed_payment(order_id)
+        with session_scope() as session:
+            data = get_purchase_order(session, order_id, user_info)
+        return service_response("INSERT", get_tracking_code(), {**data, "payment_status": payment_status}, "")
+    except (PermissionError, ValueError) as exc:
+        return error_response("INSERT", str(exc))
+
+
+def resume_confirmed_payment(order_id: str) -> str:
+    """Continue from the last step the bank confirmed; returns ``paid`` or a pending status.
+
+    Uses only what is recorded: a payment the bank never confirmed to us cannot be resumed.
+    """
+    with session_scope() as session:
+        order = session.execute(select(PurchaseOrder).where(PurchaseOrder.order_id == order_id)).scalars().first()
+        verification = confirmed_payment(session, order_id) if order is not None else None
+        if order is not None and order.state == "paid":
+            return "paid"
+        if order is None or order.state != "pending" or verification is None:
+            raise OrderConflictError("پرداخت تأییدشده‌ای برای تکمیل این سفارش ثبت نشده است.")
+        payment = _payment_in_progress(
+            session,
+            order,
+            session.get(PaymentAttempt, verification.payment_attempt_id),
+            verification.provider_reference,
+            verification.verification_payload_hash,
+        )
+    return _complete_payment(payment)
+
+
+@dataclass(frozen=True)
+class _PaymentInProgress:
+    attempt_pk: int
+    purchaser_user_id: int
+    evidence: VerifiedPaymentEvidence
+    confirmed: bool
+    settled: bool
+    closed_reason: str | None
+
+
+def _payment_in_progress(session, order, attempt, sale_reference_id, payload_hash) -> _PaymentInProgress:
+    try:
+        require_current_products(session, order.order_id)
+        closed_reason = None
+    except OrderConflictError as exc:
+        closed_reason = str(exc)
+    return _PaymentInProgress(
+        attempt_pk=attempt.id,
+        purchaser_user_id=order.purchaser_user_id,
+        evidence=VerifiedPaymentEvidence(
+            payment=VerifiedPayment(
+                verified=True,
+                amount_toman=attempt.amount_toman,
+                currency=attempt.currency,
+                provider_reference=sale_reference_id,
+            ),
+            provider="mellat",
+            order_id=order.order_id,
+            payment_attempt_id=attempt.attempt_id,
+            verified_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            verification_payload_hash=payload_hash,
+            provider_payment_id=attempt.provider_payment_id,
+        ),
+        confirmed=confirmed_payment(session, order.order_id) is not None,
+        settled=attempt.state == "verified",
+        closed_reason=closed_reason,
+    )
+
+
+def _complete_payment(payment: _PaymentInProgress) -> str:
+    """Confirm, settle and allocate, committing each success before the next step.
+
+    No database lock is held while waiting for the bank. Only the bank's "0" counts as success:
+    any other answer, or none, leaves the recorded state as it is for a retry or an operator.
+    """
+    evidence = payment.evidence
+    pending = "settlement_pending" if payment.confirmed else "verification_pending"
+    step = "check_products"
+    try:
+        if payment.closed_reason:
+            # Before any bank request: never complete a sale that can't be delivered.
+            _report_payment(payment, step, payment.closed_reason)
+            return pending
+        if not payment.confirmed:
+            step = "bank_verify"
+            code = verify_payment(payment.attempt_pk, evidence.payment.provider_reference)
+            if code != "0":
+                _report_payment(payment, step, f"Bank Mellat answered {code[:20]}")
+                return pending
+            step = "record_verification"
+            payment_transaction_with_retry(
+                create_session, lambda session: record_payment_progress(session, evidence, settled=False)
+            )
+            pending = "settlement_pending"
+        if not payment.settled:
+            step = "bank_settle"
+            code = settle_payment(payment.attempt_pk, evidence.payment.provider_reference)
+            if code != "0":
+                _report_payment(payment, step, f"Bank Mellat answered {code[:20]}")
+                return pending
+            step = "record_settlement"
+            payment_transaction_with_retry(
+                create_session, lambda session: record_payment_progress(session, evidence, settled=True)
+            )
+        step = "allocate"
+        finalize_verified_payment_with_retry(create_session, evidence)
+        return "paid"
+    except Exception as exc:
+        _report_payment(payment, step, f"{type(exc).__name__}: {exc}")
+        return pending
+
+
+def _report_payment(payment: _PaymentInProgress, step: str, message: str) -> None:
+    """Leave a trace for the operator; ``step`` is the one that did not finish."""
+    logger.error("Payment of order %s stopped at %s", payment.evidence.order_id, step)
+    service_exception_error_logging(
+        PAYMENT_LOG_ENDPOINT,
+        step,
+        message,
+        {
+            "order_id": payment.evidence.order_id,
+            "payment_attempt": payment.attempt_pk,
+            "sale_reference_id": payment.evidence.payment.provider_reference,
+        },
+        {"user_id": payment.purchaser_user_id},
+    )
+
+
 def process_mellat_callback(
     *,
     ref_id: str | None,
@@ -181,43 +355,36 @@ def process_mellat_callback(
                 "order_id": order.order_id,
             }
 
-        if order.state != "pending" or attempt.state != "initialized":
-            return {"status": "conflict", "order_id": order.order_id}
+        reference = str(sale_reference_id or "")
+        claims_payment = str(res_code or "") == "0" and reference.isdecimal()
+        payload_hash = hashlib.sha256(
+            "|".join((ref_id, str(res_code or ""), sale_order_id, reference)).encode("utf-8")
+        ).hexdigest()
+        payment = _payment_in_progress(session, order, attempt, reference, payload_hash)
+        recorded = confirmed_payment(session, order.order_id)
+        if recorded is not None and order.state == "pending" and not claims_payment:
+            return {"status": "settlement_pending", "order_id": order.order_id}
         if (
+            order.state != "pending"
+            or attempt.state not in {"initialized", "verified"}
+            or (
+                recorded is not None
+                and (recorded.payment_attempt_id, recorded.provider_reference) != (attempt.id, reference)
+            )
+        ):
+            conflict = f"order {order.state}, attempt {attempt.state}"
+        elif (
             attempt.amount_toman != order.total_amount_toman
             or attempt.currency != order.currency
-            or not sale_reference_id
-            or not str(sale_reference_id).isdecimal()
-            or str(res_code or "") != "0"
+            or not claims_payment
         ):
             return {"status": "not_paid", "order_id": order.order_id}
+        else:
+            conflict = None
 
-        order_id = order.order_id
-        payment_attempt_id = attempt.attempt_id
-        amount_toman = attempt.amount_toman
-        currency = attempt.currency
-
-    settlement = verify_and_settle(attempt_pk, str(sale_reference_id))
-    if settlement.status != "settled":
-        return {"status": settlement.status, "order_id": order_id}
-
-    verified_at = datetime.now(timezone.utc).replace(tzinfo=None)
-    callback_fingerprint = "|".join(
-        (ref_id, str(res_code or ""), sale_order_id, str(sale_reference_id))
-    )
-    evidence = VerifiedPaymentEvidence(
-        payment=VerifiedPayment(
-            verified=True,
-            amount_toman=amount_toman,
-            currency=currency,
-            provider_reference=str(sale_reference_id),
-        ),
-        provider="mellat",
-        order_id=order_id,
-        payment_attempt_id=payment_attempt_id,
-        verified_at=verified_at,
-        verification_payload_hash=hashlib.sha256(callback_fingerprint.encode("utf-8")).hexdigest(),
-        provider_payment_id=ref_id,
-    )
-    finalized_order_id = finalize_verified_payment_with_retry(create_session, evidence)
-    return {"status": "paid", "order_id": finalized_order_id}
+    order_id = payment.evidence.order_id
+    if conflict:
+        if claims_payment:  # the purchaser may have been charged for an order we can't complete
+            _report_payment(payment, "callback_conflict", conflict)
+        return {"status": "conflict", "order_id": order_id}
+    return {"status": _complete_payment(payment), "order_id": order_id}

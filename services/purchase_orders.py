@@ -241,6 +241,7 @@ def get_purchase_order(session: Session, order_id: str, user_info: Mapping[str, 
         "total_amount_toman": order.total_amount_toman,
         "created_time": order.created_time,
         "expires_at": order.expires_at,
+        "payment_confirmed": confirmed_payment(session, order.order_id) is not None,
         "items": [
             {
                 "category": line.category,
@@ -263,6 +264,7 @@ def list_purchase_orders(
     *,
     limit: int = 50,
     offset: int = 0,
+    open_only: bool = False,
 ) -> list[PurchaseOrder]:
     if user_info.get("role") not in PURCHASER_ROLES or type(user_info.get("user_id")) is not int:
         raise PermissionError("خریدار مجاز نیست.")
@@ -271,7 +273,10 @@ def list_purchase_orders(
     return (
         session.execute(
             select(PurchaseOrder)
-            .where(PurchaseOrder.purchaser_user_id == user_info["user_id"])
+            .where(
+                PurchaseOrder.purchaser_user_id == user_info["user_id"],
+                *([PurchaseOrder.state.in_(("draft", "pending"))] if open_only else []),
+            )
             .order_by(PurchaseOrder.created_time.desc(), PurchaseOrder.id.desc())
             .offset(offset)
             .limit(limit)
@@ -279,6 +284,59 @@ def list_purchase_orders(
         .scalars()
         .all()
     )
+
+
+def purchase_order_summaries(
+    session: Session, user_info: Mapping[str, Any], *, page: int, page_size: int, open_only: bool
+) -> dict[str, Any]:
+    """One page of the purchaser's own orders, newest first. No payment references or bank data."""
+    offset = (page - 1) * page_size
+    orders = list_purchase_orders(session, user_info, limit=page_size + 1, offset=offset, open_only=open_only)
+    has_more = len(orders) > page_size
+    orders = orders[:page_size]
+    order_ids = [order.order_id for order in orders]
+    items: dict[str, list[dict[str, Any]]] = {order_id: [] for order_id in order_ids}
+    confirmed: set[str] = set()
+    if order_ids:
+        for line in session.execute(
+            select(PurchaseOrderItem).where(PurchaseOrderItem.order_id.in_(order_ids)).order_by(PurchaseOrderItem.id)
+        ).scalars():
+            items[line.order_id].append(
+                {
+                    "category": line.category,
+                    "product_id": line.product_id,
+                    "product_name": line.product_name,
+                    "quantity": line.quantity,
+                }
+            )
+        confirmed = set(
+            session.execute(
+                select(PaymentVerification.order_id).where(
+                    PaymentVerification.order_id.in_(order_ids),
+                    PaymentVerification.outcome == "succeeded",
+                    verified_payment_predicate(),
+                )
+            ).scalars()
+        )
+    return {
+        "orders": [
+            {
+                "order_id": order.order_id,
+                "state": order.state,
+                "currency": order.currency,
+                "total_amount_toman": order.total_amount_toman,
+                "created_time": order.created_time,
+                "expires_at": order.expires_at,
+                "paid_at": order.paid_at,
+                "payment_confirmed": order.order_id in confirmed,
+                "items": items[order.order_id],
+            }
+            for order in orders
+        ],
+        "page": page,
+        "page_size": page_size,
+        "has_more": has_more,
+    }
 
 
 def _line_schedule_version(line: Mapping[str, Any]) -> str:
@@ -290,9 +348,10 @@ def _line_schedule_version(line: Mapping[str, Any]) -> str:
     return "legacy-package-catalog"
 
 
-def _require_current_products(session: Session, order_id: str) -> None:
+def require_current_products(session: Session, order_id: str) -> None:
     """Products closed at the NAMA cutover can't be paid for or allocated, and NAMA
-    can't be sold before it. Guards payment start and every (replayed) callback."""
+    can't be sold before it. Checked before payment starts, before the bank is asked to confirm
+    or settle, and again before allocation."""
     products = set(
         session.execute(select(PurchaseOrderItem.product_id).where(PurchaseOrderItem.order_id == order_id)).scalars()
     )
@@ -301,6 +360,32 @@ def _require_current_products(session: Session, order_id: str) -> None:
             raise OrderConflictError("این سفارش مربوط به بسته‌های قبلی است و پس از راه‌اندازی نما قابل پرداخت نیست.")
     elif NAMA_PRODUCT in products:
         raise OrderConflictError("نما پیش از راه‌اندازی قابل خرید نیست.")
+
+
+def confirmed_payment(session: Session, order_id: str) -> PaymentVerification | None:
+    """The payment the bank confirmed for this order, whether or not it has been allocated yet.
+
+    While the order is still ``pending``, its attempt tells how far the payment got:
+    ``initialized`` = confirmed, settlement not recorded; ``verified`` = settled, not allocated.
+    """
+    return (
+        session.execute(
+            select(PaymentVerification)
+            .where(
+                PaymentVerification.order_id == order_id,
+                PaymentVerification.outcome == "succeeded",
+                verified_payment_predicate(),
+            )
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+
+
+def _require_no_confirmed_payment(session: Session, order: PurchaseOrder) -> None:
+    if order.state == OrderState.PENDING.value and confirmed_payment(session, order.order_id) is not None:
+        raise OrderConflictError("پرداخت این سفارش در بانک تأیید شده و در حال تکمیل است؛ دوباره پرداخت نکنید.")
 
 
 def create_payment_attempt(
@@ -318,7 +403,8 @@ def create_payment_attempt(
         or user_info.get("role") not in PURCHASER_ROLES
     ):
         raise PermissionError("به این سفارش دسترسی ندارید.")
-    _require_current_products(session, order.order_id)
+    require_current_products(session, order.order_id)
+    _require_no_confirmed_payment(session, order)
     timestamp = now or _utc_now()
     if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 100:
         raise ValueError("کلید تکرارپذیری پرداخت معتبر نیست.")
@@ -501,6 +587,7 @@ def transition_unpaid_order(
     ).scalar_one_or_none()
     if active_attempt is not None:
         raise OrderConflictError("تا تعیین نتیجه تلاش پرداخت فعال، لغو یا انقضای سفارش ممکن نیست.")
+    _require_no_confirmed_payment(session, order)
     order.state = target.value
     order.canceled_at = timestamp if target == OrderState.CANCELED else order.canceled_at
     order.edited_time = timestamp
@@ -533,6 +620,87 @@ def _locked_capacity(session: Session, user_id: int, product_id: str) -> Capacit
     if len(rows) > 1:
         raise OrderConflictError("ظرفیت این محصول نیازمند یکسان‌سازی داده است.")
     return rows[0] if rows else None
+
+
+def _add_verification(
+    session: Session, attempt: PaymentAttempt, evidence: VerifiedPaymentEvidence
+) -> PaymentVerification:
+    verification = PaymentVerification(
+        payment_attempt_id=attempt.id,
+        order_id=attempt.order_id,
+        provider=evidence.provider,
+        provider_reference=evidence.payment.provider_reference,
+        outcome="succeeded",
+        amount_toman=evidence.payment.amount_toman,
+        currency=evidence.payment.currency,
+        verified=True,
+        verification_payload_hash=evidence.verification_payload_hash,
+        verified_at=evidence.verified_at,
+        created_time=evidence.verified_at,
+        edited_time=evidence.verified_at,
+    )
+    session.add(verification)
+    session.flush()
+    return verification
+
+
+def _payable_attempt(
+    session: Session, order: PurchaseOrder, attempt: PaymentAttempt, evidence: VerifiedPaymentEvidence
+) -> PaymentVerification | None:
+    """Check that ``evidence`` pays exactly this pending order; returns the confirmation already recorded."""
+    payment = evidence.payment
+    if (
+        attempt.state not in {"created", "initialized", "verified"}
+        or payment.amount_toman != order.total_amount_toman
+        or payment.amount_toman != attempt.amount_toman
+        or payment.currency != order.currency
+        or payment.currency != attempt.currency
+        or evidence.provider != attempt.provider
+        or (
+            attempt.provider_payment_id
+            and attempt.provider_payment_id != (evidence.provider_payment_id or payment.provider_reference)
+        )
+    ):
+        raise ValueError("مبلغ، واحد پول یا مرجع پرداخت با سفارش مطابقت ندارد.")
+    recorded = confirmed_payment(session, order.order_id)
+    if recorded is None:
+        if attempt.state == "verified":
+            raise OrderConflictError("تسویه این پرداخت بدون سابقه تأیید بانک ثبت شده است.")
+    elif (
+        recorded.payment_attempt_id != attempt.id
+        or recorded.provider != evidence.provider
+        or recorded.provider_reference != payment.provider_reference
+        or recorded.amount_toman != payment.amount_toman
+        or recorded.currency != payment.currency
+    ):
+        raise OrderConflictError("برای این سفارش پرداخت دیگری تأیید شده است.")
+    return recorded
+
+
+def record_payment_progress(session: Session, evidence: VerifiedPaymentEvidence, *, settled: bool) -> None:
+    """Keep what the bank has just confirmed, before the next step can fail.
+
+    Written in its own transaction after each successful bank answer, so a later crash or a failed
+    allocation never hides that the purchaser has paid. Allocates nothing and is safe to repeat.
+    """
+    order = _locked_order(session, evidence.order_id)
+    attempt = (
+        session.execute(select(PaymentAttempt).where(PaymentAttempt.attempt_id == evidence.payment_attempt_id))
+        .scalars()
+        .first()
+    )
+    if order is None or attempt is None or attempt.order_id != order.order_id:
+        raise ValueError("سفارش یا تلاش پرداخت یافت نشد.")
+    if order.state == OrderState.PAID.value:
+        return  # a concurrent callback finished; finalization checks that it was this payment
+    if order.state != OrderState.PENDING.value:
+        raise OrderConflictError("وضعیت سفارش برای ثبت پرداخت معتبر نیست.")
+    if _payable_attempt(session, order, attempt, evidence) is None:
+        _add_verification(session, attempt, evidence)
+    if settled:
+        attempt.state = "verified"
+        attempt.edited_time = evidence.verified_at
+        session.flush()
 
 
 def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidence) -> PurchaseOrder:
@@ -604,20 +772,8 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
         raise OrderConflictError("سفارش پرداخت‌شده فاقد ثبت تخصیص معتبر است.")
     if order.state != OrderState.PENDING.value:
         raise OrderConflictError("وضعیت سفارش برای نهایی‌سازی پرداخت معتبر نیست.")
-    _require_current_products(session, order.order_id)
-    if (
-        attempt.state not in {"created", "initialized"}
-        or payment.amount_toman != order.total_amount_toman
-        or payment.amount_toman != attempt.amount_toman
-        or payment.currency != order.currency
-        or payment.currency != attempt.currency
-        or evidence.provider != attempt.provider
-        or (
-            attempt.provider_payment_id
-            and attempt.provider_payment_id != (evidence.provider_payment_id or payment.provider_reference)
-        )
-    ):
-        raise ValueError("مبلغ، واحد پول یا مرجع پرداخت با سفارش مطابقت ندارد.")
+    require_current_products(session, order.order_id)
+    verification = _payable_attempt(session, order, attempt, evidence)
 
     lines = (
         session.execute(
@@ -631,22 +787,8 @@ def finalize_verified_payment(session: Session, evidence: VerifiedPaymentEvidenc
     if not lines or sum(line.line_total_toman for line in lines) != order.total_amount_toman:
         raise OrderConflictError("مجموع اقلام سفارش با مبلغ ثبت‌شده مطابقت ندارد.")
 
-    verification = PaymentVerification(
-        payment_attempt_id=attempt.id,
-        order_id=order.order_id,
-        provider=evidence.provider,
-        provider_reference=payment.provider_reference,
-        outcome="succeeded",
-        amount_toman=payment.amount_toman,
-        currency=payment.currency,
-        verified=True,
-        verification_payload_hash=evidence.verification_payload_hash,
-        verified_at=evidence.verified_at,
-        created_time=evidence.verified_at,
-        edited_time=evidence.verified_at,
-    )
-    session.add(verification)
-    session.flush()
+    if verification is None:
+        verification = _add_verification(session, attempt, evidence)
 
     for line in lines:
         existing_allocation = session.execute(
@@ -745,19 +887,18 @@ def _is_retryable_sqlserver_allocation_error(error: DBAPIError, dialect_name: st
     )
 
 
-def finalize_verified_payment_with_retry(
+def payment_transaction_with_retry(
     session_factory: Callable[[], Session],
-    evidence: VerifiedPaymentEvidence,
+    work: Callable[[Session], Any],
     *,
     max_attempts: int = 3,
     retry_delay_seconds: float = 0.05,
     sleep: Callable[[float], None] = time.sleep,
-) -> str:
-    """Own and retry the complete payment/allocation transaction.
+) -> Any:
+    """Run ``work`` in a transaction of its own and retry SQL Server deadlocks and duplicate races.
 
-    Each retry uses a fresh Session after the previous transaction has rolled
-    back. The normal locked-order path rechecks paid state and ledger rows before
-    any capacity increment, making uncertain commit outcomes idempotent.
+    Each retry uses a fresh Session after the previous transaction has rolled back, so ``work``
+    must re-read what it depends on.
     """
     if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
         raise ValueError("تعداد تلاش مجدد باید بین ۱ تا ۳ باشد.")
@@ -770,9 +911,8 @@ def finalize_verified_payment_with_retry(
             with session_factory() as session:
                 dialect_name = session.get_bind().dialect.name
                 with session.begin():
-                    order = finalize_verified_payment(session, evidence)
-                    order_id = order.order_id
-            return order_id
+                    result = work(session)
+            return result
         except DBAPIError as error:
             if (
                 attempt_number + 1 >= max_attempts
@@ -780,7 +920,24 @@ def finalize_verified_payment_with_retry(
             ):
                 raise
             sleep(retry_delay_seconds * (2**attempt_number))
-    raise RuntimeError("Payment finalization retry loop exited unexpectedly.")
+    raise RuntimeError("Payment transaction retry loop exited unexpectedly.")
+
+
+def finalize_verified_payment_with_retry(
+    session_factory: Callable[[], Session],
+    evidence: VerifiedPaymentEvidence,
+    **retry_options: Any,
+) -> str:
+    """Own and retry the complete payment/allocation transaction.
+
+    The locked-order path rechecks paid state and ledger rows before any capacity increment,
+    making uncertain commit outcomes idempotent.
+    """
+    return payment_transaction_with_retry(
+        session_factory,
+        lambda session: finalize_verified_payment(session, evidence).order_id,
+        **retry_options,
+    )
 
 
 def record_verified_payment_failure(session: Session, evidence: VerifiedPaymentFailure) -> PaymentAttempt:

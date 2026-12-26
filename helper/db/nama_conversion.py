@@ -559,6 +559,14 @@ def build_plan(source: SourceState, session: Session, *, source_database: str, t
             select(PurchaseOrder.order_id).where(PurchaseOrder.state.in_(("draft", "pending")))
         )
     ]
+    # Closing these would hide money the bank has confirmed; an operator settles them first.
+    unfinished = session.execute(
+        select(func.count(func.distinct(PurchaseOrder.order_id)))
+        .join(PaymentVerification, PaymentVerification.order_id == PurchaseOrder.order_id)
+        .where(PurchaseOrder.state.in_(("draft", "pending")), PaymentVerification.outcome == "succeeded")
+    ).scalar_one()
+    if unfinished:
+        _issue(plan, "confirmed_payment_not_allocated", blocking=True, orders=int(unfinished))
     plan.cancel_attempts = [
         int(attempt_id)
         for (attempt_id,) in session.execute(
