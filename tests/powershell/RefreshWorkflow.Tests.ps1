@@ -239,7 +239,22 @@ function Invoke-PythonModule([string]$Python, [string]$Root, [string]$Module, [s
     }
     if ($Module -eq 'helper.db.refresh_nama') {
         if ($Arguments -contains '--check-report-queue') { Add-Event 'queue-check'; if ($script:Failure -eq 'queue-busy') { throw 'Python stage helper.db.refresh_nama failed.' } }
-        if ($Arguments -contains '--completion-gates') { Add-Event 'completion-gates'; if ($script:Failure -eq 'gates') { throw 'Python stage helper.db.refresh_nama failed.' } }
+        if ($Arguments -contains '--completion-gates') { Add-Event 'completion-gates'; if ($Arguments -contains '--legacy-payments-cleared') { Add-Event 'legacy-gate' }; if ($script:Failure -eq 'gates') { throw 'Python stage helper.db.refresh_nama failed.' } }
+        return @()
+    }
+    if ($Module -eq 'helper.db.legacy_payment_cleanup') {
+        $text=$Arguments -join ' ';$saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
+        Assert-True ($text -match ('--workflow-id ' + $saved.workflow_id)) 'The cleanup is bound to the saved workflow'
+        Assert-Equal $env:AG_REBUILD_EXPECTED_GENERATION ('a' * 64) 'The cleanup receives the restored generation'
+        Assert-Equal "$($env:AG_DB_DATABASE)|$($env:AG_NAMA_ENABLED)|$($env:AG_MELLAT_ENABLED)" 'AGB2B_COPY|0|false' 'The cleanup only sees AGB2B_COPY with NAMA and Mellat off'
+        foreach ($step in @('plan','apply','verify')) {
+            if ($Arguments -contains "--$step") {
+                if ($step -ne 'verify') { Assert-True ($text -match [regex]::Escape('legacy-payment-plan-' + $saved.workflow_id + '.json')) 'The plan file belongs to the workflow' }
+                if ($step -eq 'apply') { Assert-True ($Arguments -contains '--confirm-verified-backup') 'Apply needs the verified backup confirmation' }
+                Add-Event "legacy-$step"
+                if ($script:Failure -eq "legacy-$step") { throw 'Python stage helper.db.legacy_payment_cleanup failed.' }
+            }
+        }
         return @()
     }
     if ($Module -eq 'helper.db.nama_migration') { Add-Event 'nama-schema'; return @() }
@@ -308,7 +323,7 @@ Invoke-TestCase 'Refresh rebuilds an existing COPY from scratch, runs the whole 
     $result=Invoke-RefreshWorkflow
     Assert-True ($result -is [int]) 'Workflow must return exactly an integer exit code'
     Assert-Equal $result 0 'Refresh should complete'
-    Assert-Order @('sql-permissions','queue-check','pm2-stop','source-backup','single-user','restore','migration','nama-schema','conversion-preflight','pre-conversion-backup','conversion-apply','conversion-verify','reports','completion-gates','summary')
+    Assert-Order @('sql-permissions','queue-check','pm2-stop','source-backup','single-user','restore','migration','nama-schema','conversion-preflight','legacy-plan','pre-conversion-backup','conversion-apply','conversion-verify','legacy-apply','legacy-verify','reports','completion-gates','summary')
     Assert-True ([Array]::IndexOf(@($script:Events),'redis-ping') -lt [Array]::IndexOf(@($script:Events),'restore')) 'Redis preflight must precede restore'
     Assert-True ($script:Events -notcontains 'pm2-start-fresh') 'APIs stay stopped until the cutover approval'
     $saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
@@ -317,7 +332,7 @@ Invoke-TestCase 'Refresh rebuilds an existing COPY from scratch, runs the whole 
     Assert-True ($script:Events -notcontains 'rollback-backup') 'The disposable COPY is replaced without a rollback backup by default'
     Assert-Equal $saved.rollback_backup_path $null 'No rollback backup by default'
     Assert-True ([string]$saved.pre_conversion_backup_path -match 'AGB2B_COPY_PRE_NAMA_') 'The conversion safety backup is always kept'
-    Assert-Equal (@($saved.checkpoints) -join ',') ((@('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied','conversion_verified','reports_verified','completion_gates')) -join ',') 'Every NAMA-09.0 stage must be checkpointed in order'
+    Assert-Equal (@($saved.checkpoints) -join ',') ((@('copy_migrated','nama_schema','conversion_preflight','legacy_payments_planned','pre_conversion_backup','conversion_applied','conversion_verified','legacy_payments_cleared','reports_verified','completion_gates')) -join ',') 'Every NAMA-09.0 stage must be checkpointed in order'
 }
 Invoke-TestCase 'Refresh restores a fresh COPY when none exists, without a rollback backup' {
     New-TestEnvironment
@@ -476,13 +491,13 @@ Invoke-TestCase 'The source snapshot is restored new and read-only, and never re
     Assert-True (@($script:SqlLog | Where-Object { $_ -match '^RESTORE DATABASE' }).Count -eq 0) 'Nothing restored over it'
 
     New-TestEnvironment 'Resume'
-    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied'))
+    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','legacy_payments_planned','pre_conversion_backup','conversion_applied'))
     $failed=$false;try { [void](Invoke-SourceSnapshotRestore) } catch { $failed=($_.Exception.Message -match 'already applied') }
     Assert-True $failed 'The source cannot change after the conversion is applied'
 }
 Invoke-TestCase 'The temporary snapshot is removed only when it is proven to be the run''s read-only snapshot' {
     New-TestEnvironment 'Resume'
-    Save-State (New-StateAt 'complete' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied','conversion_verified','reports_verified','completion_gates'))
+    Save-State (New-StateAt 'complete' @('copy_migrated','nama_schema','conversion_preflight','legacy_payments_planned','pre_conversion_backup','conversion_applied','conversion_verified','legacy_payments_cleared','reports_verified','completion_gates'))
     $script:SnapshotExists=$true
     Assert-Equal (Remove-SourceSnapshot) 0 'Removal should succeed'
     $drops=@($script:SqlLog | Where-Object { $_ -match 'DROP DATABASE' })
@@ -491,14 +506,14 @@ Invoke-TestCase 'The temporary snapshot is removed only when it is proven to be 
     Assert-True (@($script:SqlLog | Where-Object { $_ -match '\[AGB2B\]|\[AGB2B_COPY\]|RESTORE|BACKUP' }).Count -eq 0) 'AGB2B and AGB2B_COPY are untouched'
 
     New-TestEnvironment 'Resume'
-    Save-State (New-StateAt 'complete' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied','conversion_verified','reports_verified','completion_gates'))
+    Save-State (New-StateAt 'complete' @('copy_migrated','nama_schema','conversion_preflight','legacy_payments_planned','pre_conversion_backup','conversion_applied','conversion_verified','legacy_payments_cleared','reports_verified','completion_gates'))
     $script:SnapshotExists=$true;$script:SnapshotProofGuid='{another-backup}'
     $failed=$false;try { [void](Remove-SourceSnapshot) } catch { $failed=($_.Exception.Message -match 'left alone') }
     Assert-True $failed 'A snapshot from another backup is left alone'
     Assert-Equal @($script:SqlLog | Where-Object { $_ -match 'DROP' }).Count 0 'Nothing dropped'
 
     New-TestEnvironment 'Resume'
-    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied'))
+    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','legacy_payments_planned','pre_conversion_backup','conversion_applied'))
     $script:SnapshotExists=$true
     $failed=$false;try { [void](Remove-SourceSnapshot) } catch { $failed=($_.Exception.Message -match 'not verified yet') }
     Assert-True $failed 'Not removed while the applied conversion still needs it'
@@ -526,6 +541,62 @@ Invoke-TestCase 'Resume after a failed conversion verification continues the sam
     foreach ($e in @('restore','source-backup','rollback-backup','migration','conversion-preflight','pre-conversion-backup','conversion-apply')) { Assert-True ($script:Events -notcontains $e) "Resume must not repeat $e" }
     Assert-Order @('conversion-verify','reports','completion-gates')
     Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'complete' 'Resume completes the same run'
+}
+Invoke-TestCase 'A failed legacy payment step never completes and Resume continues without repeating finished work' {
+    foreach ($case in @(@('legacy-plan','conversion_preflight',@('restore','migration','conversion-preflight'),@('legacy-plan','pre-conversion-backup','conversion-apply','legacy-apply','legacy-verify','reports')),
+                        @('legacy-apply','conversion_verified',@('restore','migration','legacy-plan','pre-conversion-backup','conversion-apply'),@('conversion-verify','legacy-apply','legacy-verify','reports')),
+                        @('legacy-verify','conversion_verified',@('restore','migration','legacy-plan','pre-conversion-backup','conversion-apply'),@('conversion-verify','legacy-apply','legacy-verify','reports')))) {
+        New-TestEnvironment
+        $script:Failure=$case[0]
+        Assert-Equal (Invoke-RefreshWorkflow) 1 "$($case[0]) failure must fail the workflow"
+        $saved=Get-Content $script:StateFile -Raw | ConvertFrom-Json
+        Assert-Equal @($saved.checkpoints)[-1] $case[1] "$($case[0]) is not checkpointed"
+        Assert-Equal $saved.stage 'migration_in_progress' 'Never marked complete'
+        foreach ($e in @('reports','completion-gates','pm2-start-fresh')) { Assert-True ($script:Events -notcontains $e) "Must not reach $e" }
+        Assert-True ($script:Events -contains 'cleanup-stop') 'APIs stay stopped'
+        $script:Failure='';$script:Events.Clear();$script:Mode='Resume'
+        Assert-Equal (Invoke-RefreshWorkflow) 0 "Resume finishes after $($case[0])"
+        foreach ($e in $case[2]) { Assert-True ($script:Events -notcontains $e) "Resume must not repeat $e" }
+        Assert-Order $case[3]
+        Assert-Equal (Get-Content $script:StateFile -Raw | ConvertFrom-Json).stage 'complete' 'Resume completes the same run'
+    }
+}
+Invoke-TestCase 'Resume after a finished cleanup only verifies it' {
+    New-TestEnvironment 'Resume'
+    $env:AG_DB_SERVER='server-alias';$env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
+    Save-State (New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','legacy_payments_planned','pre_conversion_backup','conversion_applied','conversion_verified','legacy_payments_cleared'))
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'Resume should finish'
+    Assert-Order @('legacy-verify','reports','legacy-gate')
+    foreach ($e in @('legacy-plan','legacy-apply')) { Assert-True ($script:Events -notcontains $e) "Must not repeat $e" }
+}
+Invoke-TestCase 'The cleanup needs the recorded pre-conversion backup' {
+    New-TestEnvironment 'Resume'
+    $env:AG_DB_SERVER='server-alias';$env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
+    $state=New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','legacy_payments_planned','pre_conversion_backup','conversion_applied','conversion_verified')
+    Save-State $state;Remove-Item $state.pre_conversion_backup_path
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'A missing backup must stop the cleanup'
+    Assert-True ($script:Events -notcontains 'legacy-apply') 'Nothing is deleted without the backup'
+}
+Invoke-TestCase 'Runs recorded before the cleanup existed: complete ones stay usable, unfinished ones need a Refresh' {
+    $old=@('copy_migrated','nama_schema','conversion_preflight') + @('pre_conversion_backup','conversion_applied','conversion_verified') + @('reports_verified','completion_gates')
+    New-TestEnvironment 'Resume'
+    $env:AG_DB_SERVER='server-alias';$env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
+    Save-State (New-StateAt 'complete' $old)
+    Assert-Equal (Invoke-RefreshWorkflow) 0 'An old completed run can still be verified'
+    foreach ($e in @('legacy-plan','legacy-apply','legacy-verify','legacy-gate')) { Assert-True ($script:Events -notcontains $e) "An old run must not run $e" }
+    $script:SnapshotExists=$true
+    Assert-Equal (Remove-SourceSnapshot) 0 'Its snapshot can still be removed before the next Refresh'
+
+    New-TestEnvironment 'Resume'
+    $env:AG_DB_SERVER='server-alias';$env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
+    Save-State (New-StateAt 'migration_in_progress' @($old | Select-Object -First 5))
+    Assert-Equal (Invoke-RefreshWorkflow) 1 'An old unfinished run is refused'
+    Assert-True ($script:Events -notcontains 'pm2-stop') 'It is refused before anything stops'
+
+    $partial=New-StateAt 'migration_in_progress' @('copy_migrated','nama_schema','conversion_preflight','legacy_payments_planned','pre_conversion_backup','conversion_applied','conversion_verified')
+    Set-RefreshStage $partial 'migration_verified'
+    $failed=$false;try { Save-State $partial } catch { $failed=($_.Exception.Message -match 'without every migration checkpoint') }
+    Assert-True $failed 'A run cannot be marked verified while the cleanup is missing'
 }
 Invoke-TestCase 'A Reports conflict stops the workflow before completion' {
     New-TestEnvironment
@@ -589,7 +660,7 @@ Invoke-TestCase 'Resume rejects a second restore of the same backup before gener
 Invoke-TestCase 'Completed-state Resume re-verifies the conversion, Reports and gates without migrating again' {
     New-TestEnvironment 'Resume'
     $env:AG_DB_SERVER='server-alias';$env:AG_DB_DATABASE='AGB2B_COPY';$env:AG_MELLAT_ENABLED='false'
-    Save-State (New-StateAt 'complete' @('copy_migrated','nama_schema','conversion_preflight','pre_conversion_backup','conversion_applied','conversion_verified','reports_verified','completion_gates'))
+    Save-State (New-StateAt 'complete' @('copy_migrated','nama_schema','conversion_preflight','legacy_payments_planned','pre_conversion_backup','conversion_applied','conversion_verified','legacy_payments_cleared','reports_verified','completion_gates'))
     Assert-Equal (Invoke-RefreshWorkflow) 0 'Completed-state Resume should independently verify'
     foreach ($e in @('restore','migration','conversion-apply','pre-conversion-backup')) { Assert-True ($script:Events -notcontains $e) "Completed-state Resume must not repeat $e" }
     Assert-Order @('nama-schema','conversion-verify','reports','completion-gates')
