@@ -640,8 +640,8 @@ def test_cleanup_assessment_reads_totals_and_changes_nothing(shop):
     shop.callback(attempt, ref)
     shop.order(SCL, key="order-2")
     script = (Path(__file__).resolve().parents[1] / "docs" / "payment_cleanup_assessment.sql").read_text()
-    queries = [part for part in script.split("\nGO\n") if "sys." not in part and "@@" not in part]
-    assert len(queries) == 10
+    queries = [part for part in script.split("\nGO\n") if not re.search(r"sys\.|@@|NOEXEC", part)]
+    assert len(queries) == 11
     before = books()
     results = []
     with session_scope() as session:
@@ -664,4 +664,9 @@ def test_cleanup_assessment_contains_only_reads():
     script = (Path(__file__).resolve().parents[1] / "docs" / "payment_cleanup_assessment.sql").read_text()
     code = "\n".join(line.split("--")[0] for line in script.splitlines()).upper()
     words = set(re.findall(r"[A-Z_]+", code))
+    # SQL Server refuses to sum a subquery or a BIT column; SQLite accepts both.
+    assert not re.search(r"SUM\(\s*CASE WHEN EXISTS|SUM\(\[?(PERMISSION|LIMIT)\b", code)
+    # The database check comes before the first read, and stops every later batch.
+    guard = code.split("\nGO\n")[0]
+    assert "IF DB_NAME() <> N'AGB2B_COPY'" in guard and "SET NOEXEC ON" in guard and "FROM" not in guard
     assert not words & {"DELETE", "UPDATE", "INSERT", "TRUNCATE", "DROP", "ALTER", "CREATE", "MERGE", "EXEC", "INTO"}

@@ -1,8 +1,9 @@
 # Cleaning up old payment records without changing capacity
 
-**Status: proposal. Nothing has been run and no delete script exists.** The owner still has to name the
-target database and approve the exact scope. All findings below come from the source code; no
-database was inspected.
+**Status: proposal for `AGB2B_COPY`. Nothing has been run or deleted.** The owner chose `AGB2B_COPY`
+for the read-only assessment only. Deleting there needs a separate approval of the exact rows, and the
+production database `AGB2B` is out of scope. The findings in sections 1 and 2 come from the source
+code; section 4 lists what only the database can answer.
 
 ## 1. What the payment data is
 
@@ -51,23 +52,38 @@ Query 1 and 3 show this. If they are empty, option A already gives a completely 
 
 ## 4. Read-only assessment
 
-Run [payment_cleanup_assessment.sql](payment_cleanup_assessment.sql) on the chosen database and keep the
-output. It returns only counts and totals. Check the database name in query 0 first.
+[payment_cleanup_assessment.sql](payment_cleanup_assessment.sql) returns only counts and totals. It stops
+before reading anything when the database is not `AGB2B_COPY`. From the backend checkout on the server,
+without changing the deployed version:
 
 ```bat
-sqlcmd -S <server> -d <confirmed database> -E -b -i docs\payment_cleanup_assessment.sql -o payment_before.txt
+git fetch origin fix/mellat-payment-recovery
+git show FETCH_HEAD:docs/payment_cleanup_assessment.sql > "%TEMP%\payment_assessment.sql"
+sqlcmd -S <server> -d AGB2B_COPY -E -b -W -s "|" -f o:65001 -i "%TEMP%\payment_assessment.sql" -o "%TEMP%\payment_before.txt"
+type "%TEMP%\payment_before.txt"
 ```
 
-Queries 0, 11 and 12 use SQL Server catalogs and have not been run. The others were tested on SQLite.
+It has not been run on a SQL Server. The guard and queries 0, 11 and 12 are untested; the others were
+tested on SQLite.
 
-**Stop** when query 2 shows successful payments or bank references the owner can't explain, when query 11
-shows a foreign key on `payment` or `payment_log`, or when query 12 shows a trigger or a view using them.
+| Query | Question | Go on with option A when | Otherwise |
+|---|---|---|---|
+| 0 | Right database? | `AGB2B_COPY` | stop |
+| 1 | How many rows, up to which `id`? | the owner approves the counts of `payment` and `payment_log` | stop |
+| 2 | Test data only? | the owner can explain every row with a bank reference or changed after creation | stop: possibly real payments |
+| 3, 4 | Is the new purchase flow empty? | any answer; those tables stay | decide on option B if old orders are visible |
+| 5 | Did purchases add capacity? | any answer; allocations stay | - |
+| 6 | Payment events logged? | any answer; they stay | - |
+| 7 to 10, 13 | Capacity before cleanup | saved as the baseline | - |
+| 11 | Foreign keys | none on `payment` or `payment_log` | stop: a dependency this plan does not know |
+| 12 | Triggers and other code | none on or mentioning `payment` or `payment_log` | stop: same reason |
 
-## 5. What the delete script will do, once approved
+## 5. Draft of the deletion, for review only
 
-It will be written for one named database, from the reviewed output, and will:
+It deliberately cannot run: the `<APPROVED_...>` values are not valid SQL until they are replaced from the
+reviewed output, and it rolls back unless `@commit` is changed. It will:
 
-1. refuse to run unless `DB_NAME()` is exactly the approved name;
+1. refuse to run unless `DB_NAME()` is exactly `AGB2B_COPY`;
 2. require the approved row count and last `id` of each table, and stop if they differ;
 3. open one transaction with `XACT_ABORT ON`, and copy `capacity`, `capacity_package`, `capacity_logs`,
    `capacity_allocation`, `student_package_access` and all `nama_*` tables to temporary tables, under a lock that keeps them from changing;
@@ -76,8 +92,43 @@ It will be written for one named database, from the reviewed output, and will:
 6. check that the deleted counts equal the approved counts;
 7. roll back by default. It commits only with an explicit switch, after a rehearsal that rolled back.
 
+```sql
+-- DRAFT. NOT APPROVED. DO NOT RUN.
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+DECLARE @commit BIT = 0;  -- rehearsal: always roll back
+IF DB_NAME() <> N'AGB2B_COPY' THROW 51100, 'Wrong database.', 1;
+
+BEGIN TRANSACTION;
+
+-- Repeat for every protected table: capacity, capacity_package, capacity_logs, capacity_allocation,
+-- student_package_access, nama_account_policy, nama_request, nama_assignment, nama_entitlement.
+SELECT * INTO #before_capacity_package FROM dbo.capacity_package WITH (TABLOCK, HOLDLOCK);
+
+IF (SELECT COUNT(*) FROM dbo.payment WITH (TABLOCKX, HOLDLOCK)) <> <APPROVED_PAYMENT_ROWS>
+   OR (SELECT MAX(id) FROM dbo.payment) <> <APPROVED_PAYMENT_LAST_ID>
+   OR (SELECT COUNT(*) FROM dbo.payment_log WITH (TABLOCKX, HOLDLOCK)) <> <APPROVED_PAYMENT_LOG_ROWS>
+   OR (SELECT MAX(id) FROM dbo.payment_log) <> <APPROVED_PAYMENT_LOG_LAST_ID>
+    THROW 51101, 'The rows differ from the approved assessment.', 1;
+
+DELETE FROM dbo.payment WHERE id <= <APPROVED_PAYMENT_LAST_ID>;
+IF @@ROWCOUNT <> <APPROVED_PAYMENT_ROWS> THROW 51102, 'Unexpected number of payment rows.', 1;
+DELETE FROM dbo.payment_log WHERE id <= <APPROVED_PAYMENT_LOG_LAST_ID>;
+IF @@ROWCOUNT <> <APPROVED_PAYMENT_LOG_ROWS> THROW 51103, 'Unexpected number of payment_log rows.', 1;
+
+-- Repeat for every protected table.
+IF EXISTS (SELECT * FROM #before_capacity_package EXCEPT SELECT * FROM dbo.capacity_package)
+   OR EXISTS (SELECT * FROM dbo.capacity_package EXCEPT SELECT * FROM #before_capacity_package)
+    THROW 51104, 'capacity_package changed.', 1;
+
+IF @commit = 1 COMMIT TRANSACTION; ELSE ROLLBACK TRANSACTION;
+```
+
+If one of the two tables is empty, its statements are left out of the final script. The final script is
+rehearsed on a disposable SQL Server database first.
+
 Run it with the APIs of that database stopped, so that the capacity comparison is meaningful.
-Afterwards run the assessment again: queries 7 to 10 must be identical, and queries 3 to 5 as well.
+Afterwards run the assessment again: queries 3 to 5, 7 to 10 and 13 must be identical.
 
 ## 6. Backup and rollback
 
@@ -95,8 +146,8 @@ Afterwards run the assessment again: queries 7 to 10 must be identical, and quer
 
 ## 8. Needed from the owner
 
-1. The target database.
-2. Option A or B.
-3. The output of the assessment, and confirmation that query 2 shows no real payments.
+1. The output of the assessment on `AGB2B_COPY`, and confirmation that query 2 shows no real payments.
+2. Option A or B, and approval of the exact row counts and last `id`s.
+3. Approval to delete on `AGB2B_COPY`, given separately from the assessment.
 4. Whether accounting or legal rules require keeping any of these records.
 5. Who may keep the backup, and for how long.

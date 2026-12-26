@@ -1,7 +1,14 @@
 -- READ-ONLY assessment for docs/payment_cleanup_plan.md. Every query returns counts and totals only:
 -- no user IDs, phone numbers, tokens or bank references. Nothing here changes data.
--- Run the same file again after an approved cleanup and compare queries 7 to 10: they must be identical.
-
+-- Run the same file again after an approved cleanup and compare queries 7 to 10 and 13: they must be identical.
+-- It runs on AGB2B_COPY only and stops on any other database.
+SET NOCOUNT ON;
+IF DB_NAME() <> N'AGB2B_COPY'
+BEGIN
+    RAISERROR (N'This assessment is approved for AGB2B_COPY only. Nothing was read.', 16, 1);
+    SET NOEXEC ON;
+END;
+GO
 -- 0. Which server and database is this? (SQL Server only)
 SELECT @@SERVERNAME AS server_name, DB_NAME() AS database_name, SYSDATETIME() AS checked_at;
 GO
@@ -15,32 +22,42 @@ UNION ALL SELECT 'payment_verification', COUNT(*), MAX(id), MIN(created_time), M
 UNION ALL SELECT 'capacity_allocation', COUNT(*), MAX(id), MIN(created_time), MAX(created_time) FROM dbo.capacity_allocation;
 GO
 -- 2. Old payments by result. A real, successful payment here would contradict "test data only".
+--    changed_after_creation: no application code found in this repository updates these rows.
 SELECT 'payment' AS table_name, state, status, COUNT(*) AS row_count, COUNT(DISTINCT user_id) AS accounts,
-       SUM(CASE WHEN saleReferenceId IS NOT NULL AND saleReferenceId <> '' THEN 1 ELSE 0 END) AS with_bank_reference
+       SUM(CASE WHEN saleReferenceId IS NOT NULL AND saleReferenceId <> '' THEN 1 ELSE 0 END) AS with_bank_reference,
+       SUM(CASE WHEN edited_time > created_time THEN 1 ELSE 0 END) AS changed_after_creation,
+       MIN(created_time) AS first_row, MAX(created_time) AS last_row
 FROM dbo.payment GROUP BY state, status
 UNION ALL
 SELECT 'payment_log', state, status, COUNT(*), COUNT(DISTINCT user_id),
-       SUM(CASE WHEN saleReferenceId IS NOT NULL AND saleReferenceId <> '' THEN 1 ELSE 0 END)
+       SUM(CASE WHEN saleReferenceId IS NOT NULL AND saleReferenceId <> '' THEN 1 ELSE 0 END),
+       SUM(CASE WHEN edited_time > created_time THEN 1 ELSE 0 END), MIN(created_time), MAX(created_time)
 FROM dbo.payment_log GROUP BY state, status
 ORDER BY table_name, state, status;
 GO
 -- 3. New purchase orders by state and by what depends on them
-SELECT o.state, COUNT(*) AS orders,
-       SUM(CASE WHEN EXISTS (SELECT 1 FROM dbo.capacity_allocation a WHERE a.order_id = o.order_id) THEN 1 ELSE 0 END) AS with_allocated_capacity,
-       SUM(CASE WHEN EXISTS (SELECT 1 FROM dbo.payment_verification v WHERE v.order_id = o.order_id AND v.outcome = 'succeeded') THEN 1 ELSE 0 END) AS confirmed_by_bank
-FROM (SELECT order_id, state FROM dbo.purchase_order) o GROUP BY o.state ORDER BY o.state;
+SELECT state, COUNT(*) AS orders, SUM(allocated) AS with_allocated_capacity, SUM(confirmed) AS confirmed_by_bank
+FROM (
+    SELECT o.state,
+           CASE WHEN EXISTS (SELECT 1 FROM dbo.capacity_allocation a WHERE a.order_id = o.order_id) THEN 1 ELSE 0 END AS allocated,
+           CASE WHEN EXISTS (SELECT 1 FROM dbo.payment_verification v WHERE v.order_id = o.order_id AND v.outcome = 'succeeded') THEN 1 ELSE 0 END AS confirmed
+    FROM dbo.purchase_order o
+) orders_with_flags GROUP BY state ORDER BY state;
 GO
 -- 4. Payment attempts by provider and state
 SELECT provider, state, COUNT(*) AS attempts FROM dbo.payment_attempt GROUP BY provider, state ORDER BY provider, state;
 GO
 -- 5. Capacity that purchases added, and how much of it can be traced to a ledger line
-SELECT a.product_id, COUNT(*) AS allocations, SUM(a.quantity) AS units,
-       SUM(CASE WHEN EXISTS (
-           SELECT 1 FROM dbo.capacity_logs l
-           WHERE l.capacity_package_id = a.capacity_package_id AND l.[change] = a.quantity AND l.created_time = a.created_time
-       ) THEN 1 ELSE 0 END) AS with_ledger_line
-FROM (SELECT product_id, quantity, capacity_package_id, created_time FROM dbo.capacity_allocation) a
-GROUP BY a.product_id ORDER BY a.product_id;
+--    (the ledger keeps DATETIME and allocations DATETIME2, so both are compared as DATETIME)
+SELECT product_id, COUNT(*) AS allocations, SUM(quantity) AS units, SUM(in_ledger) AS with_ledger_line
+FROM (
+    SELECT a.product_id, a.quantity,
+           CASE WHEN EXISTS (
+               SELECT 1 FROM dbo.capacity_logs l
+               WHERE l.capacity_package_id = a.capacity_package_id AND l.[change] = a.quantity AND CAST(l.created_time AS DATETIME) = CAST(a.created_time AS DATETIME)
+           ) THEN 1 ELSE 0 END AS in_ledger
+    FROM dbo.capacity_allocation a
+) allocations_with_flags GROUP BY product_id ORDER BY product_id;
 GO
 -- 6. Events of the new payment flow in api_logs
 SELECT func_name AS step, COUNT(*) AS events, MIN(created_time) AS first_event, MAX(created_time) AS last_event
@@ -56,16 +73,13 @@ SELECT package_name, COUNT(*) AS ledger_rows, MAX(id) AS last_id, SUM([change]) 
 FROM dbo.capacity_logs GROUP BY package_name ORDER BY package_name;
 GO
 -- 9. MUST NOT CHANGE: student access
-SELECT package_name, COUNT(*) AS student_rows, SUM(permission) AS may_start, SUM([limit]) AS may_view_reports
+SELECT package_name, COUNT(*) AS student_rows, SUM(CASE WHEN permission = 1 THEN 1 ELSE 0 END) AS may_start,
+       SUM(CASE WHEN [limit] = 1 THEN 1 ELSE 0 END) AS may_view_reports
 FROM dbo.student_package_access GROUP BY package_name ORDER BY package_name;
 GO
--- 10. MUST NOT CHANGE: capacity parents, purchase allocations and NAMA (needs the NAMA tables)
+-- 10. MUST NOT CHANGE: capacity parents and purchase allocations
 SELECT 'capacity' AS table_name, COUNT(*) AS row_count FROM dbo.capacity
-UNION ALL SELECT 'capacity_allocation', COUNT(*) FROM dbo.capacity_allocation
-UNION ALL SELECT 'nama_account_policy', COUNT(*) FROM dbo.nama_account_policy
-UNION ALL SELECT 'nama_request', COUNT(*) FROM dbo.nama_request
-UNION ALL SELECT 'nama_assignment', COUNT(*) FROM dbo.nama_assignment
-UNION ALL SELECT 'nama_entitlement', COUNT(*) FROM dbo.nama_entitlement;
+UNION ALL SELECT 'capacity_allocation', COUNT(*) FROM dbo.capacity_allocation;
 GO
 -- 11. Foreign keys that point to or from a payment table (SQL Server only).
 --     Expected: none for payment and payment_log. Any other result stops the plan.
@@ -82,3 +96,11 @@ WHERE OBJECT_NAME(parent_id) IN ('payment', 'payment_log', 'purchase_order', 'pu
 UNION ALL
 SELECT 'mentions', referenced_entity_name, OBJECT_NAME(referencing_id), NULL FROM sys.sql_expression_dependencies
 WHERE referenced_entity_name IN ('payment', 'payment_log');
+GO
+-- 13. MUST NOT CHANGE: NAMA. Last, because it fails with "Invalid object name" when this copy has no NAMA tables yet.
+SELECT 'nama_account_policy' AS table_name, COUNT(*) AS row_count FROM dbo.nama_account_policy
+UNION ALL SELECT 'nama_request', COUNT(*) FROM dbo.nama_request
+UNION ALL SELECT 'nama_assignment', COUNT(*) FROM dbo.nama_assignment
+UNION ALL SELECT 'nama_entitlement', COUNT(*) FROM dbo.nama_entitlement;
+GO
+SET NOEXEC OFF;
