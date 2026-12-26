@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import json
 from contextlib import nullcontext
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
-from helper.db.sqlalchemy.models import QuizAttempt, QuizQuestionAnswer
+from helper.db.sqlalchemy.models import QuizAttempt, QuizLabel, QuizQuestionAnswer, Student
 from helper.db.sqlalchemy.queries.quiz import save_attempt
 from helper.db.sqlalchemy.queries.scheduler_reports import list_completed_attempt_versions
 from helper.quiz import check_score
 from helper.quiz.quiz_data_extractor import get_private_quiz_info, get_quiz_info, get_scoring_version, real_question_ids
 from helper.quiz.runtime_provider import get_runtime_provider, resolve_attempt_runtime
+from quiz_packages.ag.legacy_v1 import reports as v1_reports
 from quiz_packages.ag.legacy_v1.scoring import quiz_questions_answer_schema as V1
+from quiz_packages.ag.legacy_v2 import norms
 from quiz_packages.ag.legacy_v2.scoring import CATTELL_QUESTION_IDS, EXAMPLE_IDS
 from quiz_packages.ag.legacy_v2.scoring import quiz_questions_answer_schema as V2
 from quiz_packages.scl.legacy_v1.scoring import quiz_questions_answer_schema as SCL
@@ -29,12 +32,15 @@ OTHER = {str(q["question_id"]): [next(iter(q["first_field_values"]))] for q in V
 
 @pytest.fixture()
 def score(monkeypatch):
-    """score(answers, version, born) -> (labels, (correct, wrong, unanswered), noted missing ids)."""
+    """score(answers, version, born, tested) -> (labels, (correct, wrong, unanswered), noted missing ids)."""
 
-    def run(answers, version="legacy-v2", born=None):
+    def run(answers, version="legacy-v2", born="1390", tested=datetime(2026, 12, 26)):
         stored = {**OTHER, **{str(question): list(value) for question, value in answers.items()}}
         monkeypatch.setattr(check_score, "session_scope", lambda: nullcontext(object()))
         monkeypatch.setattr(check_score, "get_student_birth_date", lambda **_kwargs: born)
+        monkeypatch.setattr(norms, "session_scope", lambda: nullcontext(object()))
+        monkeypatch.setattr(norms, "get_student_birth_date", lambda **_kwargs: born)
+        monkeypatch.setattr(norms, "get_attempt_for_user_kind_quiz", lambda *_args: {"created_time": tested})
         monkeypatch.setattr(check_score.answer_store, "get_completed_count", lambda *_args: 7)
         monkeypatch.setattr(check_score.answer_store, "get_answers_for_user_kind", lambda *_args: stored)
         missing = []
@@ -137,23 +143,146 @@ def test_two_choices_count_in_either_order(score, question):
     assert score({question: [*KEYS[question], 3 if 3 not in KEYS[question] else 4]})[1] == (0, 1, 49)
 
 
-def test_iq_never_falls_when_the_raw_score_rises(score):
-    for born in ("1386", "1385", "1384", "1383"):  # norm ages 13 to 16
-        questions = list(CATTELL_QUESTION_IDS)
-        scores = [score(right(*questions[:count]), born=born)[0]["IQ_Number"] for count in range(51)]
-        assert scores == sorted(scores) and scores[43] == 200
-    assert (
-        score(right(*CATTELL_QUESTION_IDS[:12], *range(19, 33), *range(37, 49), *range(52, 57)), "legacy-v1", "1384")[
-            0
-        ]["IQ_Number"]
-        == 20
-    )  # the published table's entry, kept for legacy-v1
+def test_iq_follows_the_norm_table_and_never_falls_when_the_raw_score_rises(score):
+    for born, age in (("1391", 13), ("1390", 14), ("1389", 15), ("1388", 16)):
+        scores = []
+        for count in range(51):
+            if (age, count) == (15, 43):
+                continue
+            labels = score(right(*CATTELL_QUESTION_IDS[:count]), born=born)[0]
+            assert labels["Cattell_Norm_Age"]["norm_age"] == age
+            if 3 <= count <= 43:
+                assert [labels["IQ_Number"], labels["CATEL_Brain"]] == check_score.iq_scores_ages[age][count]
+            scores.append(labels["IQ_Number"])
+        assert scores == sorted(scores) and scores[0] == 50 and scores[-1] == 200
+
+
+def test_the_unconfirmed_norm_is_held_and_never_guessed(score):
+    answers = right(*[q for q in CATTELL_QUESTION_IDS if q != 36][:43])
+    with pytest.raises(ValueError, match="not confirmed"):
+        score(answers, born="1389")
+    assert score(answers, born="1388")[0]["IQ_Number"] == 200  # norm age 16 is not affected
+    assert score(answers, "legacy-v1", "1384")[0]["IQ_Number"] == 20  # the published entry
+    assert norms.UNCONFIRMED == {(15, 43)}
 
 
 def test_other_scales_are_the_same_in_both_versions(score):
     old, new = score(ALL_RIGHT, "legacy-v1")[0], score(ALL_RIGHT)[0]
-    cattell = {"CATEL", "IQ_Number", "CATEL_Brain"}
+    cattell = {"CATEL", "IQ_Number", "CATEL_Brain", "Cattell_Norm_Age"}
     assert {k: v for k, v in old.items() if k not in cattell} == {k: v for k, v in new.items() if k not in cattell}
+
+
+# ----------------------------------------------------------------------------- norm age
+
+NOWRUZ_1406 = datetime(2027, 3, 21)
+
+
+@pytest.mark.parametrize(
+    ("born", "tested", "age", "used"),
+    [
+        ("1392", datetime(2026, 12, 26), 12, 13),  # below the youngest norm
+        ("1391", datetime(2026, 12, 26), 13, 13),
+        ("1390", datetime(2026, 12, 26), 14, 14),
+        ("1389", datetime(2026, 12, 26), 15, 15),
+        ("1388", datetime(2026, 12, 26), 16, 16),
+        ("1387", datetime(2026, 12, 26), 17, 16),  # above the oldest norm
+        ("1340", datetime(2026, 12, 26), 64, 16),
+        ("1404", datetime(2026, 12, 26), 0, 13),
+        # Only the year is known, so the age changes at Nowruz and not on a birthday.
+        ("1390", NOWRUZ_1406 - timedelta(seconds=1), 14, 14),
+        ("1390", NOWRUZ_1406, 15, 15),
+        ("1390", datetime(2025, 3, 20, 23, 59), 12, 13),  # 30 Esfand of leap year 1403
+        ("1390", datetime(2025, 3, 21), 13, 13),
+        ("۱۳۹۰", datetime(2026, 12, 26), 14, 14),
+        (" 1390", datetime(2026, 12, 26), 14, 14),
+    ],
+)
+def test_norm_age_is_the_completed_years_at_the_test_clamped_to_the_table(born, tested, age, used):
+    result = norms.norm_age(born, tested)
+    assert (result["age"], result["norm_age"]) == (age, used)
+    assert result["test_year"] - result["birth_year"] - 1 == age
+
+
+@pytest.mark.parametrize(
+    "born", [None, "", "  ", "0", "90", "139", "abcd", "13.9", "-139", "²²²²", "1390/01/01", "0000", "1299", "2010"]
+)
+def test_an_unusable_birth_year_holds_the_result(score, born):
+    with pytest.raises(norms.NormAgeError) as held:
+        score(ALL_RIGHT, born=born)
+    assert not (born or "").strip() or born not in str(held.value)
+
+
+@pytest.mark.parametrize("born", ["1405", "1406", "1500"])
+def test_a_birth_year_from_the_test_year_on_holds_the_result(score, born):
+    with pytest.raises(norms.NormAgeError, match="before the test year"):
+        score(ALL_RIGHT, born=born)
+
+
+def test_a_missing_test_date_holds_the_result(score):
+    with pytest.raises(norms.NormAgeError, match="test date"):
+        score(ALL_RIGHT, tested=None)
+
+
+def test_the_supported_ages_come_from_the_table():
+    assert (min(norms.NORMS), max(norms.NORMS)) == (13, 16)
+    assert all(list(column) == list(range(3, 44)) for column in norms.NORMS.values())
+
+
+def test_legacy_v1_keeps_its_fixed_year_and_default_age(score):
+    answers = right(*[q for q in CATTELL_QUESTION_IDS if q != 36][:24])
+    table = check_score.iq_scores_ages
+    for born, age in ((None, 14), ("1390", 13), ("1385", 14), ("1384", 15), ("1383", 16), ("2010", 13)):
+        labels = score(answers, "legacy-v1", born)[0]
+        assert labels["IQ_Number"] == table[age][24][0] and "Cattell_Norm_Age" not in labels
+    assert score(answers, born="1389")[0]["IQ_Number"] == table[15][24][0]
+
+
+def test_an_edited_birth_year_changes_a_later_scoring_and_the_basis_is_recorded(score):
+    answers = right(*CATTELL_QUESTION_IDS[:26])
+    first, corrected = score(answers, born="1391")[0], score(answers, born="1388")[0]
+    assert (first["IQ_Number"], corrected["IQ_Number"]) == (136, 114)
+    assert first["Cattell_Norm_Age"] == {"birth_year": 1391, "test_year": 1405, "age": 13, "norm_age": 13}
+    assert corrected["Cattell_Norm_Age"]["birth_year"] == 1388
+    assert score(answers, born="1391")[0] == first
+
+
+def test_the_recorded_basis_does_not_reach_the_field_calculation(score):
+    runtime = get_runtime_provider("AG", "legacy-v2")
+    labels = score(ALL_RIGHT)[0]
+    plain = {key: value for key, value in labels.items() if key != "Cattell_Norm_Age"}
+    assert runtime.calculate_report_data(dict(labels)) == runtime.calculate_report_data(plain)
+
+
+# ----------------------------------------------------------------------------- IQ explanation
+
+
+def test_every_norm_gets_the_explanation_of_its_own_level():
+    explain = get_runtime_provider("AG", "legacy-v2").iq_text
+    for column in norms.NORMS.values():
+        for iq, level in filter(None, column.values()):
+            assert explain(iq)[1] == level
+    levels = {iq: explain(iq)[1] for iq in (84, 85, 99, 100, 109, 110, 119, 120, 131, 132)}
+    assert list(levels.values()) == [-1, 0, 0, 1, 1, 2, 2, 3, 3, 4]
+
+
+def test_only_iq_85_to_119_reads_differently_from_v1():
+    explain = get_runtime_provider("AG", "legacy-v2").iq_text
+    changed = [iq for iq in range(201) if explain(iq) != v1_reports.catel_info(iq)]
+    assert changed == list(range(85, 120))
+    assert get_runtime_provider("AG", "legacy-v1").iq_text is None
+
+
+def test_report_1_uses_the_explanation_of_the_scoring_version(score):
+    from helper.diagram.ag_report1 import build_chart_data
+    from scheduler.scheduler import AGReportScheduler
+
+    worker = object.__new__(AGReportScheduler)
+    labels = score(right(*CATTELL_QUESTION_IDS[:22]))[0]  # IQ 109 at norm age 14
+    chart = build_chart_data(labels)
+    for version, sentence in (("legacy-v1", "به صورت تصادفی"), ("legacy-v2", "از ۵۰ درصد")):
+        iq_text = get_runtime_provider("AG", version).iq_text
+        info = worker._build_first_report_text(labels, "", "", chart, iq_text)
+        assert sentence in info["#توضیحات_کتل"]
 
 
 # ----------------------------------------------------------------------------- versions of attempts
@@ -164,6 +293,8 @@ def session():
     engine = create_engine("sqlite://")
     QuizAttempt.__table__.create(engine)
     QuizQuestionAnswer.__table__.create(engine)
+    QuizLabel.__table__.create(engine)
+    Student.__table__.create(engine)
     with Session(engine) as opened:
         yield opened
 
@@ -223,3 +354,55 @@ def test_the_impact_query_counts_what_v2_corrects(session):
         "unanswered_overstated_by_11": 4,
         "examples_counted_as_wrong": 1,
     }
+
+
+def test_the_age_impact_query_uses_the_same_ages_as_v2(session):
+    born = {1: "1392", 2: "1391", 3: "1390", 4: "1389", 5: "1388", 6: "1383", 7: None, 8: "2010", 9: "1405"}
+    tested = {user: datetime(2026, 12, 26) for user in born}
+    born |= {10: "1390", 11: "1390"}
+    tested |= {10: datetime(2026, 3, 20, 23), 11: datetime(2026, 3, 21)}  # either side of Nowruz 1405
+    for user, year in born.items():
+        session.add(Student(user_id=user, birth_date=year))
+        add(session, 1, "legacy-v1", user=user)
+        session.query(QuizAttempt).filter_by(user_id=user).one().created_time = tested[user]
+        versions = dict(definition_version="legacy-v1", scoring_version="legacy-v1")
+        session.add(
+            QuizLabel(user_id=user, quiz_kind="AG", labels_json=json.dumps({"IQ_Number": 80 + user}), **versions)
+        )
+    session.flush()
+    expected = {}
+    for user, year in born.items():
+        try:
+            new = norms.norm_age(year, tested[user])["norm_age"]
+        except norms.NormAgeError:
+            continue
+        shift = new - min(max(1400 - int(year) - 1, 13), 16)
+        expected[shift] = expected.get(shift, 0) + 1
+    session.connection().connection.driver_connection.create_function(
+        "JSON_VALUE", 2, lambda value, path: json.loads(value)[path[2:]] if value else None
+    )
+    query = (Path(__file__).resolve().parents[1] / "docs" / "cattell_v1_age_impact.sql").read_text()
+    assert dict(session.execute(text(query)).mappings().one()) == {
+        "completed_v1": 11,
+        "birth_year_or_test_date_unusable": 3,
+        "birth_year_missing": 1,
+        "birth_year_1389": 1,
+        "norm_age_unchanged": expected[0],
+        "norm_age_1_older": expected[1],
+        "norm_age_2_older": expected[2],
+        "norm_age_3_older": expected[3],
+        "lowest_text_shown_for_iq_85_to_119": 7,
+    }
+
+
+def test_v2_reads_the_birth_year_and_the_first_cattell_answer_from_the_database(session, monkeypatch):
+    monkeypatch.setattr(norms, "session_scope", lambda: nullcontext(session))
+    session.add(Student(user_id=1, birth_date="1390"))
+    add(session, 1, "legacy-v2", state=1)
+    row = session.query(QuizAttempt).one()
+    row.created_time = datetime(2026, 3, 20, 12)  # started before Nowruz 1405, finished after it
+    add(session, 1, "legacy-v2")
+    add(session, 2, "legacy-v2")
+    assert norms.student_norm_age(1) == {"birth_year": 1390, "test_year": 1404, "age": 13, "norm_age": 13}
+    with pytest.raises(norms.NormAgeError, match="test date"):
+        norms.student_norm_age(2)

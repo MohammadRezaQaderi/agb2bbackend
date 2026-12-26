@@ -178,6 +178,7 @@ def ag_score_computation(
     cattell_ids=range(1, 62),
     any_choice_order=False,
     norms=iq_scores_ages,
+    age_from_birth_date=True,
 ):
     """Score a student's AG answers.
 
@@ -191,10 +192,11 @@ def ag_score_computation(
     """
     record_missing_answer = record_missing_answer or _insert_missing_answer
     start = time.time()
-    with session_scope() as session:
-        birth_date = get_student_birth_date(session=session, user_id=user_id)
-    if birth_date:
-        user_age = 1400 - int(birth_date) - 1
+    if age_from_birth_date:
+        with session_scope() as session:
+            birth_date = get_student_birth_date(session=session, user_id=user_id)
+        if birth_date:
+            user_age = 1400 - int(birth_date) - 1
     completed_count = answer_store.get_completed_count(user_id, "AG")
     if completed_count < 7:
         raise ValueError("Insufficient AG quiz data")
@@ -246,6 +248,8 @@ def ag_score_computation(
                 )
     c, w, n = compute_answer_stats(user_catel=catel_answer, quiz_answer=schema)
     iq_info = get_iq_score(labels["CATEL"], age=user_age, norms=norms)
+    if iq_info is None:
+        raise ValueError("Cattell norm table: the value for this age and raw score is not confirmed")
     if isinstance(iq_info[0], int):
         labels['IQ_Number'] = int(iq_info[0])
     else:

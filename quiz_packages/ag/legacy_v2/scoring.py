@@ -8,7 +8,9 @@ Differences from legacy-v1; every other AG scale is scored identically:
 * Correct, wrong and unanswered count those 50 questions, not all 61.
 * The two choices of a classification question (19-32) are correct in either order. legacy-v1
   compared them in the order the student clicked.
-* Norm age 15, raw score 43 is IQ 200 like its neighbours (42 and above 43). legacy-v1 has 20.
+* The norm age is the student's age when Cattell was taken, and a report without a usable birth
+  year or norm value is held (see norms.py).
+* IQ 85-119 gets its own explanation in Report 1 (see reports.py).
 """
 
 from quiz_packages.ag.legacy_v1.questions import ag_quiz_info
@@ -32,6 +34,3 @@ CATTELL_QUESTION_IDS = tuple(
     if question["kind"] == "ca" and not question["have_answer"]
 )
 
-
-def corrected_norms(legacy_v1_norms):
-    return {**legacy_v1_norms, 15: {**legacy_v1_norms[15], 43: [200, 4]}}

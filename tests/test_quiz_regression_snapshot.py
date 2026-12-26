@@ -12,6 +12,7 @@ from helper.quiz_engine.registry import quiz_package_registry
 from quiz_packages.ag.legacy_v1 import reports as report_info
 from quiz_packages.ag.legacy_v1.scoring import quiz_labels as ag_labels
 from quiz_packages.ag.legacy_v1.scoring import quiz_questions_answer_schema as ag_schema
+from quiz_packages.ag.legacy_v2 import norms
 from quiz_packages.ag.legacy_v2.scoring import quiz_questions_answer_schema as ag_v2_schema
 from quiz_packages.scl.legacy_v1 import reports as scl_report_info
 from quiz_packages.scl.legacy_v1.scoring import quiz_labels as scl_labels
@@ -68,6 +69,7 @@ def _ag_scoring_snapshot(monkeypatch, version="legacy-v1", ag_schema=ag_schema):
     answers = _first_valid_answers(ag_schema)
     monkeypatch.setattr(check_score, "session_scope", lambda: nullcontext(object()))
     monkeypatch.setattr(check_score, "get_student_birth_date", lambda **kwargs: None)
+    monkeypatch.setattr(norms, "student_norm_age", lambda _user: {"norm_age": 14})
     monkeypatch.setattr(check_score.answer_store, "get_completed_count", lambda *args: 7)
     monkeypatch.setattr(check_score.answer_store, "get_answers_for_user_kind", lambda *args: answers)
 
