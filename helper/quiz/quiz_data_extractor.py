@@ -44,6 +44,69 @@ def get_private_quiz_info(quiz_id, kind="AG"):
     return provider.get_quiz(quiz_id) if provider else None
 
 
+def real_question_ids(quiz_info):
+    """Question ids of a questionnaire that students answer, i.e. without its examples."""
+    return sorted(
+        int(question["question_id"])
+        for section in (quiz_info or {}).get("sections", [])
+        for question in section.get("questions", [])
+        if question.get("question_id") is not None and not question.get("is_example")
+    )
+
+
+def opening_question_ids(quiz_info):
+    """Question ids that may be the first stored answer of a questionnaire.
+
+    The student client shows examples locally and submits every other question in order, except
+    that a timed section can run out: the client then moves on to the next section and submits
+    nothing for the unanswered questions. So the first stored answer is the first real question
+    of the first section that has one, or of a later section when every section before it is
+    timed or holds only examples. The very first question also stays valid when it is an
+    example, because older clients submitted the examples.
+    """
+    opening = set()
+    for section in (quiz_info or {}).get("sections", []):
+        questions = [question for question in section.get("questions", []) if question.get("question_id") is not None]
+        if questions and not opening:
+            opening.add(int(questions[0]["question_id"]))
+        first_real = next((question for question in questions if not question.get("is_example")), None)
+        if first_real is None:
+            continue
+        opening.add(int(first_real["question_id"]))
+        if not section.get("time"):
+            break
+    return opening
+
+
+def timeout_question_ids(quiz_info):
+    """Questions on which the client may report that time ran out and finish the questionnaire.
+
+    The client does that only in the last section and only when that section is timed; when an
+    earlier timed section runs out it just moves on. So a questionnaire whose last section has no
+    time limit has none. The server keeps no timer: this checks the structure, not that the time
+    really ran out.
+    """
+    sections = [section for section in (quiz_info or {}).get("sections", []) if section.get("questions")]
+    if not sections or not sections[-1].get("time"):
+        return set()
+    return set(real_question_ids({"sections": sections[-1:]}))
+
+
+def is_acceptable_answer(quiz_info, question_id, answer):
+    """Whether ``answer`` is a non-empty choice the client would let the student submit."""
+    for section in (quiz_info or {}).get("sections", []):
+        for question in section.get("questions", []):
+            if question.get("question_id") != question_id or question.get("is_example"):
+                continue
+            if not isinstance(answer, list) or not all(type(item) is int for item in answer):
+                return False
+            options = {option.get("answer_id") for option in question.get("answers", [])}
+            smallest = max(1, int(question.get("min_answer_select") or 0))
+            largest = int(question.get("max_answer_select") or 1)
+            return smallest <= len(answer) <= largest and len(set(answer)) == len(answer) and set(answer) <= options
+    return False
+
+
 def get_quiz_table_info(kind="AG"):
     provider = quiz_package_registry.get_optional(kind)
     if provider:

@@ -34,6 +34,9 @@ from helper.quiz.quiz_data_extractor import (
     get_package_quiz_counts,
     get_quiz_info,
     get_quiz_table_info,
+    is_acceptable_answer,
+    opening_question_ids,
+    timeout_question_ids,
 )
 from helper.quiz_metadata import get_quiz_name
 from helper.report_catalog import build_student_report_catalog
@@ -689,7 +692,19 @@ def submit_quiz_answer(request_data, info):
 
         # If quiz has timed-out on client side, just mark state=2 and exit
         if request_data.get("state") and request_data.get("state") != "":
-            answer_store.finish_attempt(info["user_id"], quiz_kind, quiz_id)
+            definition = get_quiz_info(quiz_id=quiz_id, kind=quiz_kind)
+            if question_number not in timeout_question_ids(definition):
+                return None, None, "پایان زمان فقط برای آخرین بخش زمان‌دار پرسشنامه پذیرفته می‌شود."
+            attempt = answer_store.get_attempt(info["user_id"], quiz_kind, quiz_id)
+            if attempt is None or attempt["state"] != 2:
+                owner_user_id, consultant_user_id = get_stu_other_info(user_id=info["user_id"])
+                # Creates the row when every section ran out before the first answer.
+                attempt = answer_store.upsert_attempt(
+                    info["user_id"], quiz_kind, quiz_id, 2, owner_user_id, consultant_user_id
+                )
+                # The selection the student had not submitted yet, when it is a complete answer.
+                if is_acceptable_answer(definition, question_number, question_answer):
+                    answer_store.upsert_question_answer(attempt, question_number, question_answer)
             token = get_tracking_code()
             return token, None, "آزمون شما به علت اتمام زمان به پایان رسید."
 
@@ -703,15 +718,9 @@ def submit_quiz_answer(request_data, info):
             if not quiz_info_obj:
                 return None, None, "quiz info not found"
 
-            first_q_id = None
-            for section in quiz_info_obj.get("sections", []):
-                for q in section.get("questions", []):
-                    qid = q.get("question_id")
-                    if first_q_id is None or (qid is not None and qid < first_q_id):
-                        first_q_id = qid
-
-            if first_q_id is not None and question_number != first_q_id:
-                return None, None, "this question number is not valid reload quiz"
+            opening = opening_question_ids(quiz_info_obj)
+            if opening and question_number not in opening:
+                return None, None, "پاسخ‌گویی به این پرسشنامه باید از اولین سؤال آن شروع شود؛ صفحه را دوباره بارگذاری کنید."
 
             owner_user_id, consultant_user_id = get_stu_other_info(user_id=info["user_id"])
             state = 2 if last_question_id is not None and question_number == last_question_id else 1

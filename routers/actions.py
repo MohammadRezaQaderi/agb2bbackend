@@ -117,6 +117,9 @@ STUDENT_UPDATE_ACTIONS = {
 
 STUDENT_DELETE_ACTIONS = {
     "ags_sign_out": auth_gateway.sign_out,
+    # Deprecated name of the same action. Student frontend builds up to 2026-12 send it, and
+    # without it their logout leaves the token valid on the server. Remove once none is in use.
+    "ags_remove_token": auth_gateway.sign_out,
 }
 
 MANAGEMENT_INSERT_ACTIONS = {
@@ -174,6 +177,9 @@ MANAGEMENT_UPDATE_ACTIONS = {
 
 MANAGEMENT_DELETE_ACTIONS = {
     "ag_sign_out": auth_gateway.sign_out,
+    # Deprecated name of the same action, sent by management frontend builds up to 2026-12; see
+    # ags_remove_token. One token per account: this ends the session of everyone sharing it.
+    "ag_remove_token": auth_gateway.sign_out,
 }
 
 MANAGEMENT_INSERT_PRE_AUTH_ACTIONS = {

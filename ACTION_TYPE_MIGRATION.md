@@ -3,7 +3,8 @@
 This is the source of truth for current AG/AGS action requests and for migrating
 older frontend calls to the ERBackend-style API contract.
 
-Old action names are no longer accepted by the backend. Action-based `POST`
+Old action names are no longer accepted by the backend, except the deprecated alias listed
+under `/ags_api/delete_request`. Action-based `POST`
 routes use the `action_type` values listed below and wrap payloads in
 `request_data`. Direct `GET` routes and multipart uploads have separate
 contracts.
@@ -214,6 +215,11 @@ Role service files now use the same local vocabulary:
 | Legacy action_type | Required action_type |
 | --- | --- |
 | `delete_token` | `ag_sign_out` |
+| `ag_remove_token` | `ag_sign_out` |
+
+`ag_remove_token` is still accepted as a deprecated alias, for the same reason as
+`ags_remove_token` below. An account has one token, shared by every device and every person signed
+in to it, so a successful sign-out ends all of those sessions.
 
 ## /ag_api/admin_request
 
@@ -259,6 +265,10 @@ Role service files now use the same local vocabulary:
 | Legacy action_type | Required action_type |
 | --- | --- |
 | `delete_token` | `ags_sign_out` |
+| `ags_remove_token` | `ags_sign_out` |
+
+`ags_remove_token` is still accepted as a deprecated alias of `ags_sign_out`: deployed student builds send it, and refusing it (405) left the token valid
+after logout. New code must send `ags_sign_out`.
 
 ## Static GET endpoints
 
