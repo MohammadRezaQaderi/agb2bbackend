@@ -4,7 +4,8 @@ Read-only checks the coordinator runs around the destructive refresh and the NAM
 
     --check-report-queue    refuse while report jobs for AGB2B_COPY are still queued
     --affected-pm2-json F   list other PM2 processes that write AGB2B_COPY or run this checkout
-    --completion-gates      NAMA conversion verified, NAMA and Mellat off, pricing unconfigured
+    --completion-gates      NAMA conversion verified, NAMA and Mellat off, pricing unconfigured;
+                            with --legacy-payments-cleared also no legacy payment rows left
 
 AGB2B_COPY is a disposable test database: NAMA test data in it never blocks a refresh.
 The only production safeguard is the explicit cutover lock file kept by the coordinator.
@@ -34,7 +35,12 @@ def _truthy(value) -> bool:
 
 
 def completion_problems(
-    *, nama_enabled: bool, mellat_enabled: bool, conversion_state: str | None, active_price_schedule
+    *,
+    nama_enabled: bool,
+    mellat_enabled: bool,
+    conversion_state: str | None,
+    active_price_schedule,
+    legacy_payment_rows: int = 0,
 ) -> list[str]:
     problems = []
     if nama_enabled:
@@ -45,6 +51,8 @@ def completion_problems(
         problems.append(f"nama_conversion_run.state is {conversion_state or 'missing'}, not verified")
     if active_price_schedule is not None:
         problems.append("commercial NAMA pricing is configured; it must stay unconfigured")
+    if legacy_payment_rows:
+        problems.append(f"{legacy_payment_rows} legacy payment rows remain")
     return problems
 
 
@@ -118,7 +126,7 @@ def _check_report_queue(printer) -> int:
     return 0
 
 
-def _completion_gates(printer) -> int:
+def _completion_gates(printer, *, legacy_payments_cleared: bool = False) -> int:
     import config
 
     connection = _connect_destination()
@@ -133,6 +141,11 @@ def _completion_gates(printer) -> int:
         if exists("nama_price_state"):
             row = cursor.execute("SELECT active_schedule_id FROM nama_price_state WHERE id = 1").fetchone()
             schedule = row[0] if row else None
+        legacy_rows = 0
+        if legacy_payments_cleared:
+            legacy_rows = cursor.execute(
+                "SELECT (SELECT COUNT(*) FROM dbo.payment) + (SELECT COUNT(*) FROM dbo.payment_log)"
+            ).fetchone()[0]
     finally:
         connection.rollback()
         connection.close()
@@ -141,11 +154,15 @@ def _completion_gates(printer) -> int:
         mellat_enabled=config.MELLAT_ENABLED,
         conversion_state=state,
         active_price_schedule=schedule,
+        legacy_payment_rows=legacy_rows,
     )
     if problems:
         printer("COMPLETION_GATES_FAILED " + "; ".join(problems))
         return EXIT_GATES_FAILED
-    printer("COMPLETION_GATES_PASS conversion=verified nama=off mellat=off pricing=unconfigured")
+    printer(
+        "COMPLETION_GATES_PASS conversion=verified nama=off mellat=off pricing=unconfigured"
+        + (" legacy_payments=cleared" if legacy_payments_cleared else "")
+    )
     return 0
 
 
@@ -156,11 +173,12 @@ def main(argv=None, *, printer: Callable[[str], None] = print) -> int:
     modes.add_argument("--affected-pm2-json")
     modes.add_argument("--completion-gates", action="store_true")
     parser.add_argument("--repository-root")
+    parser.add_argument("--legacy-payments-cleared", action="store_true")
     args = parser.parse_args(argv)
     if args.check_report_queue:
         return _check_report_queue(printer)
     if args.completion_gates:
-        return _completion_gates(printer)
+        return _completion_gates(printer, legacy_payments_cleared=args.legacy_payments_cleared)
     if not args.repository_root:
         parser.error("--affected-pm2-json needs --repository-root")
     with open(args.affected_pm2_json, encoding="utf-8-sig") as handle:
