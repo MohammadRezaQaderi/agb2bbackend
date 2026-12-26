@@ -13,10 +13,12 @@ BEGIN TRY
     IF DB_NAME() <> N'AGB2B_COPY' THROW 51101, 'Stopped: this is not AGB2B_COPY.', 1;
     IF DB_ID(N'AGB2B_COPY_PAYMENT_RESTORE') IS NULL
         THROW 51301, 'Stopped: the backup is not restored as AGB2B_COPY_PAYMENT_RESTORE.', 1;
+    -- The latest recorded restore under that name must come from a backup of AGB2B_COPY on this server
     IF NOT EXISTS (
         SELECT 1 FROM msdb.dbo.restorehistory h JOIN msdb.dbo.backupset b ON b.backup_set_id = h.backup_set_id
-        JOIN sys.databases d ON d.name = h.destination_database_name AND h.restore_date >= d.create_date
-        WHERE h.destination_database_name = N'AGB2B_COPY_PAYMENT_RESTORE' AND b.database_name = N'AGB2B_COPY' AND b.server_name = @@SERVERNAME)
+        WHERE h.restore_history_id = (SELECT MAX(restore_history_id) FROM msdb.dbo.restorehistory
+                                      WHERE destination_database_name = N'AGB2B_COPY_PAYMENT_RESTORE')
+          AND b.database_name = N'AGB2B_COPY' AND b.server_name = @@SERVERNAME)
         THROW 51302, 'Stopped: AGB2B_COPY_PAYMENT_RESTORE was not restored from a backup of AGB2B_COPY.', 1;
 
     SET @live = CONVERT(CHAR(64), HASHBYTES('SHA2_256', CONCAT(
