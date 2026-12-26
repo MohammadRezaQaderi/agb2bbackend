@@ -4,6 +4,8 @@ Listing is the default and changes nothing. ``--resume`` continues one order fro
 recorded for it; it may ask the bank to settle, and adds the purchased capacity when that succeeds.
 It cannot complete a payment the bank never confirmed to this application.
 
+Each line ends with what to do next; PRICING_PAYMENT_PHASE3_MELLAT.md explains the review.
+
     python scripts/mellat_payments.py
     python scripts/mellat_payments.py --resume <order_id>
 """
@@ -11,8 +13,10 @@ It cannot complete a payment the bank never confirmed to this application.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
+from datetime import timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -20,9 +24,43 @@ from sqlalchemy import and_, select  # noqa: E402
 
 import config  # noqa: E402
 from helper.db.sqlalchemy import session_scope  # noqa: E402
-from helper.db.sqlalchemy.models import PaymentAttempt, PaymentVerification, PurchaseOrder  # noqa: E402
-from services.purchase_gateway import resume_confirmed_payment  # noqa: E402
+from helper.db.sqlalchemy.models import ApiLog, PaymentAttempt, PaymentVerification, PurchaseOrder  # noqa: E402
+from services.purchase_gateway import PAYMENT_LOG_ENDPOINT, resume_confirmed_payment  # noqa: E402
 from services.purchase_orders import verified_payment_predicate  # noqa: E402
+
+
+def last_events(session, since) -> dict[int, tuple[str, str | None]]:
+    """The latest logged stop of each payment attempt: {bank order id: (step, bank code)}."""
+    events = {}
+    for step, data in session.execute(
+        select(ApiLog.func_name, ApiLog.data)
+        .where(ApiLog.end_point == PAYMENT_LOG_ENDPOINT, ApiLog.created_time >= since)
+        .order_by(ApiLog.id)
+    ):
+        details = json.loads(data or "{}")
+        event = (step, details.get("bank_code"))
+        if step == "callback_not_paid":  # unauthenticated: must not hide an answer from the bank
+            events.setdefault(details.get("bank_order_id"), event)
+        else:
+            events[details.get("bank_order_id")] = event
+    return events
+
+
+def next_action(settled: bool, confirmed: bool, event: tuple[str, str | None] | None) -> str:
+    step, bank_code = event or (None, None)
+    if step == "check_products":
+        return "OWNER DECISION: the product was closed by a NAMA change"
+    if settled:
+        return "RESUME: the bank settled; only the capacity is missing"
+    if confirmed:
+        if step == "bank_settle" and bank_code:
+            return f"OPERATOR REVIEW: the bank answered settlement with code {bank_code}"
+        return "RESUME: the bank confirmed; settlement can be requested"
+    if step == "bank_verify" and bank_code:
+        return f"OPERATOR REVIEW: the bank answered verification with code {bank_code}"
+    if step in (None, "callback_not_paid"):
+        return "NONE: unpaid or abandoned, unless the purchaser reports a charge"
+    return "OPERATOR REVIEW: the bank's result is unknown"
 
 
 def unfinished_payments() -> list[dict]:
@@ -42,6 +80,9 @@ def unfinished_payments() -> list[dict]:
         .order_by(PurchaseOrder.id)
     )
     with session_scope() as session:
+        rows = session.execute(query).all()
+        # api_logs uses the server's local time, orders use UTC: leave a day of margin.
+        events = last_events(session, rows[0][0].created_time - timedelta(days=1)) if rows else {}
         return [
             {
                 "step": "settled, not allocated"
@@ -53,10 +94,10 @@ def unfinished_payments() -> list[dict]:
                 "user_id": order.purchaser_user_id,
                 "amount_toman": order.total_amount_toman,
                 "bank_order_id": attempt.id,
-                "sale_reference_id": verification.provider_reference if verification else None,
                 "started": attempt.created_time,
+                "next": next_action(attempt.state == "verified", verification is not None, events.get(attempt.id)),
             }
-            for order, attempt, verification in session.execute(query).all()
+            for order, attempt, verification in rows
         ]
 
 

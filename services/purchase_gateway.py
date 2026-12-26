@@ -20,6 +20,7 @@ from services.mellat_gateway import (
     MellatGatewayError,
     build_redirect_url,
     create_payment_initialization,
+    loggable_code,
     settle_payment,
     verify_payment,
 )
@@ -126,7 +127,11 @@ def start_mellat_payment_action(request_data, user_info):
                 "payment_enabled": True,
             }
         return service_response("INSERT", get_tracking_code(), response_data, "")
-    except (PermissionError, ValueError, MellatGatewayError) as exc:
+    except MellatGatewayError as exc:
+        # The attempt was rolled back; the purchaser was never sent to the bank.
+        _log_payment_event(order_id.strip(), None, user_info.get("user_id"), "bank_start", bank_code=exc.bank_code)
+        return error_response("INSERT", str(exc))
+    except (PermissionError, ValueError) as exc:
         return error_response("INSERT", str(exc))
 
 
@@ -257,13 +262,13 @@ def _complete_payment(payment: _PaymentInProgress) -> str:
     try:
         if payment.closed_reason:
             # Before any bank request: never complete a sale that can't be delivered.
-            _report_payment(payment, step, payment.closed_reason)
+            _report_payment(payment, step, reason=payment.closed_reason)
             return pending
         if not payment.confirmed:
             step = "bank_verify"
             code = verify_payment(payment.attempt_pk, evidence.payment.provider_reference)
             if code != "0":
-                _report_payment(payment, step, f"Bank Mellat answered {code[:20]}")
+                _report_payment(payment, step, bank_code=code)
                 return pending
             step = "record_verification"
             payment_transaction_with_retry(
@@ -274,7 +279,7 @@ def _complete_payment(payment: _PaymentInProgress) -> str:
             step = "bank_settle"
             code = settle_payment(payment.attempt_pk, evidence.payment.provider_reference)
             if code != "0":
-                _report_payment(payment, step, f"Bank Mellat answered {code[:20]}")
+                _report_payment(payment, step, bank_code=code)
                 return pending
             step = "record_settlement"
             payment_transaction_with_retry(
@@ -284,23 +289,47 @@ def _complete_payment(payment: _PaymentInProgress) -> str:
         finalize_verified_payment_with_retry(create_session, evidence)
         return "paid"
     except Exception as exc:
-        _report_payment(payment, step, f"{type(exc).__name__}: {exc}")
+        _report_payment(payment, step, reason=f"{type(exc).__name__}: {exc}")
         return pending
 
 
-def _report_payment(payment: _PaymentInProgress, step: str, message: str) -> None:
-    """Leave a trace for the operator; ``step`` is the one that did not finish."""
-    logger.error("Payment of order %s stopped at %s", payment.evidence.order_id, step)
+def _report_payment(
+    payment: _PaymentInProgress, step: str, *, bank_code: str | None = None, reason: str | None = None
+) -> None:
+    _log_payment_event(
+        payment.evidence.order_id,
+        payment.attempt_pk,
+        payment.purchaser_user_id,
+        step,
+        bank_code=None if bank_code is None else loggable_code(bank_code),
+        reason=reason,
+    )
+
+
+def _log_payment_event(
+    order_id: str,
+    attempt_pk: int | None,
+    user_id: int | None,
+    step: str,
+    *,
+    bank_code: str | None = None,
+    reason: str | None = None,
+) -> None:
+    """Record for investigation which step did not finish, and the bank's code if it answered.
+
+    ``bank_order_id`` is the number sent to the bank for this attempt, so the payment can be found
+    in the merchant panel. The bank's own references, credentials and raw answers are left out.
+    Never raises; the process log keeps the essentials when the database can't be written.
+    """
+    logger.error(
+        "Payment stopped at %s: order %s, bank order %s, bank code %s", step, order_id, attempt_pk, bank_code
+    )
     service_exception_error_logging(
         PAYMENT_LOG_ENDPOINT,
         step,
-        message,
-        {
-            "order_id": payment.evidence.order_id,
-            "payment_attempt": payment.attempt_pk,
-            "sale_reference_id": payment.evidence.payment.provider_reference,
-        },
-        {"user_id": payment.purchaser_user_id},
+        f"Bank Mellat answered {bank_code}" if bank_code else reason or "No answer from Bank Mellat",
+        {"order_id": order_id, "bank_order_id": attempt_pk, "bank_code": bank_code},
+        {"user_id": user_id},
     )
 
 
@@ -373,18 +402,25 @@ def process_mellat_callback(
             )
         ):
             conflict = f"order {order.state}, attempt {attempt.state}"
+            unpaid = False
         elif (
             attempt.amount_toman != order.total_amount_toman
             or attempt.currency != order.currency
             or not claims_payment
         ):
-            return {"status": "not_paid", "order_id": order.order_id}
+            conflict = None
+            unpaid = True
         else:
             conflict = None
+            unpaid = False
 
     order_id = payment.evidence.order_id
     if conflict:
         if claims_payment:  # the purchaser may have been charged for an order we can't complete
-            _report_payment(payment, "callback_conflict", conflict)
+            _report_payment(payment, "callback_conflict", reason=conflict)
         return {"status": "conflict", "order_id": order_id}
+    if unpaid:
+        # Reported by the purchaser's browser, so it is only recorded and closes nothing.
+        _report_payment(payment, "callback_not_paid", bank_code=res_code)
+        return {"status": "not_paid", "order_id": order_id}
     return {"status": _complete_payment(payment), "order_id": order_id}

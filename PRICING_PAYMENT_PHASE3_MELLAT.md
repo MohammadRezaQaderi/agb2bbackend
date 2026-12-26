@@ -49,9 +49,34 @@ Each successful bank answer is committed before the next step, in columns that a
 
 - Resume runs on a repeated callback, on ag_resume_purchase_payment, or with `python scripts/mellat_payments.py --resume <order_id>`. No job runs it automatically.
 - `python scripts/mellat_payments.py` lists all three groups and changes nothing.
-- Every stop writes one api_logs row: end_point `payment/mellat`, func_name = the step that did not finish, data = order, attempt and SaleReferenceId. No credentials are logged.
+- Every stop writes one api_logs row: end_point `payment/mellat`, func_name = the step that did not finish, data = `order_id`, `bank_order_id` (the number sent to the bank for this attempt) and `bank_code` (null when the bank did not answer), plus the time. The same essentials go to the process log, also when the database can't be written. Credentials, raw bank answers, RefId and SaleReferenceId are not logged; the confirmed SaleReferenceId is kept in `payment_verification`.
 - While a confirmed payment is unfinished, the order cannot start another payment, be canceled, or be closed by the NAMA conversion (`confirmed_payment_not_allocated` blocks its plan).
 - Codes 43 and 45 are described by third-party clients as "already verified" and "already settled". They are not accepted as success until Behpardakht's own documentation confirms them, so a lost bank answer needs an operator.
+
+## Operator review
+
+`scripts/mellat_payments.py` ends each unfinished payment with one of these, derived from the recorded state and the last logged event (there is no separate state in the schema):
+
+| Shown | What to do |
+|---|---|
+| RESUME | Run the script with `--resume <order_id>`. It continues only from what the bank confirmed |
+| OPERATOR REVIEW | The bank gave a code we can't interpret, or its result is unknown. Check the merchant panel as below |
+| OWNER DECISION | The product was closed by a NAMA change. Honour, convert or refund is the owner's choice |
+| NONE | Unpaid or abandoned. Review it only if the purchaser reports a charge |
+
+If an event could not be written to api_logs, the list can't show its code; search the process log for `Payment stopped at`.
+
+From the merchant panel, search by `bank_order_id` and note: whether the payment exists, its amount in rials (ten times the order's tomans), whether it is verified, settled or reversed, with the times, and the bank's reference.
+
+- **Not paid or reversed:** nothing was sold. Leave the order as it is.
+- **Paid, not settled:** if the list says RESUME, resume it. Otherwise ask Behpardakht how to proceed; the backend can't continue without its own confirmation.
+- **Settled, but we have no confirmation of it:** the backend can't complete this order yet. Keep the evidence and escalate to the owner. Don't add the capacity by an admin charge while the order can still be completed: a later resume would add it a second time.
+
+The backend never records a settlement the bank did not confirm with `0`, and never refunds or reverses a payment.
+
+## Unpaid orders
+
+There is no cancel action. An unpaid order stays `pending`; the same attempt can be paid again until the order expires, 30 minutes after it was created. After that a new order is needed. The expired order is not relabelled and can still be completed if the bank confirms a payment for it.
 
 ## Orders open at a NAMA flag change
 

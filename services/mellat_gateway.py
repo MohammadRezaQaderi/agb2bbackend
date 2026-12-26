@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
@@ -19,6 +20,14 @@ WSDL_URL = "https://bpm.shaparak.ir/pgwchannel/services/pgw?wsdl"
 
 class MellatGatewayError(RuntimeError):
     """A safe, non-secret Bank Mellat integration error."""
+
+    bank_code: str | None = None
+
+
+def loggable_code(raw: object) -> str:
+    """The bank's response code for logs and messages; anything that is not a plain code is left out."""
+    code = str(raw or "").strip()
+    return code if re.fullmatch(r"-?[0-9]{1,6}", code) else "unreadable" if code else "empty"
 
 
 def _require_configuration() -> None:
@@ -135,8 +144,9 @@ def create_payment_initialization(
     response_code, separator, ref_id = raw_text.partition(",")
     ref_id = ref_id.strip()
     if response_code.strip() != "0" or not separator or not ref_id or "," in ref_id:
-        safe_code = response_code.strip()[:20] or "empty"
-        raise MellatGatewayError(f"بانک ملت درخواست پرداخت را نپذیرفت (کد {safe_code}).")
+        error = MellatGatewayError(f"بانک ملت درخواست پرداخت را نپذیرفت (کد {loggable_code(response_code)}).")
+        error.bank_code = loggable_code(response_code)
+        raise error
     redirect_url = build_redirect_url(ref_id)
     return PaymentInitialization(
         provider=PROVIDER,

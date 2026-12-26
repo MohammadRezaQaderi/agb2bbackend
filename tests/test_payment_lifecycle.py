@@ -4,14 +4,19 @@ SQLite runs every transaction as BEGIN IMMEDIATE here. That serializes writers m
 row lock on SQL Server does, but it is not evidence of SQL Server's own locking behaviour.
 """
 
+import json
+import logging
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, func, select
+from sqlalchemy import create_engine, event, func, select, text
 from sqlalchemy.pool import NullPool
 
 import config
@@ -130,6 +135,19 @@ def reports():
         return session.scalars(
             select(ApiLog.func_name).where(ApiLog.end_point == "payment/mellat").order_by(ApiLog.id)
         ).all()
+
+
+def events():
+    """(step, bank code) of every event in api_logs, oldest first."""
+    with session_scope() as session:
+        rows = session.execute(
+            select(ApiLog.func_name, ApiLog.data).where(ApiLog.end_point == "payment/mellat").order_by(ApiLog.id)
+        ).all()
+        return [(step, json.loads(data)["bank_code"]) for step, data in rows]
+
+
+def next_steps():
+    return [row["next"].split(":")[0] for row in mellat_payments.unfinished_payments()]
 
 
 def books():
@@ -332,10 +350,10 @@ def test_verification_outage_records_nothing_and_the_callback_can_repeat(shop):
 
 
 @pytest.mark.parametrize(
-    ("step", "status", "state"),
-    [("verify", "verification_pending", []), ("settle", "settlement_pending", ["700001"])],
+    ("step", "status", "state", "code"),
+    [("verify", "verification_pending", [], "43"), ("settle", "settlement_pending", ["700001"], "45")],
 )
-def test_lost_bank_answer_is_left_for_an_operator(shop, step, status, state):
+def test_lost_bank_answer_is_left_for_an_operator(shop, step, status, state, code):
     """The bank did the work but its answer was lost: a repeat gets a non-zero code, which is not success."""
     order_id, attempt, ref = shop.started(AG)
     shop.bank.on[step] = ["answer lost"]
@@ -343,7 +361,14 @@ def test_lost_bank_answer_is_left_for_an_operator(shop, step, status, state):
     shop.bank.on.clear()
     assert shop.callback(attempt, ref) == (status, order_id)
     assert_books({**UNTOUCHED, "verifications": state}, order_id, "pending")
-    assert reports() == [f"bank_{step}"] * 2
+    assert events() == [(f"bank_{step}", None), (f"bank_{step}", code)]
+    assert next_steps() == ["OPERATOR REVIEW"]
+    shop.callback(attempt, ref, reference=None, code="17")  # the browser can't hide the review
+    assert next_steps() == ["OPERATOR REVIEW"]
+    # Asking again, by callback or by hand, neither guesses success nor adds capacity.
+    assert mellat_payments.main(["--resume", order_id]) == 1
+    assert shop.callback(attempt, ref) == (status, order_id)
+    assert books()["allocations"] == 0
 
 
 @pytest.mark.parametrize("step", ["verify", "settle"])
@@ -434,6 +459,15 @@ def test_unpaid_return_keeps_the_same_attempt_payable(shop):
     assert shop.callback(attempt, ref) == ("paid", order_id)
 
 
+def test_expired_order_cannot_start_again_but_a_confirmed_payment_still_counts(shop):
+    order_id, attempt, ref = shop.started(AG)
+    with session_scope() as session:
+        session.scalars(select(PurchaseOrder)).one().expires_at = datetime(2026, 1, 1)
+    assert shop.start(order_id)["tracking_code"] is None
+    assert books()["orders"][order_id] == "pending"
+    assert shop.callback(attempt, ref) == ("paid", order_id)
+
+
 def test_payment_for_a_canceled_order_is_reported_and_not_settled(shop):
     order_id, attempt, ref = shop.started(AG)
     with session_scope() as session:
@@ -513,13 +547,121 @@ def test_operator_list_shows_how_far_each_payment_got(shop, capsys):
     assert mellat_payments.unfinished_payments() == []
 
 
-def test_operator_report_holds_no_credentials(shop):
-    _order_id, attempt, ref = shop.started(AG)
+def test_events_carry_the_code_and_correlation_but_no_secrets(shop):
+    order_id, attempt, ref = shop.started(AG)
     shop.bank.on["verify"] = "61"
     shop.callback(attempt, ref)
     with session_scope() as session:
         row = session.scalars(select(ApiLog)).one()
-        assert row.user_id == 41
-        assert "61" in row.error_p
-        assert "700001" in row.data
-        assert "synthetic" not in row.data + row.error_p
+        assert (row.user_id, row.func_name, row.phone) == (41, "bank_verify", None)
+        assert row.created_time is not None
+        assert json.loads(row.data) == {"order_id": order_id, "bank_order_id": attempt, "bank_code": "61"}
+        stored = row.data + row.error_p
+    for private in ("synthetic", "700001", ref):
+        assert private not in stored
+
+
+@pytest.mark.parametrize(
+    ("raw", "logged"),
+    [
+        ("43", "43"),
+        (" -1 ", "-1"),
+        ("", "empty"),
+        (None, "empty"),
+        ("password=x", "unreadable"),
+        ("6037" * 4, "unreadable"),
+    ],
+)
+def test_only_a_plain_bank_code_is_logged(raw, logged):
+    assert mellat_gateway.loggable_code(raw) == logged
+
+
+def test_unpaid_return_and_refused_start_are_recorded(shop, monkeypatch):
+    order_id, attempt, ref = shop.started(AG)
+    shop.callback(attempt, ref, reference=None, code="17")
+    assert events() == [("callback_not_paid", "17")]
+    assert next_steps() == ["NONE"]
+
+    second = shop.order(SCL, key="order-2")
+    monkeypatch.setattr(shop.bank, "bpPayRequest", lambda **_kwargs: "421")
+    assert shop.start(second)["tracking_code"] is None
+    assert events()[1:] == [("bank_start", "421")]
+    assert books()["orders"][second] == "draft"
+
+
+@pytest.mark.parametrize("code", ["61", None])
+def test_failing_database_log_neither_changes_the_payment_nor_loses_the_code(shop, monkeypatch, caplog, code):
+    order_id, attempt, ref = shop.started(AG)
+
+    def full(**_kwargs):
+        raise RuntimeError("synthetic: log storage is full")
+
+    monkeypatch.setattr("helper.service_errors.create_api_log", full)
+    shop.bank.on["settle"] = [code or "unreachable"]
+    with caplog.at_level(logging.ERROR):
+        assert shop.callback(attempt, ref) == ("settlement_pending", order_id)
+    assert events() == []
+    assert f"Payment stopped at bank_settle: order {order_id}, bank order {attempt}, bank code {code}" in caplog.text
+    assert "700001" not in caplog.text
+    # The recorded confirmation does not depend on the log: the order still completes.
+    shop.bank.on.clear()
+    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert_books(PAID_AG, order_id, "paid")
+
+
+def test_concurrent_retries_settle_and_allocate_once(shop):
+    order_id, attempt, ref = shop.started(AG)
+    shop.bank.on["settle"] = ["unreachable"]
+    shop.callback(attempt, ref)
+    assert next_steps() == ["RESUME"]
+    shop.bank.on.clear()
+    barrier = threading.Barrier(6)
+
+    def retry(index):
+        barrier.wait(timeout=10)
+        if index % 2:
+            return shop.callback(attempt, ref)[0]
+        return purchase_gateway.resume_confirmed_payment(order_id)
+
+    with ThreadPoolExecutor(6) as pool:
+        answers = list(pool.map(retry, range(6)))
+    assert "paid" in answers
+    assert set(answers) <= {"paid", "settlement_pending"}
+    assert_books(PAID_AG, order_id, "paid")
+    assert next_steps() == []
+
+
+# --------------------------------------------------------------------------- cleanup assessment
+
+
+def test_cleanup_assessment_reads_totals_and_changes_nothing(shop):
+    """The queries that need no SQL Server catalog, on one paid and one unpaid order."""
+    _order_id, attempt, ref = shop.started(AG)
+    shop.callback(attempt, ref)
+    shop.order(SCL, key="order-2")
+    script = (Path(__file__).resolve().parents[1] / "docs" / "payment_cleanup_assessment.sql").read_text()
+    queries = [part for part in script.split("\nGO\n") if "sys." not in part and "@@" not in part]
+    assert len(queries) == 10
+    before = books()
+    results = []
+    with session_scope() as session:
+        for query in queries:
+            results.append(session.execute(text(query.replace("dbo.", ""))).mappings().all())
+    assert books() == before
+    sizes = {row["table_name"]: row["row_count"] for row in results[0]}
+    assert (sizes["purchase_order"], sizes["payment_verification"], sizes["payment"]) == (2, 1, 0)
+    by_state = {
+        row["state"]: (row["orders"], row["with_allocated_capacity"], row["confirmed_by_bank"]) for row in results[2]
+    }
+    assert by_state == {"draft": (1, 0, 0), "paid": (1, 1, 1)}
+    assert [(row["product_id"], row["units"], row["with_ledger_line"]) for row in results[4]] == [("AG", 20, 1)]
+    balances = {row["package_name"]: row["allowed"] for row in results[6]}
+    ledger = {row["package_name"]: row["net_change"] for row in results[7]}
+    assert balances["AG"] == ledger["AG"] == 20
+
+
+def test_cleanup_assessment_contains_only_reads():
+    script = (Path(__file__).resolve().parents[1] / "docs" / "payment_cleanup_assessment.sql").read_text()
+    code = "\n".join(line.split("--")[0] for line in script.splitlines()).upper()
+    words = set(re.findall(r"[A-Z_]+", code))
+    assert not words & {"DELETE", "UPDATE", "INSERT", "TRUNCATE", "DROP", "ALTER", "CREATE", "MERGE", "EXEC", "INTO"}
