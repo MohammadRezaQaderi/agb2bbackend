@@ -91,13 +91,14 @@ def _no_writes(scheduler_module):
 
 def read_only_runtime(provider, missing_answers: list):
     """The same AG runtime, with unanswered questions noted in memory instead of in the database."""
-    from quiz_packages.ag.legacy_v1 import runtime as ag_runtime
+    from quiz_packages.ag.legacy_v1.runtime import score_user as score_v1
+    from quiz_packages.ag.legacy_v2.runtime import score_user as score_v2
 
-    if provider.scorer is not ag_runtime.score_user:
+    if provider.scorer not in (score_v1, score_v2):
         raise RuntimeError("the student's AG answers use a scoring version this utility does not support")
 
     def score_user(user_id):
-        return ag_runtime.score_user(
+        return provider.scorer(
             user_id, record_missing_answer=lambda uid, question_id: missing_answers.append(question_id)
         )
 

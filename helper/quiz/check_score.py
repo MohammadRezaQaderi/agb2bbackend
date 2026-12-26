@@ -147,7 +147,7 @@ def sw1_format_compute(
     return labels
 
 
-def get_iq_score(catel_score: int, age: int):
+def get_iq_score(catel_score: int, age: int, norms=iq_scores_ages):
     if catel_score < 3:
         return [50, -1]
         # raise "error from catel score"
@@ -158,7 +158,7 @@ def get_iq_score(catel_score: int, age: int):
         # raise "error of the age info"
     if age > 16:
         age = 16
-    return iq_scores_ages[age][catel_score]
+    return norms[age][catel_score]
 
 
 def _insert_missing_answer(user_id, question_id) -> None:
@@ -169,13 +169,25 @@ def _insert_missing_answer(user_id, question_id) -> None:
         create_missing_answer(session=session, user_id=user_id, question_id=question_id)
 
 
-def ag_score_computation(user_id, user_age=9, record_missing_answer=None):
+def ag_score_computation(
+    user_id,
+    user_age=9,
+    record_missing_answer=None,
+    *,
+    schema=quiz_questions_answer_schema,
+    cattell_ids=range(1, 62),
+    any_choice_order=False,
+    norms=iq_scores_ages,
+):
     """Score a student's AG answers.
 
     A question without an answer adds nothing to any label; it is only noted.
     Normally that note is a quiz_missing_answers row. Nothing reads those rows
     back, so a caller that must not write (the track acceptance utility) can
     pass record_missing_answer to keep the notes in memory with identical scores.
+
+    The keyword arguments are what differs between scoring versions; the defaults are the
+    published legacy-v1 rules and must not change (see quiz_packages/ag/legacy_v2/scoring.py).
     """
     record_missing_answer = record_missing_answer or _insert_missing_answer
     start = time.time()
@@ -187,9 +199,13 @@ def ag_score_computation(user_id, user_age=9, record_missing_answer=None):
     if completed_count < 7:
         raise ValueError("Insufficient AG quiz data")
     user_answers = answer_store.get_answers_for_user_kind(user_id, "AG")
+    if any_choice_order:  # the keys list their correct options in ascending order
+        for question_id in map(str, cattell_ids):
+            if isinstance(user_answers.get(question_id), list):
+                user_answers[question_id] = sorted(user_answers[question_id], key=str)
     labels = quiz_labels.copy()
-    catel_answer = {str(i): user_answers.get(str(i), []) for i in range(1, 62)}
-    for _, question in enumerate(quiz_questions_answer_schema):
+    catel_answer = {str(i): user_answers.get(str(i), []) for i in cattell_ids}
+    for _, question in enumerate(schema):
         if not question['have_answer']:
             qid = str(question['question_id'])
 
@@ -228,8 +244,8 @@ def ag_score_computation(user_id, user_age=9, record_missing_answer=None):
                     value=question['first_field_values'],
                     user_answers=question_answers,
                 )
-    c, w, n = compute_answer_stats(user_catel=catel_answer, quiz_answer=quiz_questions_answer_schema)
-    iq_info = get_iq_score(labels["CATEL"], age=user_age)
+    c, w, n = compute_answer_stats(user_catel=catel_answer, quiz_answer=schema)
+    iq_info = get_iq_score(labels["CATEL"], age=user_age, norms=norms)
     if isinstance(iq_info[0], int):
         labels['IQ_Number'] = int(iq_info[0])
     else:
