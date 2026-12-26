@@ -14,7 +14,7 @@ packages). Tests: `tests/test_nama_core.py`.
 | Signup of ins/sch/ocon | 1 unit of every old package (unchanged) | **1 ordinary NAMA**, no AG/SCL/PSY rows, same transaction, logged |
 | `ag_change_student_access(_batch)` | old capacity-consuming path | NAMA flag toggle: entitlement-bounded, no capacity, CON allowed |
 | Admin `ag_change_capacity` | old per-package charge | refused (use `ag_nama_charge`) |
-| `ag_create_purchase_order` | old AG/SCL/PSY products | refused; already-created orders still finalize |
+| `ag_create_purchase_order` | old AG/SCL/PSY products | refused; open orders are held, not finalized (see `PRICING_PAYMENT_PHASE3_MELLAT.md`) |
 | Report downloads and catalogs | `permission` (start flag) gates availability | a NAMA entitlement gates availability; the start flag no longer hides reports |
 
 The flag must be switched on every API and scheduler process together, after

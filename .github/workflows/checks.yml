@@ -17,6 +17,16 @@ jobs:
         shell: powershell
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\powershell\RefreshWorkflow.Tests.ps1
 
+  payment-cleanup-sqlserver:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the payment cleanup scripts on a disposable SQL Server LocalDB
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\powershell\PaymentCleanup.Tests.ps1
+
   python:
     runs-on: ubuntu-latest
     env:

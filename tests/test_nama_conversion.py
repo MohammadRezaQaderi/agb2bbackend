@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -34,6 +35,7 @@ from helper.db.sqlalchemy.models import (
     NamaRequest,
     OwnerConsultant,
     PaymentAttempt,
+    PaymentVerification,
     PurchaseOrder,
     QuizAttempt,
     School,
@@ -500,6 +502,30 @@ def test_ambiguous_or_unexpected_legacy_data_blocks_the_conversion(world, sql, c
         assert code in {issue["code"] for issue in plan.blocking}
         with pytest.raises(conv.ConversionError, match="blocking"):
             conv.apply_plan(session, plan, plan.run_key)
+        session.rollback()
+
+
+def test_payment_confirmed_but_not_allocated_blocks_the_conversion(world):
+    """Canceling such an order would hide money the bank has taken."""
+    with Session(world.engine) as session:
+        attempt = session.execute(select(PaymentAttempt)).scalars().one()
+        session.add(
+            PaymentVerification(
+                payment_attempt_id=attempt.id,
+                order_id=attempt.order_id,
+                provider="mock",
+                provider_reference="synthetic",
+                outcome="succeeded",
+                amount_toman=10,
+                currency="IRT",
+                verified=True,
+                verified_at=datetime(2026, 12, 1),
+            )
+        )
+        session.flush()
+        assert plan_of(world, session).blocking == [
+            {"code": "confirmed_payment_not_allocated", "blocking": True, "orders": 1}
+        ]
         session.rollback()
 
 

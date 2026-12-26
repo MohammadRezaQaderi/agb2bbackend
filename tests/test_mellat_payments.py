@@ -100,46 +100,20 @@ def test_payment_request_rejects_rial_amount_outside_sql_integer_range(monkeypat
         )
 
 
-def test_verify_and_settle_uses_attempt_id_and_bank_sale_reference(monkeypatch):
+def test_verify_and_settle_send_attempt_id_and_bank_sale_reference(monkeypatch):
     configure_mellat(monkeypatch)
-    service = FakeMellatService()
-    result = mellat_gateway.verify_and_settle(
-        17,
-        "987654321",
-        client_factory=lambda: FakeMellatClient(service),
-    )
+    service = FakeMellatService(settle_result="45")
 
-    assert result.status == "settled"
+    def client():
+        return FakeMellatClient(service)
+
+    assert mellat_gateway.verify_payment(17, "987654321", client_factory=client) == "0"
+    assert service.settle_args is None
+    assert mellat_gateway.settle_payment(17, "987654321", client_factory=client) == "45"
     assert service.verify_args["orderId"] == 17
     assert service.verify_args["saleOrderId"] == 17
     assert service.verify_args["saleReferenceId"] == 987654321
     assert service.settle_args == service.verify_args
-
-
-def test_verify_failure_never_calls_settle(monkeypatch):
-    configure_mellat(monkeypatch)
-    service = FakeMellatService(verify_result="17")
-    result = mellat_gateway.verify_and_settle(
-        17,
-        "987654321",
-        client_factory=lambda: FakeMellatClient(service),
-    )
-    assert result.status == "verification_pending"
-    assert result.settle_code is None
-    assert service.settle_args is None
-
-
-def test_settle_failure_never_reports_success(monkeypatch):
-    configure_mellat(monkeypatch)
-    service = FakeMellatService(settle_result="45")
-    result = mellat_gateway.verify_and_settle(
-        17,
-        "987654321",
-        client_factory=lambda: FakeMellatClient(service),
-    )
-    assert result.status == "settlement_pending"
-    assert result.verify_code == "0"
-    assert result.settle_code == "45"
 
 
 def test_redirect_builder_rejects_untrusted_payment_host(monkeypatch):
