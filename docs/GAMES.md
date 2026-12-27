@@ -2,6 +2,8 @@
 
 36 short games for the student portal and a follow-up section for staff (`ins`, `sch`, `con`, `ocon`). Everything is **off by default**. Code: `games/`, `routers/games.py`; tables: 17 tables named `game_*`, created only by the installer below.
 
+What was delivered, changed and left out: [GAMES-DELIVERY-AUDIT.md](GAMES-DELIVERY-AUDIT.md).
+
 ## Settings
 
 | Variable | Default | Meaning |

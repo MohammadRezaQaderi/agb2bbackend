@@ -117,9 +117,18 @@ Expected: `PSY_PREVIEW OK`; the PDF in `first` says «دوره اول» and the 
 
 ## Frontends
 
-Do this for the student frontend, then for the management frontend, each in a new CMD window. `<app>` and `<folder>` are not known here: `pm2 describe <app>` shows the folder that is really served.
+These settings were read from the JavaScript that the two sites served on 27 December 2026. Both sites then equalled `develop`, so this rollout adds only the games.
 
-**Build beside the live site.** `REACT_APP_NAMA_ENABLED` must equal the current build. The management menu shows which one it is: «مدیریت آزمون‌ها» means `1`, «مدیریت دانش‌آموزان» means `0`.
+| Site | API address in the build | NAMA | Test API behind it |
+|---|---|---|---|
+| Management, `testproject1` | `https://testproject1.baazmoon.com` | `1` | `/ag_api` → `ag-test-api-primary-1` (5559) |
+| Student, `testproject2` | `https://testproject2.baazmoon.com` | `1` | `/ags_api` → `ags-test-student-api-primary-1` (5560) |
+
+The sites already forward the deeper `/games/...` API addresses, so IIS needs no change.
+
+Do this for the student frontend, then for the management frontend, each in a new CMD window. `<app>` and `<folder>` are not known here: `pm2 list` and `pm2 describe <app>` show the process and the folder that is really served.
+
+**Build beside the live site.** The address below is for the student site; for management use `testproject1`.
 
 ```bat
 pm2 describe <app>
@@ -127,15 +136,19 @@ cd /d <folder>
 git status --short
 git rev-parse HEAD
 git fetch origin develop
+git log --oneline HEAD..FETCH_HEAD
 git merge --ff-only <approved develop commit of this frontend>
 call npm ci --legacy-peer-deps
 set "REACT_APP_GAMES_ENABLED=1"
-set "REACT_APP_NAMA_ENABLED=<0 or 1, as now>"
-set "REACT_APP_API_BASE_URL=<API address the test site uses now>"
+set "REACT_APP_NAMA_ENABLED=1"
+set "REACT_APP_API_BASE_URL=https://testproject2.baazmoon.com"
 set "BUILD_PATH=build_games"
 call npm run build
-dir build_games\index.html
+dir build_games\index.html build_games\game-assets
+findstr /M /S /C:"REACT_APP_GAMES_ENABLED:\"1\"" build_games\static\js\*.js
 ```
+
+Expected: the build succeeds and the last command prints at least one file.
 
 **Swap,** only when the build succeeded, PM2 serves `<folder>\build`, and `build_before_games` does not exist yet:
 
@@ -144,11 +157,14 @@ pm2 stop <app>
 ren build build_before_games
 ren build_games build
 pm2 start <app>
+curl -s -o NUL -w "%{http_code}" https://testproject2.baazmoon.com/games
 ```
+
+Expected: `200`. Also refresh the page while «بازی‌ها» is open: it must open again, not show an error.
 
 ## Tests
 
-Accounts, all invented: **school A** with counselor A and students A1 (assigned to counselor A) and A2 (no counselor); **institute B** with counselor B and student B1; **independent counselor C** with student C1. A1 needs no test result; a result that shows risk would close the emotional games, including «گنج‌یاب توانایی».
+Accounts, all invented: **school A** with counselor A and students A1 (assigned to counselor A) and A2 (no counselor); **institute B** with counselor B and student B1; **independent counselor C** with student C1. Without a test result, 14 emotional games stop at chapter 2 by design. A1 needs no test result; a result that shows risk would close the emotional games, including «گنج‌یاب توانایی».
 
 | # | Sign in as | Do | Expected |
 |---|---|---|---|
