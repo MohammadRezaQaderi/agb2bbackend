@@ -1769,7 +1769,10 @@ def verify_fresh_schema_parity(cur):
         str(row[0]).casefold()
         for row in cur.execute("SELECT name FROM sys.tables WHERE schema_id=SCHEMA_ID('dbo')").fetchall()
     }
-    expected_tables = set(manifest) | set(TABLES) | LEGACY_SCHEMA_EXCEPTIONS
+    from games.install import expected_tables as game_tables
+
+    # The student games are installed separately (docs/GAMES.md), before or after a refresh.
+    expected_tables = set(manifest) | set(TABLES) | LEGACY_SCHEMA_EXCEPTIONS | set(game_tables())
     missing = set(manifest) - actual_tables
     extras = {
         table

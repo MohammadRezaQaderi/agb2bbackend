@@ -1,0 +1,21 @@
+-- Removes every table of the games section. Run only through: python -m games.install --database <name> --rollback
+SET XACT_ABORT ON;
+BEGIN TRANSACTION;
+DROP TABLE IF EXISTS dbo.game_challenge_entry;
+DROP TABLE IF EXISTS dbo.game_challenge;
+DROP TABLE IF EXISTS dbo.game_content_seen;
+DROP TABLE IF EXISTS dbo.game_content_item;
+DROP TABLE IF EXISTS dbo.game_reward_ledger;
+DROP TABLE IF EXISTS dbo.game_round;
+DROP TABLE IF EXISTS dbo.game_profile;
+DROP TABLE IF EXISTS dbo.game_progress;
+DROP TABLE IF EXISTS dbo.game_badge;
+DROP TABLE IF EXISTS dbo.game_inventory;
+DROP TABLE IF EXISTS dbo.game_daily_plan;
+DROP TABLE IF EXISTS dbo.game_approval;
+DROP TABLE IF EXISTS dbo.game_assignment;
+DROP TABLE IF EXISTS dbo.game_private_note;
+DROP TABLE IF EXISTS dbo.game_access;
+DROP TABLE IF EXISTS dbo.game_event;
+DROP TABLE IF EXISTS dbo.game_schema_migration;
+COMMIT TRANSACTION;
