@@ -108,7 +108,16 @@ def test_quiz_labels_require_json_objects():
             )
 
 
-def test_psy_scheduler_handler_persists_computed_labels(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "level, field, grade",
+    [
+        ("first", None, "دوره اول"),
+        ("second", "mathematics", "دوره دوم - ریاضی"),
+        (None, None, ""),
+        ("دهم", "ریاضی", "دهم - ریاضی"),
+    ],
+)
+def test_psy_scheduler_handler_persists_computed_labels(monkeypatch, tmp_path, level, field, grade):
     from helper.psy_reports import REPORT_FILES
 
     monkeypatch.setattr("config.REPORTS_DIR", str(tmp_path))
@@ -144,7 +153,7 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch, tmp_path):
     report_scheduler._log_error = Mock()
     report_scheduler._get_student_info = Mock(
         return_value=(
-            {"education_level": "دهم", "education_field": "ریاضی"},
+            {"education_level": level, "education_field": field},
             "دانش‌آموز",
             "0912",
             "",
@@ -169,7 +178,7 @@ def test_psy_scheduler_handler_persists_computed_labels(monkeypatch, tmp_path):
     published = sorted(path.name for path in (tmp_path / "0912" / "psy" / "PSY_ANX").iterdir())
     assert published == sorted(REPORT_FILES["PSY_ANX"].values())
     assert not (tmp_path / "0912" / ".jobs").exists()
-    assert context.student.grade == "دهم - ریاضی"
+    assert context.student.grade == grade
     assert context.current.raw == {"pen.worry": 10}
     assert context.current.answers == {"1": 2}
     assert [call.kwargs["status"] for call in update_status.call_args_list] == [1, 1, 2]

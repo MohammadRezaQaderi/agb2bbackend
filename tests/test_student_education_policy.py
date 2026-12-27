@@ -19,7 +19,10 @@ from helper.db.sqlalchemy.queries.students import (
     update_student_profile_for_owner,
 )
 from helper.student_education import (
+    EDUCATION_FIELD_IDS,
+    EDUCATION_LEVEL_IDS,
     EducationValidationError,
+    education_title,
     reject_education_change,
     validate_registration_education,
 )
@@ -254,3 +257,34 @@ def test_add_student_gateway_validates_education(education, ok, monkeypatch):
     assert created.called == ok
     if ok and education["education_level"] == "first":
         assert created.call_args.kwargs["request_data"]["education_field"] is None
+
+
+@pytest.mark.parametrize(
+    "level, field, title",
+    [
+        ("first", None, "دوره اول"),
+        ("first", "mathematics", "دوره اول"),  # the first cycle has no field
+        ("second", "experimental", "دوره دوم - تجربی"),
+        ("second", "mathematics", "دوره دوم - ریاضی"),
+        ("second", "humanities", "دوره دوم - انسانی"),
+        ("second", "technical_vocational_work_knowledge", "دوره دوم - فنی حرفه‌ای - کاردانش"),
+        ("second", "technical_vocational", "دوره دوم - فنی حرفه‌ای"),
+        ("second", "work_knowledge", "دوره دوم - کاردانش"),
+        ("second", None, "دوره دوم"),
+        ("second", "art", "دوره دوم"),
+        (None, "mathematics", "ریاضی"),
+        ("دهم", "ریاضی", "دهم - ریاضی"),
+        (None, None, ""),
+        ("", " ", ""),
+        ("third", "art", ""),
+    ],
+)
+def test_education_title_is_persian(level, field, title):
+    assert education_title(level, field) == title
+
+
+def test_every_accepted_education_value_has_a_persian_title():
+    for level in EDUCATION_LEVEL_IDS:
+        assert education_title(level, None)
+    for field in EDUCATION_FIELD_IDS:
+        assert education_title("second", field) != education_title("second", None)

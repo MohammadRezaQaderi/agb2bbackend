@@ -39,6 +39,7 @@ from helper.db.sqlalchemy.queries.scheduler_reports import (
 from helper.quiz.runtime_provider import resolve_attempt_runtime
 from helper.office.excel_helper import compute_brain_info
 from helper.ag_report_plan import plan_ag_reports
+from helper.student_education import education_title
 from helper.report_output import publish_report_set, report_job
 from quiz_packages.ag.legacy_v1.reports import *
 from quiz_packages.scl.legacy_v1.report_bookmarks import CALC_DATA, COLOR_TAGS, USER_TAGS_INFO
@@ -1349,9 +1350,7 @@ class AGReportScheduler:
                     return
 
                 student, student_name, phone, institute_name, consultant_name, _ = self._get_student_info(user_id)
-                grade = " - ".join(
-                    part for part in (student.get("education_level"), student.get("education_field")) if part
-                )
+                grade = education_title(student.get("education_level"), student.get("education_field"))
                 context = PsyReportContext(
                     package_name=report_kind,
                     student=PsyStudent(student_name, grade, institute_name, consultant_name),
