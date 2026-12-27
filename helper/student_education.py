@@ -21,6 +21,29 @@ TECHNICAL_VOCATIONAL = "technical_vocational_work_knowledge"
 EDUCATION_FIELD_ALIASES = {"technical_vocational": TECHNICAL_VOCATIONAL, "work_knowledge": TECHNICAL_VOCATIONAL}
 
 
+# Labels for display. Earlier vocational values keep their own name, as in the student profile.
+_LEVEL_TITLES = {item["id"]: f"دوره {item['label']}" for item in EDUCATION_LEVELS}
+_FIELD_TITLES = {item["id"]: item["label"] for item in EDUCATION_FIELDS}
+_FIELD_TITLES.update({"technical_vocational": "فنی حرفه‌ای", "work_knowledge": "کاردانش"})
+
+
+def _title(titles: dict[str, str], value: str | None) -> str:
+    # Text that is already Persian is shown as stored; an unknown code is not shown to anyone.
+    value = (value or "").strip()
+    return titles.get(value) or (value if any("\u0600" <= char <= "\u06ff" for char in value) else "")
+
+
+def education_title(education_level: str | None, education_field: str | None) -> str:
+    """Stored education in Persian: «دوره اول», «دوره دوم - ریاضی».
+
+    The first cycle has no field, so a field stored beside it is not shown. The text is empty
+    when neither value is known.
+    """
+    level = _title(_LEVEL_TITLES, education_level)
+    field = "" if education_level == "first" else _title(_FIELD_TITLES, education_field)
+    return " - ".join(part for part in (level, field) if part)
+
+
 class EducationValidationError(ValueError):
     """A registration or edit request carries an unacceptable education value."""
 
