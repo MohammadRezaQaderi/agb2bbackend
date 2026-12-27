@@ -1107,8 +1107,8 @@ def notes(session: Session, user_id: int, data: dict) -> dict:
     statement = select(PrivateNote).where(PrivateNote.user_id == user_id, PrivateNote.deleted_at.is_(None))
     if data.get("game_id"):
         statement = statement.where(PrivateNote.game_id == game_of(data["game_id"]).id)
-    rows = session.scalars(statement.order_by(PrivateNote.created_time.desc()).limit(100))
     counselor = counselor_of(session, user_id)
+    rows = session.scalars(statement.order_by(PrivateNote.created_time.desc()).limit(100)).all()
     return {"notes": [{"id": n.id, "game_id": n.game_id, "kind": n.note_kind, "body": n.body,
                        "shared": counselor is not None and n.shared_with_user_id == counselor, "at": _iso(n.created_time)} for n in rows]}
 
