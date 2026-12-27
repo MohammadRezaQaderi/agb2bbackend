@@ -202,6 +202,16 @@ MELLAT_RETURN_URL = _env(
 NAMA_ENABLED = _env("AG_NAMA_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}
 
 
+# Student games. Off until the game_ tables are installed (docs/GAMES.md).
+GAMES_ENABLED = _env("AG_GAMES_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}
+GAMES_PAYWALL = _env("AG_GAMES_PAYWALL", "0").strip().lower() in {"1", "true", "on", "yes"}
+# Test shortcuts (short waits, stage jumps) can never be switched on in production.
+GAMES_TEST_MODE = not IS_PRODUCTION and _env("AG_GAMES_TEST_MODE", "0").strip().lower() in {"1", "true", "on", "yes"}
+# JSON list such as [{"name": "...", "phone": "..."}]. No number is shown until the owner sets verified ones.
+GAMES_HELP_CONTACTS = _env("AG_GAMES_HELP_CONTACTS", "")
+GAMES_SEASON = _env("AG_GAMES_SEASON", "").strip().lower()
+
+
 def _nama_unit_price(raw: str) -> int | None:
     """Toman per NAMA unit; anything but a positive whole number keeps checkout closed."""
     raw = (raw or "").strip()

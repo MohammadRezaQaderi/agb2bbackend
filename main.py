@@ -3,6 +3,7 @@ from fastapi import FastAPI
 import helper.api_metrics as api_metrics
 from routers.actions import router as actions_router
 from routers.files import router as files_router
+from routers.games import router as games_router
 from routers.health import router as health_router
 from routers.reports import router as reports_router
 from routers.payments import router as payments_router
@@ -25,6 +26,7 @@ def _nama_readiness_gate() -> None:
 app.middleware("http")(api_metrics.prometheus_http_middleware)
 app.include_router(actions_router)
 app.include_router(files_router)
+app.include_router(games_router)
 app.include_router(health_router)
 app.include_router(reports_router)
 app.include_router(payments_router)
