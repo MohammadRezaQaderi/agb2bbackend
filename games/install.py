@@ -52,6 +52,18 @@ def applied(connection, present: set[str]) -> bool:
                                    {"n": MIGRATION}).scalar())
 
 
+def blockers(connection) -> list[str]:
+    """What would make the installation fail, found before anything is written."""
+    version, create, alter = connection.execute(text(
+        "SELECT CAST(SERVERPROPERTY('ProductVersion') AS VARCHAR(30)), "
+        "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE'), HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'ALTER')")).one()
+    print(f"GAMES_CHECK sql_server={version} create_table={create} alter_schema_dbo={alter}")
+    found = [] if int(version.split(".")[0]) >= 13 else ["SQL Server 2016 or later is needed"]
+    if not (create and alter):
+        found.append("this login may not create tables in schema dbo")
+    return found
+
+
 def run_script(engine, script: str) -> None:
     """The scripts hold their own transaction; SET NOCOUNT keeps the driver from stopping early."""
     raw = engine.raw_connection()
@@ -101,6 +113,11 @@ def install(dry_run: bool) -> int:
         done = applied(connection, present)
         missing = [name for name in wanted if name not in present]
         print(f"جدول‌ها: {len(wanted) - len(missing)} از {len(wanted)} موجود است.")
+        print(f"GAMES_TABLES present={len(wanted) - len(missing)} expected={len(wanted)}")
+        stop = blockers(connection)
+        if stop:
+            print("STOP:", "; ".join(stop) + ". Nothing was changed.")
+            return 1
         if present and missing:
             print("نصب ناقص دیده شد؛ جدول‌های نبود:", ", ".join(missing))
             return 1
@@ -201,13 +218,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--confirm", help="with --rollback: the confirmation sentence, for scripts")
     args = parser.parse_args(argv)
     check_target(args.database, writes=not (args.dry_run or args.orphans or (args.cleanup and not args.apply)))
-    if args.rollback:
-        return rollback(args.confirm)
-    if args.orphans:
-        return orphans()
-    if args.cleanup:
-        return cleanup(args.apply)
-    return install(args.dry_run)
+    mode = next((name for name in ("rollback", "orphans", "cleanup", "dry_run") if getattr(args, name)), "install")
+    code = {"rollback": lambda: rollback(args.confirm), "orphans": orphans, "cleanup": lambda: cleanup(args.apply)}.get(
+        mode, lambda: install(args.dry_run))()
+    # A Windows console shows Persian badly; this line is the one to check.
+    print(f"GAMES_RESULT {'OK' if code == 0 else 'FAILED'} mode={mode} database={args.database}")
+    return code
 
 
 if __name__ == "__main__":

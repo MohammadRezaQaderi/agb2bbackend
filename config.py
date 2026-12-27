@@ -202,7 +202,7 @@ MELLAT_RETURN_URL = _env(
 NAMA_ENABLED = _env("AG_NAMA_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}
 
 
-# Student games. Off until the game_ tables are installed (docs/GAMES.md) and the content is approved.
+# Student games. Off until the game_ tables are installed (docs/GAMES.md).
 GAMES_ENABLED = _env("AG_GAMES_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}
 GAMES_PAYWALL = _env("AG_GAMES_PAYWALL", "0").strip().lower() in {"1", "true", "on", "yes"}
 # Test shortcuts (short waits, stage jumps) can never be switched on in production.

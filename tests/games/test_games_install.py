@@ -51,6 +51,22 @@ def test_another_database_than_the_named_one_stops_the_run(connected_to, argumen
         install.main(["--database", "AGB2B_COPY", *arguments])
 
 
+@pytest.mark.parametrize(
+    "version, create, alter, problems", [("15.0.4382.1", 1, 1, 0), ("12.0.6024.0", 1, 1, 1), ("15.0.1.1", 0, 1, 1)]
+)
+def test_the_dry_run_finds_what_would_stop_the_installation(capsys, version, create, alter, problems):
+    connection = Mock()
+    connection.execute.return_value.one.return_value = (version, create, alter)
+    assert len(install.blockers(connection)) == problems
+    assert capsys.readouterr().out.isascii()
+
+
+def test_the_last_line_is_readable_in_a_windows_console(connected_to, capsys):
+    connected_to("AGB2B_COPY")
+    assert install.main(["--database", "AGB2B_COPY", "--dry-run"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "GAMES_RESULT OK mode=dry_run database=AGB2B_COPY"
+
+
 def test_the_database_must_be_named():
     with pytest.raises(SystemExit):
         install.main([])

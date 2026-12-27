@@ -46,65 +46,9 @@ python -m games.install --database AGB2B_COPY
 
 The second command creates the tables in one transaction, loads the content and checks it. It is safe to repeat: existing items are left alone, and an edited text retires the old item. It adds foreign keys only between `game_*` tables, so it changes no existing table. Then set `AG_GAMES_ENABLED=1` and restart only the test APIs.
 
-**Refresh.** A full Refresh replaces `AGB2B_COPY`, so all game tables and progress disappear. Until the installer runs again the games answer with an error, so run it before starting the APIs.
+**Refresh.** A full Refresh replaces `AGB2B_COPY`, so all game tables and progress are lost. Until the installer runs again, students see "coming soon" and staff see that the section is not ready.
 
-## Test deployment, step by step
-
-Run by the owner, only after the pull requests are approved and merged into `develop`: backend first, then the two frontends. `report-scheduler-*` stays stopped, and production and `AGB2B` are not touched.
-
-1. **Back up `AGB2B_COPY`.** In a new CMD window, note the current backend commit; it is needed for a rollback.
-
-   ```bat
-   cd /d D:\WebSites\TestProjects\agb2bbackend
-   git status --short
-   git rev-parse HEAD
-   git pull --ff-only origin develop
-   ```
-
-   If Git reports that a local file would be overwritten, stop. Do not discard the modified DOCX files.
-
-2. **Create the tables.** Continue only when the dry run names `AGB2B_COPY` and ends without an error.
-
-   ```bat
-   venv\Scripts\python.exe -m games.install --database AGB2B_COPY --dry-run
-   venv\Scripts\python.exe -m games.install --database AGB2B_COPY
-   ```
-
-3. **Switch on the backend.** Add `AG_GAMES_ENABLED=1` to this folder's `.env`. Leave `AG_GAMES_HELP_CONTACTS` unset. Then:
-
-   ```bat
-   pm2 restart ag-test-api-primary-1
-   pm2 restart ags-test-student-api-primary-1
-   curl http://localhost:5559/ag_api/health
-   curl http://localhost:5560/ags_api/health
-   ```
-
-4. **Build each frontend** in its own test folder. `pm2 describe <name>` shows which folder the test process really serves. Keep a copy of the current `build` folder first, and use the API address the test site already uses.
-
-   ```bat
-   git pull --ff-only origin develop
-   call npm ci --legacy-peer-deps
-   set "REACT_APP_GAMES_ENABLED=1"
-   set "REACT_APP_API_BASE_URL=<current test API address>"
-   call npm run build
-   ```
-
-5. **Check** with test accounts from two different schools:
-   - Student: the "بازی‌ها" entry opens, a round saves, and the progress is still there after signing in again.
-   - Counselor: sees only assigned students, and only the note the student shared.
-   - School and institute: progress and group report only; no notes, chapter requests or suggestions.
-   - An archived student is refused, and a student of the other school is not listed.
-
-To pause the feature at any time, use step 1 of the rollback below. To undo the frontends, put the saved `build` folders back.
-
-## Rollback
-
-1. Set `AG_GAMES_ENABLED=0` and restart the test APIs. This alone hides the feature and keeps all data.
-2. Only to remove the data as well: back up the database, then run the command below. It prints the row counts and asks for the sentence `DELETE GAMES`. Progress and notes cannot be recovered without the backup.
-
-```bat
-python -m games.install --database AGB2B_COPY --rollback
-```
+The exact test deployment, checks and rollback are in [GAMES-TEST-ROLLOUT.md](GAMES-TEST-ROLLOUT.md). In short: `AG_GAMES_ENABLED=0` plus a restart of the test APIs hides the feature and keeps all data; `--rollback` removes the tables and everything in them.
 
 ## Maintenance
 

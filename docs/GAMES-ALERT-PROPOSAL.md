@@ -1,6 +1,6 @@
 # Proposal: telling the counselor about a worrying note
 
-**Status: proposal only. No alert exists today.** Nothing in this file is implemented, and no staff member should be told to expect an alert.
+**Status: postponed, a separate follow-up. No alert exists today.** The responsible person, backup, response time, text for students and SMS will be decided with a psychologist and the organization. Nothing in this file is implemented, and no staff member should be told to expect an alert.
 
 ## Today
 
@@ -36,7 +36,7 @@ When a note matches the self-harm wording list (`games/safety.py`), the student 
 
 ## Decisions needed before building it
 
-1. **What the student is told.** The games now say that a note is private unless shared. With alerts that is no longer the whole truth, so the student must be told beforehand. A psychologist should approve that text, the help card and the wording list.
+1. **What the student is told.** The games now say that a note is private unless shared. With alerts that is no longer the whole truth, so the student must be told beforehand. A psychologist should approve that text, the help card and the wording list. The help card ends with «شنیده می‌شوی» ("you will be heard"), which could suggest that somebody was told; today nobody is.
 2. **No counselor:** is the neutral request to the school enough, or should one named person at the school receive the alert?
 3. **Backup person and time limit**, including nights and holidays.
 4. **SMS:** yes or no.
