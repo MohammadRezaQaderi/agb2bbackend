@@ -414,7 +414,8 @@ def test_four_staff_roles_see_only_their_students(make_user, play):
 
 
 def test_shared_notes_only(make_user):
-    boss, school = make_user("con"), make_user("ins")
+    school = make_user("ins")
+    boss = make_user("con", owner=school)
     user = make_user(owner=school, consultant=boss)
     first = service.note_save(user, {"game_id": "e2", "body": "این خصوصی است"})
     service.note_save(user, {"game_id": "e2", "body": "این را ببین", "share": True})
@@ -432,7 +433,7 @@ def test_shared_notes_only(make_user):
     assert notes() == ["این را ببین"]
     # The page promises that the counselor sees it; the institute is not the counselor.
     other = consultant.student_detail({"user_id": school, "role": "ins"}, {"student_id": user})
-    assert other["notes"] == [] and other["notes_visible"] is False
+    assert "notes" not in other and other["can_counsel"] is False
 
 
 def test_help_numbers_appear_only_when_the_owner_set_them(student, monkeypatch):

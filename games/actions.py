@@ -8,7 +8,7 @@ from functools import partial
 from sqlalchemy.exc import DBAPIError
 from starlette.concurrency import run_in_threadpool
 
-from games import analytics, consultant, service, settings
+from games import access, analytics, consultant, safety, service, settings
 from helper import service_errors
 from helper.api_responses import ACCESS_DENIED_MESSAGE, api_success, business_error
 
@@ -55,6 +55,7 @@ class _Limiter:
 
 
 limiter = _Limiter()
+STUDENTS = frozenset({"stu"})
 
 
 def _run(method_type: str, action: str, work, user_id: int) -> dict:
@@ -76,7 +77,7 @@ def _run(method_type: str, action: str, work, user_id: int) -> dict:
         raise failure from (error if failure is not error else error.__cause__)
 
 
-def _action(method_type: str, roles, call, limit: tuple[str, int] | None = None):
+def _action(method_type: str, roles, call, limit: tuple[str, int] | None = None, unlimited=None):
     """Handlers run in a worker thread, so a slow query never blocks the other endpoints."""
 
     def handler(request_data, user_info):
@@ -86,9 +87,12 @@ def _action(method_type: str, roles, call, limit: tuple[str, int] | None = None)
             user_id = int(user_info["user_id"])  # always from the token, never from the body
 
             def work():
-                if limit and not limiter.allows(limit[0], user_id, limit[1]):
+                data = request_data if isinstance(request_data, dict) else {}
+                if roles == STUDENTS:
+                    service.require_active(user_id)
+                if limit and not (unlimited and unlimited(data)) and not limiter.allows(limit[0], user_id, limit[1]):
                     raise service.GameError("کمی آهسته‌تر! چند ثانیه دیگر ادامه بده.", "rate")
-                return call(user_info, request_data if isinstance(request_data, dict) else {})
+                return call(user_info, data)
 
             return await run_in_threadpool(partial(_run, method_type, handler.action, work, user_id))
 
@@ -98,12 +102,17 @@ def _action(method_type: str, roles, call, limit: tuple[str, int] | None = None)
     return handler
 
 
-def _student(method_type, call, limit=None):
-    return _action(method_type, {"stu"}, lambda user, data: call(int(user["user_id"]), data), limit)
+def _student(method_type, call, limit=None, unlimited=None):
+    return _action(method_type, STUDENTS, lambda user, data: call(int(user["user_id"]), data), limit, unlimited)
 
 
 def _staff(method_type, call):
-    return _action(method_type, consultant.ROLES, call)
+    return _action(method_type, access.STAFF, call)
+
+
+def _counselor(method_type, call):
+    """The student is told "your counselor" at each of these places; an institute or school is not that person."""
+    return _action(method_type, access.COUNSELORS, call)
 
 
 @service.transactional
@@ -122,7 +131,9 @@ STUDENT_SELECT = {
 }
 STUDENT_INSERT = {
     "game_round_start": _student("INSERT", service.round_start, ROUND_LIMIT),
-    "game_note_save": _student("INSERT", service.note_save, ("note", settings.NOTES_PER_MINUTE)),
+    # A worrying note is answered with the help card even when the student writes quickly.
+    "game_note_save": _student("INSERT", service.note_save, ("note", settings.NOTES_PER_MINUTE),
+                               lambda data: safety.text_needs_help(data.get("body"))),
     "game_challenge_create": _student("INSERT", service.challenge_create),
     "game_approval_request": _student("INSERT", service.approval_request),
     "game_event_batch": _student("INSERT", _events, ("event", settings.EVENT_BATCHES_PER_MINUTE)),
@@ -139,12 +150,12 @@ STUDENT_UPDATE = {
 STAFF_SELECT = {
     "game_student_summary": _staff("SELECT", consultant.student_summary),
     "game_student_detail": _staff("SELECT", consultant.student_detail),
-    "game_approval_list": _staff("SELECT", consultant.approval_list),
+    "game_approval_list": _counselor("SELECT", consultant.approval_list),
     "game_group_report": _staff("SELECT", consultant.group_report),
 }
 STAFF_UPDATE = {
-    "game_approval_set": _staff("UPDATE", consultant.approval_set),
-    "game_assign_set": _staff("UPDATE", consultant.assign_set),
+    "game_approval_set": _counselor("UPDATE", consultant.approval_set),
+    "game_assign_set": _counselor("UPDATE", consultant.assign_set),
 }
 
 for _actions in (STUDENT_SELECT, STUDENT_INSERT, STUDENT_UPDATE, STAFF_SELECT, STAFF_UPDATE):

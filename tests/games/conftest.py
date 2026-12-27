@@ -17,10 +17,18 @@ from games import service, settings  # noqa: E402
 from games.models import GameBase, Round, utcnow  # noqa: E402
 from games.seed import import_content  # noqa: E402
 from helper.db.sqlalchemy import session as db_session  # noqa: E402
-from helper.db.sqlalchemy.models import QuizLabel, SclScore, Student, Token, User  # noqa: E402
+from helper.db.sqlalchemy.models import (  # noqa: E402
+    Consultant,
+    OwnerConsultant,
+    QuizLabel,
+    SclScore,
+    Student,
+    Token,
+    User,
+)
 
 MSSQL = os.getenv("GAMES_TEST_MSSQL")
-HOST_TABLES = [m.__table__ for m in (User, Student, Token, QuizLabel, SclScore)]
+HOST_TABLES = [m.__table__ for m in (User, Student, Consultant, OwnerConsultant, Token, QuizLabel, SclScore)]
 
 
 def _guard(connection):
@@ -79,11 +87,21 @@ def make_user(engine):
     def make(
         role="stu", *, owner=None, consultant=None, name="سارا", report=None, field="experimental", archived=False
     ):
+        """Like the panel does: a counselor works for one institute, and so do the students given to them."""
+        if role == "con" and owner is None:
+            owner = make("ins")
+        if role == "stu" and owner is None and consultant is not None:
+            with db_session.session_scope() as session:
+                owner = session.scalar(select(Consultant.owner_user_id).where(Consultant.user_id == consultant))
         user_id = base + next(_next_user)
         with db_session.session_scope() as session:
             session.add(User(user_id=user_id, phone=str(user_id)[-11:], password="x", role=role))
             session.flush()
             session.add(Token(user_id=user_id, token=f"t{user_id}"))
+            if role == "con":
+                session.add(Consultant(user_id=user_id, first_name="مشاور", last_name="آزمون", owner_user_id=owner))
+            if role == "ocon":
+                session.add(OwnerConsultant(user_id=user_id, first_name="مشاور", last_name="آزمون"))
             if role == "stu":
                 session.add(
                     Student(

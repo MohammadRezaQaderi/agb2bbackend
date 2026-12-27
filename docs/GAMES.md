@@ -18,10 +18,20 @@ Both frontends need a build with `REACT_APP_GAMES_ENABLED=1`.
 
 ## Rules worth knowing
 
-- A student's identity always comes from the session token. Staff reach only their own, non-archived students: `ins`/`sch` by owner, `con`/`ocon` by consultant.
-- The emotional games close when the student's ANX, DEP, OCD, SCL-90 or SCL result shows risk. The student sees no reason. Staff see "needs a talk".
-- A note is private unless the student shares it. Shared notes are visible to `con` and `ocon` only, because the page promises "your counselor".
-- A note with self-harm wording is not stored; the student gets a help card. No staff member is alerted.
+- A student's identity always comes from the session token. Every active student can play; an archived student is refused. No package, payment or counselor is needed.
+- Staff cannot play, and see only their own active students (`games/access.py`):
+
+| | `ins`, `sch` | `con`, `ocon` |
+|---|---|---|
+| Students | those they own | those assigned to them; for `con` only while both belong to the same institute or school |
+| Progress and group report | yes | yes |
+| Suggest a game, open a chapter, "needs a talk" | no | yes |
+| Notes | never | only a note the student shared with this very counselor |
+
+- After a change of counselor, the new one sees an old note only if the student shares it again.
+- The emotional games close when the student's ANX, DEP, OCD, SCL-90 or SCL result shows risk. The student sees no reason. Only the counselor sees "needs a talk".
+- A note with self-harm wording is not stored; the student gets a help card. **No staff member is alerted.** A design for an alert is in [GAMES-ALERT-PROPOSAL.md](GAMES-ALERT-PROPOSAL.md).
+- **The content has not been reviewed by a psychologist.** Rows are marked `ai-review-v1`, which means a check by an AI.
 - The group report needs at least 10 players and has no names.
 - Unexpected errors go to `api_logs` through the normal sanitizer.
 
@@ -37,6 +47,55 @@ python -m games.install --database AGB2B_COPY
 The second command creates the tables in one transaction, loads the content and checks it. It is safe to repeat: existing items are left alone, and an edited text retires the old item. It adds foreign keys only between `game_*` tables, so it changes no existing table. Then set `AG_GAMES_ENABLED=1` and restart only the test APIs.
 
 **Refresh.** A full Refresh replaces `AGB2B_COPY`, so all game tables and progress disappear. Until the installer runs again the games answer with an error, so run it before starting the APIs.
+
+## Test deployment, step by step
+
+Run by the owner, only after the pull requests are approved and merged into `develop`: backend first, then the two frontends. `report-scheduler-*` stays stopped, and production and `AGB2B` are not touched.
+
+1. **Back up `AGB2B_COPY`.** In a new CMD window, note the current backend commit; it is needed for a rollback.
+
+   ```bat
+   cd /d D:\WebSites\TestProjects\agb2bbackend
+   git status --short
+   git rev-parse HEAD
+   git pull --ff-only origin develop
+   ```
+
+   If Git reports that a local file would be overwritten, stop. Do not discard the modified DOCX files.
+
+2. **Create the tables.** Continue only when the dry run names `AGB2B_COPY` and ends without an error.
+
+   ```bat
+   venv\Scripts\python.exe -m games.install --database AGB2B_COPY --dry-run
+   venv\Scripts\python.exe -m games.install --database AGB2B_COPY
+   ```
+
+3. **Switch on the backend.** Add `AG_GAMES_ENABLED=1` to this folder's `.env`. Leave `AG_GAMES_HELP_CONTACTS` unset. Then:
+
+   ```bat
+   pm2 restart ag-test-api-primary-1
+   pm2 restart ags-test-student-api-primary-1
+   curl http://localhost:5559/ag_api/health
+   curl http://localhost:5560/ags_api/health
+   ```
+
+4. **Build each frontend** in its own test folder. `pm2 describe <name>` shows which folder the test process really serves. Keep a copy of the current `build` folder first, and use the API address the test site already uses.
+
+   ```bat
+   git pull --ff-only origin develop
+   call npm ci --legacy-peer-deps
+   set "REACT_APP_GAMES_ENABLED=1"
+   set "REACT_APP_API_BASE_URL=<current test API address>"
+   call npm run build
+   ```
+
+5. **Check** with test accounts from two different schools:
+   - Student: the "بازی‌ها" entry opens, a round saves, and the progress is still there after signing in again.
+   - Counselor: sees only assigned students, and only the note the student shared.
+   - School and institute: progress and group report only; no notes, chapter requests or suggestions.
+   - An archived student is refused, and a student of the other school is not listed.
+
+To pause the feature at any time, use step 1 of the rollback below. To undo the frontends, put the saved `build` folders back.
 
 ## Rollback
 

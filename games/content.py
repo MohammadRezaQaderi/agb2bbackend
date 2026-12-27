@@ -39,7 +39,7 @@ def pick(session: Session, user_id: int, bank: str, chapter: int, count: int, *,
     statement = (
         select(ContentItem, ContentSeen.last_seen_at, ContentSeen.seen_count)
         .outerjoin(ContentSeen, (ContentSeen.content_id == ContentItem.id) & (ContentSeen.user_id == user_id))
-        .where(ContentItem.bank == bank, ContentItem.status == "approved")
+        .where(ContentItem.bank == bank, ContentItem.status == "active")
     )
     if bank not in WHOLE:
         statement = statement.where(ContentItem.chapter.in_(chapters))
@@ -102,4 +102,4 @@ def content_ids(pack: dict) -> list[int]:
 
 
 def is_ready(session: Session) -> bool:
-    return bool(session.scalar(select(func.count()).select_from(ContentItem).where(ContentItem.status == "approved")))
+    return bool(session.scalar(select(func.count()).select_from(ContentItem).where(ContentItem.status == "active")))

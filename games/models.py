@@ -198,7 +198,7 @@ class PrivateNote(GameBase):
     game_id: Mapped[str] = mapped_column(String(8))
     note_kind: Mapped[str] = mapped_column(String(30))
     body: Mapped[str] = mapped_column(Unicode(2000))
-    shared_with_consultant: Mapped[bool] = mapped_column(Boolean, default=False)
+    shared_with_user_id: Mapped[int | None] = mapped_column(Integer)  # the counselor the student chose to show it to
     created_time: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
 

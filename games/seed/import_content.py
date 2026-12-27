@@ -40,16 +40,16 @@ def import_all(content: dict[str, list[dict]]) -> dict[str, int]:
                 row = known.pop((bank, key_of(chapter, payload)), None)
                 if row is None:
                     session.add(ContentItem(bank=bank, item_key=key_of(chapter, payload), chapter=chapter,
-                                            payload_json=payload, status="approved", reviewed_by=REVIEWER,
+                                            payload_json=payload, status="active", reviewed_by=REVIEWER,
                                             reviewed_at=utcnow()))
                     report["new"] += 1
                 else:
                     if row.status == "retired" and row.reviewed_by == REVIEWER:
-                        row.status = "approved"
+                        row.status = "active"
                     report["same"] += 1
         # An edited text is a new item; the old one is retired, never deleted, because rounds may point at it.
         for (bank, _), row in known.items():
-            if bank in content and row.reviewed_by == REVIEWER and row.status == "approved":
+            if bank in content and row.reviewed_by == REVIEWER and row.status == "active":
                 row.status = "retired"
                 report["retired"] += 1
     return report

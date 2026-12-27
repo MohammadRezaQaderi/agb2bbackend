@@ -1,19 +1,18 @@
-"""What a consultant, institute or school may see and do. Ownership is checked on every call."""
+"""What staff may see and do (games/access.py holds the rules). Ownership is checked on every call."""
 
 from __future__ import annotations
 
 from datetime import timedelta
 
-from sqlalchemy import and_, false, func, or_, select, true
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from games import analytics, safety
+from games.access import COUNSELORS, staff_scope
 from games.catalog import GAMES, WORLDS
 from games.models import Approval, Assignment, PrivateNote, Progress, Round, utcnow
 from games.service import GameError, _iso, game_of, progress_view, transactional
 
-ROLES = frozenset({"ins", "sch", "ocon", "con"})
-NOTE_READERS = frozenset({"ocon", "con"})  # the student is told that the counselor sees a shared note
 MAX_ASSIGNED = 3
 CHAPTER_NOTES = {
     "a4": "قدم‌های واقعی دشوارتر؛ مثل ارائه یا آزمون آزمایشی. دانش‌آموز پیش‌بینی و نتیجه واقعی را ثبت می‌کند.",
@@ -21,20 +20,6 @@ CHAPTER_NOTES = {
     "o1": "ماندن طولانی‌تر کنار یک صحنه نامرتب بدون مرتب کردن آن. برای تمرین با همراهی مشاور.",
     "d2": "هفته‌های پیشرفته فعالیت روزانه با کارهای بلندتر.",
 }
-
-
-def _scope(user_info: dict):
-    """The same ownership rule as services/other/other_gateway.check_student_access."""
-    from helper.db.sqlalchemy.models import Student
-
-    role, user_id = user_info.get("role"), int(user_info["user_id"])
-    if role in {"ins", "sch"}:
-        mine = Student.owner_user_id == user_id
-    elif role in {"con", "ocon"}:
-        mine = Student.consultant_user_id == user_id
-    else:
-        mine = false()
-    return and_(mine, Student.is_archived == false())
 
 
 def _student(session: Session, user_info: dict, student_id):
@@ -46,7 +31,7 @@ def _student(session: Session, user_info: dict, student_id):
         raise GameError("دانش‌آموز پیدا نشد.", "unknown_student")
     row = session.execute(select(Student.user_id, Student.first_name, Student.last_name, Student.education_level,
                                  Student.education_field)
-                          .where(Student.user_id == student_id, _scope(user_info))).first()
+                          .where(Student.user_id == student_id, staff_scope(user_info))).first()
     if row is None:  # same answer for "not yours" and "does not exist"
         raise GameError("دانش‌آموز پیدا نشد.", "unknown_student")
     return row
@@ -65,7 +50,7 @@ def student_summary(session: Session, user_info: dict, data: dict) -> dict:
         size = max(5, min(50, int(data.get("page_size") or 20)))
     except (TypeError, ValueError):
         page, size = 1, 20
-    where = [_scope(user_info)]
+    where = [staff_scope(user_info)]
     search = " ".join(str(data.get("search") or "").split())[:60]
     for word in search.split():
         literal = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("[", "\\[")
@@ -82,7 +67,8 @@ def student_summary(session: Session, user_info: dict, data: dict) -> dict:
         .outerjoin(waiting, waiting.c.user_id == Student.user_id)
         .outerjoin(recent, recent.c.user_id == Student.user_id)
         .where(*where)
-        .order_by(func.coalesce(waiting.c.n, 0).desc(), func.coalesce(recent.c.last, utcnow() - timedelta(days=36500)).desc(),
+        .order_by(*([func.coalesce(waiting.c.n, 0).desc()] if user_info.get("role") in COUNSELORS else []),
+                  func.coalesce(recent.c.last, utcnow() - timedelta(days=36500)).desc(),
                   Student.last_name, Student.user_id)
         .offset((page - 1) * size).limit(size)).all()
     ids = [row.user_id for row in rows]
@@ -95,15 +81,16 @@ def student_summary(session: Session, user_info: dict, data: dict) -> dict:
             week[user_id]["days"].add((finished + timedelta(hours=3, minutes=30)).date())
             week[user_id]["ms"] += min(ms or 0, 900000)
             week[user_id]["games"].add(game_id)
+    counsels = user_info.get("role") in COUNSELORS
     return {
-        "page": page, "page_size": size, "total": total,
-        "pending_total": session.scalar(select(func.count()).select_from(Approval).where(
-            *_pending(select(Student.user_id).where(_scope(user_info))))),
+        "page": page, "page_size": size, "total": total, "can_counsel": counsels,
+        "pending_total": 0 if not counsels else session.scalar(select(func.count()).select_from(Approval).where(
+            *_pending(select(Student.user_id).where(staff_scope(user_info))))),
         "students": [{
             "id": r.user_id, "name": f"{r.first_name or ''} {r.last_name or ''}".strip() or "بدون نام",
             "level": r.education_level, "field": r.education_field, "active_days": len(week[r.user_id]["days"]),
             "minutes": round(week[r.user_id]["ms"] / 60000), "games": sorted(week[r.user_id]["games"]),
-            "pending": r.n or 0, "last": _iso(r.last)} for r in rows],
+            "pending": (r.n or 0) if counsels else 0, "last": _iso(r.last)} for r in rows],
     }
 
 
@@ -126,26 +113,31 @@ def student_detail(session: Session, user_info: dict, data: dict) -> dict:
         days[key] = days.get(key, 0) + min(item.duration_ms or 0, 900000) / 60000
         if not GAMES[item.game_id].calm:  # accuracy means nothing in the wellbeing worlds
             trend.setdefault(item.game_id, []).append(round(float(item.accuracy or 0), 3))
-    approvals = session.scalars(select(Approval).where(Approval.user_id == user_id)).all()
-    assigned = list(session.scalars(select(Assignment.game_id).where(Assignment.user_id == user_id,
-                                                                     Assignment.removed_at.is_(None))))
-    reads_notes = user_info.get("role") in NOTE_READERS
-    shared = [] if not reads_notes else session.scalars(select(PrivateNote).where(
-        PrivateNote.user_id == user_id, PrivateNote.shared_with_consultant == true(), PrivateNote.deleted_at.is_(None))
-        .order_by(PrivateNote.created_time.desc()).limit(50)).all()
-    # Hedayat opens a student's reports by this same ownership, so no further permission is needed.
-    needs_talk = safety.lock_state(safety.read_signals(session, user_id)) == safety.LOCKED
-    return {
+    detail = {
         "student": {"id": user_id, "name": f"{student.first_name or ''} {student.last_name or ''}".strip() or "بدون نام",
                     "level": student.education_level, "field": student.education_field},
-        "needs_talk": needs_talk,
+        "can_counsel": user_info.get("role") in COUNSELORS,
         "games": [{"id": g.id, "name": g.name, "world": g.world, "skill": g.skill, "calm": g.calm,
                    "progress": progress_view(g, rows[g.id]), "trend": trend.get(g.id, [])[-14:]}
                   for g in GAMES.values() if g.id in rows and rows[g.id].rounds_count],
         "days": [{"day": key, "minutes": round(value, 1)} for key, value in sorted(days.items())],
-        "invalid_rounds": invalid, "assigned": assigned,
-        "approvals": [_approval_view(a) for a in approvals],
-        "notes_visible": reads_notes,
+        "invalid_rounds": invalid,
+    }
+    if detail["can_counsel"]:
+        detail |= _counselor_part(session, int(user_info["user_id"]), user_id)
+    return detail
+
+
+def _counselor_part(session: Session, counselor_id: int, user_id: int) -> dict:
+    """Only for the student's own counselor. A note is here only when the student shared it with this very person."""
+    shared = session.scalars(select(PrivateNote).where(
+        PrivateNote.user_id == user_id, PrivateNote.shared_with_user_id == counselor_id, PrivateNote.deleted_at.is_(None))
+        .order_by(PrivateNote.created_time.desc()).limit(50)).all()
+    return {
+        "needs_talk": safety.lock_state(safety.read_signals(session, user_id)) == safety.LOCKED,
+        "assigned": list(session.scalars(select(Assignment.game_id).where(Assignment.user_id == user_id,
+                                                                          Assignment.removed_at.is_(None)))),
+        "approvals": [_approval_view(a) for a in session.scalars(select(Approval).where(Approval.user_id == user_id))],
         "notes": [{"id": n.id, "game": GAMES[n.game_id].name if n.game_id in GAMES else "", "body": n.body,
                    "at": _iso(n.created_time)} for n in shared],
         "catalog": [{"id": g.id, "name": g.name, "world": WORLDS[g.world]["name"], "skill": g.skill} for g in GAMES.values()],
@@ -166,7 +158,7 @@ def approval_list(session: Session, user_info: dict, data: dict) -> dict:
 
     rows = session.execute(
         select(Approval, Student.first_name, Student.last_name).join(Student, Student.user_id == Approval.user_id)
-        .where(_scope(user_info)).order_by(Approval.approved_at, Approval.requested_at.desc()).limit(200)).all()
+        .where(staff_scope(user_info)).order_by(Approval.approved_at, Approval.requested_at.desc()).limit(200)).all()
     items = [{**_approval_view(a), "student_id": a.user_id, "name": f"{first or ''} {last or ''}".strip() or "بدون نام"}
              for a, first, last in rows if a.game_id in GAMES]
     order = {"waiting": 0, "open": 1, "revoked": 2}
@@ -221,5 +213,5 @@ def group_report(session: Session, user_info: dict, data: dict) -> dict:
     from helper.db.sqlalchemy.models import Student
 
     days = data.get("days") if data.get("days") in (7, 28, 90) else 28
-    return analytics.group_report(session, select(Student.user_id).where(_scope(user_info)), days)
+    return analytics.group_report(session, select(Student.user_id).where(staff_scope(user_info)), days)
 

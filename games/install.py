@@ -131,7 +131,7 @@ def health() -> int:
         problems += [f"جدول {name} نیست" for name in expected_tables() if name not in present]
         if not problems:
             counts = {(row[0], row[1]): row[2] for row in connection.execute(text(
-                "SELECT bank, chapter, COUNT(*) FROM dbo.game_content_item WHERE status='approved' GROUP BY bank, chapter"))}
+                "SELECT bank, chapter, COUNT(*) FROM dbo.game_content_item WHERE status='active' GROUP BY bank, chapter"))}
             for game_id, needs in PLAN.items():
                 for bank, count in needs:
                     if bank in WHOLE:

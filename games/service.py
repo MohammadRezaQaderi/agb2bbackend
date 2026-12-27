@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from games import content, criteria, economy, engine, recommend, safety, settings
+from games.access import counselor_of, is_active_student
 from games.catalog import (
     BENCHMARK_GAMES, CHALLENGE_GAMES, GAMES, STARTER_GAMES, WORLDS, Game, main_path_end, public_game,
 )
@@ -71,6 +72,12 @@ def transactional(func_):
         return None
 
     return wrapper
+
+
+@transactional
+def require_active(session: Session, user_id: int) -> None:
+    if not is_active_student(session, user_id):
+        raise GameError("بازی‌ها فقط برای حساب فعال دانش‌آموز باز است.", "inactive")
 
 
 # ---------------------------------------------------------------- helpers
@@ -131,12 +138,11 @@ def _student(session: Session, user_id: int) -> dict:
     from helper.db.sqlalchemy.models import Student
 
     row = session.execute(
-        select(Student.first_name, Student.education_field, Student.consultant_user_id, Student.owner_user_id)
+        select(Student.first_name, Student.education_field)
         .where(Student.user_id == user_id)).first()
     if not row:
-        return {"first_name": "", "field": None, "consultant": False}
-    return {"first_name": row.first_name or "", "field": row.education_field,
-            "consultant": bool(row.consultant_user_id or row.owner_user_id)}
+        return {"first_name": "", "field": None}
+    return {"first_name": row.first_name or "", "field": row.education_field}
 
 
 # ---------------------------------------------------------------- locks
@@ -1090,7 +1096,7 @@ def _note_save(session: Session, user_id: int, data: dict, text: str) -> dict:
     kind = data.get("kind") if data.get("kind") in NOTE_KINDS else "free"
     locked_profile(session, user_id)
     note = PrivateNote(user_id=user_id, game_id=game.id, note_kind=kind, body=text,
-                       shared_with_consultant=data.get("share") is True)
+                       shared_with_user_id=counselor_of(session, user_id) if data.get("share") is True else None)
     session.add(note)
     session.flush()
     return {"saved": True, "id": note.id}
@@ -1102,8 +1108,9 @@ def notes(session: Session, user_id: int, data: dict) -> dict:
     if data.get("game_id"):
         statement = statement.where(PrivateNote.game_id == game_of(data["game_id"]).id)
     rows = session.scalars(statement.order_by(PrivateNote.created_time.desc()).limit(100))
+    counselor = counselor_of(session, user_id)
     return {"notes": [{"id": n.id, "game_id": n.game_id, "kind": n.note_kind, "body": n.body,
-                       "shared": n.shared_with_consultant, "at": _iso(n.created_time)} for n in rows]}
+                       "shared": counselor is not None and n.shared_with_user_id == counselor, "at": _iso(n.created_time)} for n in rows]}
 
 
 @transactional
@@ -1118,7 +1125,11 @@ def note_update(session: Session, user_id: int, data: dict) -> dict:
     if data.get("delete"):
         note.deleted_at, note.body = utcnow(), "-"  # the words themselves do not stay behind
     elif isinstance(data.get("share"), bool):
-        note.shared_with_consultant = data["share"]
+        # One person, not a role: a new counselor sees it only when the student shares it again.
+        counselor = counselor_of(session, user_id) if data["share"] else None
+        if data["share"] and counselor is None:
+            raise GameError("هنوز مشاوری برایت مشخص نیست؛ نوشته‌ات خصوصی می‌ماند.", "no_counselor")
+        note.shared_with_user_id = counselor
     return {"ok": True}
 
 
@@ -1193,4 +1204,4 @@ def approval_request(session: Session, user_id: int, data: dict) -> dict:
         session.add(Approval(user_id=user_id, game_id=game.id, chapter=chapter))
     elif row.revoked_at is not None:
         row.requested_at, row.approved_at, row.approved_by, row.revoked_at = utcnow(), None, None, None
-    return {"requested": True, "has_consultant": _student(session, user_id)["consultant"]}
+    return {"requested": True, "has_consultant": counselor_of(session, user_id) is not None}

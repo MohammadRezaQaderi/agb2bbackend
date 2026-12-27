@@ -128,8 +128,8 @@ CREATE TABLE dbo.game_content_item (
   edited_time DATETIME2(3) NOT NULL CONSTRAINT df_game_content_edited DEFAULT SYSUTCDATETIME(),
   CONSTRAINT uq_game_content_key UNIQUE (bank, item_key),
   CONSTRAINT ck_game_content_chapter CHECK (chapter BETWEEN 1 AND 10),
-  CONSTRAINT ck_game_content_status CHECK (status IN ('draft','approved','retired')),
-  CONSTRAINT ck_game_content_review CHECK (status <> 'approved' OR reviewed_by IS NOT NULL),
+  CONSTRAINT ck_game_content_status CHECK (status IN ('draft','active','retired')),
+  CONSTRAINT ck_game_content_review CHECK (status <> 'active' OR reviewed_by IS NOT NULL),
   CONSTRAINT ck_game_content_json CHECK (ISJSON(payload_json) = 1)
 );
 CREATE INDEX ix_game_content_pick ON dbo.game_content_item (bank, status, chapter);
@@ -181,7 +181,7 @@ CREATE TABLE dbo.game_private_note (
   game_id VARCHAR(8) NOT NULL,
   note_kind VARCHAR(30) NOT NULL,
   body NVARCHAR(2000) NOT NULL,
-  shared_with_consultant BIT NOT NULL CONSTRAINT df_game_note_shared DEFAULT 0,
+  shared_with_user_id INT NULL,
   created_time DATETIME2(3) NOT NULL CONSTRAINT df_game_note_created DEFAULT SYSUTCDATETIME(),
   deleted_at DATETIME2(3) NULL
 );
