@@ -567,8 +567,14 @@ def test_parents_package_follows_the_same_path_as_the_other_packages(env, schedu
     from helper.psy_reports import parents
 
     package = "PSY_PARENTS"
-    granted = dict(q(env["db"], select(NamaEntitlement.package_name, NamaEntitlement.attempts_allowed)
-                     .where(NamaEntitlement.stu_user_id == STU_INS)))
+    granted = dict(
+        q(
+            env["db"],
+            select(NamaEntitlement.package_name, NamaEntitlement.attempts_allowed).where(
+                NamaEntitlement.stu_user_id == STU_INS
+            ),
+        )
+    )
     psy = {name: allowed for name, allowed in granted.items() if name.startswith("PSY_")}
     assert set(psy) == set(nama.psy_packages()) and len(psy) == 15
     assert set(psy.values()) == {4}  # no package has its own rule

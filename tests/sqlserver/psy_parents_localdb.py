@@ -56,9 +56,7 @@ def connect(database, autocommit=False):
 @pytest.fixture(scope="module")
 def conn():
     found = shutil.which("SqlLocalDB.exe")
-    tool = found or str(
-        sorted(Path(r"C:\Program Files\Microsoft SQL Server").glob("*/Tools/Binn/SqlLocalDB.exe"))[-1]
-    )
+    tool = found or str(sorted(Path(r"C:\Program Files\Microsoft SQL Server").glob("*/Tools/Binn/SqlLocalDB.exe"))[-1])
     existing = subprocess.run([tool, "info"], capture_output=True, text=True, check=True).stdout.split()
     assert INSTANCE not in existing, f"{INSTANCE} already exists; not touching it"
     folder = Path(tempfile.gettempdir()) / f"agb2b-psy-parents-{uuid.uuid4().hex}"
@@ -129,7 +127,9 @@ def test_refresh_rows_approval_hashes_and_grants(conn, monkeypatch):
 
     # A real balance in the new package is never accepted silently.
     for user_id in (LOSER, KEEPER):
-        cur.execute("UPDATE capacity_package SET allowed=1,total_allowed=1 WHERE user_id=? AND package_name=?", user_id, NEW)
+        cur.execute(
+            "UPDATE capacity_package SET allowed=1,total_allowed=1 WHERE user_id=? AND package_name=?", user_id, NEW
+        )
         assert policy_view(conn)[0] != reviewed
         conn.rollback()
     assert policy_view(conn)[0] == reviewed
@@ -149,12 +149,16 @@ def test_refresh_rows_approval_hashes_and_grants(conn, monkeypatch):
     assert sorted(granted) == sorted(
         (user_id, name, 1, 1, 0) for user_id in (LOSER, KEEPER, SCHOOL, OCON) for name in rebuild_database.PSY
     )
-    assert rows(conn, "SELECT total_allowed, allowed, used FROM capacity_package WHERE package_name=N'AG'") == [(3, 2, 1)] * 3
+    assert (
+        rows(conn, "SELECT total_allowed, allowed, used FROM capacity_package WHERE package_name=N'AG'")
+        == [(3, 2, 1)] * 3
+    )
     assert rows(conn, "SELECT COUNT(*) FROM capacity_logs WHERE [change]=1") == [(4 * 15,)]
 
 
 def test_existing_student_sync_is_idempotent_and_touches_only_eligible_students(conn):
     cur = conn.cursor()
+    db_creator.create_purchase_schema(conn, cur)
     for migration in nama_migration.NAMA_MIGRATIONS:
         migration.apply(conn, cur, False)
     conn.commit()
@@ -168,7 +172,11 @@ def test_existing_student_sync_is_idempotent_and_touches_only_eligible_students(
     ):  # 505 has no NAMA allocation
         cur.execute(
             "INSERT nama_assignment (stu_user_id, owner_user_id, source, snapshot_json, future_psy_attempts) VALUES (?,?,?,?,?)",
-            student, KEEPER, source, snapshot, future,
+            student,
+            KEEPER,
+            source,
+            snapshot,
+            future,
         )
     cur.execute(
         "INSERT nama_entitlement (assignment_id, stu_user_id, package_name, attempts_allowed, attempts_used, origin) "
@@ -183,7 +191,9 @@ def test_existing_student_sync_is_idempotent_and_touches_only_eligible_students(
     )
     conn.commit()
 
-    entitlements = "SELECT stu_user_id, package_name, attempts_allowed, attempts_used, origin FROM nama_entitlement ORDER BY id"
+    entitlements = (
+        "SELECT stu_user_id, package_name, attempts_allowed, attempts_used, origin FROM nama_entitlement ORDER BY id"
+    )
     ledger = "SELECT * FROM capacity_logs ORDER BY id"
     balances = "SELECT * FROM capacity_package ORDER BY capacity_package_id"
     before, untouched = rows(conn, entitlements), (rows(conn, ledger), rows(conn, balances))
@@ -191,6 +201,7 @@ def test_existing_student_sync_is_idempotent_and_touches_only_eligible_students(
 
     engine = create_engine("mssql+pyodbc://", creator=lambda: connect("AGB2B_COPY"))
     try:
+
         def sync(apply):
             with Session(engine) as session, session.begin():
                 return [(g["stu_id"], g["package"]) for g in nama.sync_future_packages(session, apply=apply)["granted"]]

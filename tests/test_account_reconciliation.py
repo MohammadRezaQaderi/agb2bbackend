@@ -235,15 +235,24 @@ def add_later_package_rows(snapshot, user_ids=(11589,), **counters):
             }
         )
         reference = next(
-            (r for r in snapshot["references"]
-             if r["source_user_id"] == user_id and r["table"] == "dbo.capacity_package"), None
+            (
+                r
+                for r in snapshot["references"]
+                if r["source_user_id"] == user_id and r["table"] == "dbo.capacity_package"
+            ),
+            None,
         )
         if reference:
             reference["count"] += 1
         else:
             snapshot["references"].append(
-                {"source_user_id": user_id, "table": "dbo.capacity_package", "column": "user_id",
-                 "count": 1, "supported": True}
+                {
+                    "source_user_id": user_id,
+                    "table": "dbo.capacity_package",
+                    "column": "user_id",
+                    "count": 1,
+                    "supported": True,
+                }
             )
     return snapshot
 
@@ -1283,15 +1292,17 @@ def test_private_policy_reviewed_with_fourteen_packages_accepts_a_later_zero_pac
     for user_id in (6740, 6739):
         changed = add_later_package_rows(make_snapshot(), accounts)
         next(
-            row for row in changed["capacity_rows"]
+            row
+            for row in changed["capacity_rows"]
             if row["user_id"] == user_id and row["package_name"] == "PSY_PARENTS"
         ).update(allowed=1, total_allowed=1)
         with pytest.raises(ReconciliationError, match="inventory changed"):
             bind(changed)
 
     extra_reference = add_later_package_rows(make_snapshot(), accounts)
-    next(r for r in extra_reference["references"]
-         if r["table"] == "dbo.capacity_package" and r["source_user_id"] == 6740)["count"] += 1
+    next(
+        r for r in extra_reference["references"] if r["table"] == "dbo.capacity_package" and r["source_user_id"] == 6740
+    )["count"] += 1
     with pytest.raises(ReconciliationError, match="references changed"):
         bind(extra_reference)
 
