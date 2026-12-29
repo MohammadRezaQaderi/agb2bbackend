@@ -15,6 +15,7 @@ class DocumentPlan:
     families: tuple[str, ...]     # marker families this template uses
     keep: set[str]                # marker labels whose blocks stay
     exact_labels: tuple[str, ...] = ()  # un-numbered marker labels (e.g. NEO's E-H, COMBO-NONE)
+    wording: dict[str, str] = field(default_factory=dict)  # template sentence -> corrected sentence
     variables: dict[str, str] = field(default_factory=dict)
     fields: dict[str, str] = field(default_factory=dict)
     dotted_fields: dict[str, str] = field(default_factory=dict)
@@ -23,6 +24,7 @@ class DocumentPlan:
 
     def fill(self, template_dir: Path, destination_dir: Path, suffix: str = "") -> Path:
         document = DocxTemplate(template_dir / self.template)
+        document.correct_wording(self.wording)
         document.apply_blocks(self.families, self.keep, self.exact_labels)
         if self.fields:
             document.append_to_labels(self.fields)

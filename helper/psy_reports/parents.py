@@ -60,6 +60,19 @@ CHART_LABELS = {"IPPA": "دلبستگی به والدین", "CBQ": "رفتار �
 INDEX_NAMES = {1: "حمایتگر", 2: "در معرض آسیب", 3: "آسیب‌دیده"}
 
 
+# The supplied student report says the counselor already knows the result or will soon be in touch.
+# Nothing notifies anyone, so the student is told that and asked to share the result.
+TRUTHFUL_WORDING = {
+    "مشاور مدرسه به‌زودی با تو گفت‌وگو می‌کند و در صورت نیاز، با همراهی خانواده‌ات، مراجعه به یک متخصص را پیشنهاد می‌دهد.":
+        "این کارنامه به‌طور خودکار به مشاور مدرسه خبر نمی‌دهد؛ بهتر است خودت نتیجهٔ این بخش را با او در میان "
+        "بگذاری. مشاور در صورت نیاز، با همراهی خانواده‌ات، مراجعه به یک متخصص را پیشنهاد می‌دهد.",
+    "مشاور مدرسه از نتیجهٔ این بخش مطلع است و برای کمک به تو اقدام می‌کند و در صورت نیاز با خانواده‌ات هم برای مراجعه به متخصص هماهنگ می‌کند.":
+        "این کارنامه به‌طور خودکار به مشاور مدرسه خبر نمی‌دهد. لطفاً خودت هرچه زودتر نتیجهٔ این بخش را با مشاور "
+        "مدرسه یا یک بزرگسال مورد اعتماد در میان بگذار. مشاور می‌تواند به تو کمک کند و در صورت نیاز با خانواده‌ات "
+        "هم برای مراجعه به متخصص هماهنگ کند.",
+}
+
+
 @dataclass(frozen=True)
 class ParentScores:
     raw: dict[str, float]
@@ -238,6 +251,7 @@ def _student_report(context: PsyReportContext, scores: ParentScores, patterns: P
         families=("Ippasum", "Cbqsum", "Engsum", "Sdqsum", "Ippaadvice", "Cbqadvice", "Engadvice", "Sdqadvice",
                   "Referadvice", "Relprofile", "Secprofile", *subscales),
         keep=keep,
+        wording=TRUTHFUL_WORDING,
         fields=student_fields(context),
     )
 

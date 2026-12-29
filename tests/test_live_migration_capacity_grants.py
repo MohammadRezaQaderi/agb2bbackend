@@ -3,10 +3,8 @@ from types import SimpleNamespace
 import pytest
 
 from helper.db import rebuild_database
-from helper.db.account_reconciliation import REVIEWED_RETIREMENT_PSY_PACKAGE_NAMES
-from helper.db.live_migration import PSY_PACKAGE_NAMES as PACKAGE_NAMES
 from helper.db.live_migration import migration_grant_psy_capacity_to_ins_ocon
-from quiz_packages.psy import generated_manifest
+from quiz_packages.psy.generated_manifest import PACKAGE_NAMES
 
 
 class DryRunCursor:
@@ -94,8 +92,7 @@ def test_school_grant_dry_run_explicitly_targets_sch_users(capsys):
     assert any("u.[role] IN (?)" in statement and params == ("sch",) for statement, params in cursor.statements)
 
 
-def test_one_time_grants_stay_on_the_reviewed_packages():
-    """A full refresh creates exactly the rows that the rebuild and reconciliation checks expect."""
-    assert set(PACKAGE_NAMES) == set(rebuild_database.PSY) == REVIEWED_RETIREMENT_PSY_PACKAGE_NAMES
-    assert len(PACKAGE_NAMES) == 14
-    assert set(generated_manifest.PACKAGE_NAMES) - set(PACKAGE_NAMES) == {"PSY_PARENTS"}
+def test_refresh_checks_expect_exactly_the_granted_packages():
+    """The rebuild verifier and the migrations must follow the same package list."""
+    assert set(rebuild_database.PSY) == set(PACKAGE_NAMES)
+    assert "PSY_PARENTS" in rebuild_database.PSY and len(rebuild_database.PSY) == 15

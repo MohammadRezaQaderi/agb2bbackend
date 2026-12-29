@@ -6,6 +6,7 @@ import pytest
 
 from helper import report_catalog
 from helper.psy_reports import REPORT_FILES, TEMPLATE_DIR, PsyAttempt, PsyReportContext, PsyStudent, parents
+from helper.psy_reports.docx_engine import DocxTemplate, TemplateError
 from helper.psy_reports.context import subscale_ranges
 from quiz_packages.psy.provider import load_packages
 from quiz_packages.psy.scoring import score_answers
@@ -192,3 +193,32 @@ def test_every_template_fills_without_leftover_markers_or_variables(tmp_path, ca
         assert not re.search(r"\[[A-Z][A-Z0-9_]*\]", "\n".join(texts))
         for family in plan.families:
             assert not any(re.fullmatch(rf"{family}\d+", text) for text in texts), (plan.output, family)
+
+
+@pytest.mark.private_docx
+@pytest.mark.parametrize("referral, share", [(2, .58), (3, 1)])
+def test_student_report_does_not_claim_that_the_counselor_was_informed(tmp_path, referral, share):
+    """No notification exists, so the report asks the student to share the result instead."""
+    plan = parents.build_plans(_context(_answers(share)))[0]
+    assert f"Referadvice{referral}" in plan.keep
+    text = "\n".join(_texts(plan.fill(TEMPLATE_DIR, tmp_path)))
+    for claim in ("مطلع است", "به‌زودی با تو گفت‌وگو می‌کند"):
+        assert claim not in text
+    assert "به‌طور خودکار به مشاور مدرسه خبر نمی‌دهد" in text
+
+
+def test_wording_correction_replaces_the_whole_sentence_and_refuses_a_changed_template(tmp_path):
+    path = tmp_path / "t.docx"
+    body = "<w:p><w:r><w:t>old </w:t></w:r><w:r><w:t>claim</w:t></w:r></w:p><w:p><w:r><w:t>other</w:t></w:r></w:p>"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body>{body}</w:body></w:document>",
+        )
+    template = DocxTemplate(path)
+    template.correct_wording({"old claim": "true sentence"})
+    assert _texts(template.save(tmp_path / "out.docx")) == ["true sentence", "other"]
+    DocxTemplate(tmp_path / "out.docx").correct_wording({"old claim": "true sentence"})  # already corrected
+    with pytest.raises(TemplateError, match="not found"):
+        DocxTemplate(path).correct_wording({"another claim": "true sentence"})

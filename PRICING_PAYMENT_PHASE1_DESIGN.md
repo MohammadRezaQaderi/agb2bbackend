@@ -38,7 +38,7 @@ prices but unavailable and cannot be quoted.
 | نمای وسواس | `PSY_OCD` | Mapped |
 | نمای شخصیت (MBTI) | `PSY_MBTI` | Mapped |
 | نمای هوش‌های چندگانه (گاردنر) | `PSY_GARDNER` | Mapped |
-| نمای رابطه با والدین | `PSY_PARENTS` | Mapped; unavailable until the owner opens the sale |
+| نمای رابطه با والدین | `PSY_PARENTS` | Mapped |
 | نمای راهبردهای مواجهه با تنش | `PSY_COPING_STRATEGIES` | Mapped |
 | نمای آسیب روانی (SCL90) | `PSY_SCL90` | Mapped |
 | نمای نیازهای اساسی (گلسر) | `PSY_NEEDS` | Mapped |
@@ -50,8 +50,8 @@ prices but unavailable and cannot be quoted.
 
 The owner approved «نمای هوش» as the existing `PSY_EQ_IQ` combined EQ and Raven
 product; the existing quizzes and reports remain unchanged. «نمای رابطه با والدین»
-is now `PSY_PARENTS`; it stays catalog-visible with its published prices and
-`available: false`, so it cannot be quoted or bought.
+is now `PSY_PARENTS`, with its published prices, available under the same rules
+as the other assessments.
 
 ## Phase 1 API and safety boundary
 

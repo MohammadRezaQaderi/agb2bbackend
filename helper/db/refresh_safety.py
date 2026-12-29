@@ -139,7 +139,9 @@ def validate_ecosystem_configuration(repository_root):
 def derive_private_account_policy(preview, manifest):
     """Convert one exact, previously approved preview into reusable private decisions."""
     from helper.db.account_reconciliation import (
+        _policy_capacity_collisions,
         approval_policy_fingerprints,
+        policy_reference_hash,
         validate_approval_manifest,
         validate_policy_structure,
     )
@@ -157,7 +159,7 @@ def derive_private_account_policy(preview, manifest):
         "phone_account_identity_approvals": manifest["phone_account_identity_approvals"],
         "profile_decisions": manifest["profile_decisions"],
         "retirement_profile_decisions": manifest["retirement_profile_decisions"],
-        "operational_reference_inventory_sha256": manifest["operational_reference_inventory_sha256"],
+        "operational_reference_inventory_sha256": policy_reference_hash(preview),
         "profile_id_reference_inventory_sha256": manifest["profile_id_reference_inventory_sha256"],
         "approve_ownership_transfers": manifest["approve_ownership_transfers"],
         "approve_capacity_history_preservation": manifest["approve_capacity_history_preservation"],
@@ -173,7 +175,7 @@ def derive_private_account_policy(preview, manifest):
         "setting_decisions": {},
     }
     capacity_decisions = manifest["capacity_decisions"]
-    for collision in preview["capacity_collisions"]:
+    for collision in _policy_capacity_collisions(preview):
         decision = capacity_decisions[collision["decision_key"]]
         policy["capacity_collisions"][collision["decision_key"]] = {
             "source": {

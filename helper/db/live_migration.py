@@ -22,30 +22,10 @@ from typing import TYPE_CHECKING
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from config import DB_CONN_STRING
+from quiz_packages.psy.generated_manifest import PACKAGE_NAMES as PSY_PACKAGE_NAMES
 
 if TYPE_CHECKING:
     import pyodbc
-
-
-# The packages these one-time migrations were reviewed for. Kept apart from the live package
-# list on purpose: a package added later must not hand out free capacity, and the COPY rebuild
-# and account reconciliation verify exactly these rows.
-PSY_PACKAGE_NAMES = (
-    "PSY_ANX",
-    "PSY_DEP",
-    "PSY_INTERNET",
-    "PSY_MBTI",
-    "PSY_MOTIVATION",
-    "PSY_NEEDS",
-    "PSY_SOCIAL",
-    "PSY_NEO",
-    "PSY_COPING_STRATEGIES",
-    "PSY_OCD",
-    "PSY_EQ_IQ",
-    "PSY_GARDNER",
-    "PSY_SCL90",
-    "PSY_STUDY_SKILLS",
-)
 
 
 @dataclass(frozen=True)

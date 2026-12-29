@@ -1,3 +1,4 @@
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -6,6 +7,7 @@ from fastapi.testclient import TestClient
 
 import routers.action_helpers as action_helpers
 import routers.actions as actions
+from helper import assessment_pricing
 from helper.assessment_pricing import (
     ASSESSMENT_PRICES,
     PRICE_CURRENCY,
@@ -58,7 +60,7 @@ def test_all_owner_price_entries_and_totals(item):
             assert item.price_for(quantity) * quantity == expected[quantity] * quantity
 
 
-def test_catalog_exposes_approved_iq_mapping_and_unavailable_parent_prices():
+def test_catalog_exposes_approved_iq_mapping_and_parent_prices():
     catalog = public_price_catalog()
     assert catalog["currency"] == "IRT"
     assert catalog["payment_enabled"] is False
@@ -72,10 +74,10 @@ def test_catalog_exposes_approved_iq_mapping_and_unavailable_parent_prices():
 
     parents = by_name["نمای رابطه با والدین"]
     assert parents["product_id"] == "PSY_PARENTS"
-    assert parents["available"] is False
-    assert parents["availability_status"] == "unavailable"
+    assert parents["available"] is True
+    assert parents["availability_status"] == "available"
     assert parents["unit_prices_toman"] == EXPECTED["نمای رابطه با والدین"]
-    assert parents["mapping_note"] == "فروش این محصول هنوز آغاز نشده است."
+    assert {item["available"] for item in catalog["items"]} == {True}  # no assessment has its own switch
 
 
 def test_catalog_exposes_server_owned_legacy_ag_scl_price_tiers():
@@ -144,7 +146,6 @@ def test_owner_screenshot_example_matches_backend_catalog_and_mixed_quote():
             {"category": "PSY", "product_id": "PSY_ANX", "quantity": 20},
         ],
         [{"category": "PSY", "product_id": None, "assessment_name": "نمای رابطه با والدین", "quantity": 10}],
-        [{"category": "PSY", "product_id": "PSY_PARENTS", "quantity": 10}],
     ],
 )
 def test_purchase_cart_rejects_invalid_duplicate_or_unavailable_lines(items):
@@ -174,13 +175,13 @@ def test_iq_assessment_uses_approved_combined_product_mapping_and_prices(quantit
 
 
 @pytest.mark.parametrize("quantity", PRICE_QUANTITIES)
-def test_parent_assessment_retains_prices_but_is_not_quoteable(quantity):
-    with pytest.raises(ProductUnavailableError):
-        quote_assessment(None, quantity, "نمای رابطه با والدین")
-    with pytest.raises(ProductUnavailableError):
-        quote_assessment("PSY_PARENTS", quantity)
-    with pytest.raises(ProductUnavailableError):
-        calculate_draft_total("نمای رابطه با والدین", quantity)
+def test_parent_assessment_is_quoted_like_the_others(quantity):
+    unit = EXPECTED["نمای رابطه با والدین"][quantity]
+    quote = quote_assessment("PSY_PARENTS", quantity)
+    assert (quote["unit_price_toman"], quote["total_amount_toman"]) == (unit, unit * quantity)
+    assert calculate_draft_total("نمای رابطه با والدین", quantity) == (unit, unit * quantity)
+    cart = quote_purchase_cart([{"category": "PSY", "product_id": "PSY_PARENTS", "quantity": quantity}])
+    assert cart["total_amount_toman"] == unit * quantity
 
 
 def test_quote_is_server_calculated_in_toman_and_never_enables_payment():
@@ -204,8 +205,10 @@ def test_price_catalog_and_quote_actions_are_restricted_to_purchasers(monkeypatc
 
 
 def test_unavailable_quote_returns_controlled_domain_error(monkeypatch):
+    closed = replace(assessment_pricing._PRICES_BY_PRODUCT_ID["PSY_ANX"], available=False)
+    monkeypatch.setitem(assessment_pricing._PRICES_BY_PRODUCT_ID, "PSY_ANX", closed)
     denied = other_gateway.quote_assessment_price(
-        {"assessment_name": "نمای رابطه با والدین", "quantity": 100},
+        {"product_id": "PSY_ANX", "quantity": 100},
         {"user_id": 5, "role": "ins"},
     )
     assert denied["error_code"] == "PRODUCT_UNAVAILABLE"

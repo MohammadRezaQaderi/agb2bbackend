@@ -91,7 +91,11 @@ allowances plus structural-zero PSY packages `22717=PSY_ANX`,
 `22721=PSY_GARDNER`, `22722=PSY_INTERNET`, `22723=PSY_MBTI`,
 `22724=PSY_MOTIVATION`, `22725=PSY_NEEDS`, `22726=PSY_NEO`,
 `22727=PSY_OCD`, `22728=PSY_SCL90`, `22729=PSY_SOCIAL`, and
-`22730=PSY_STUDY_SKILLS`. Every school
+`22730=PSY_STUDY_SKILLS`. Those physical IDs belong to the accepted rehearsal. On
+`AGB2B_COPY` the same rule is applied by name to every registered PSY package
+(15 since `PSY_PARENTS`, so 17 rows). The private approval policy stays valid when a
+package is added: its new zero rows need no decision, while a nonzero balance in one
+still stops the run for review. Every school
 capacity package and its parent requires explicit preview-bound `archive_remove`
 approval. Retirement archives preserve the complete capacity rows; capacity
 audit history remains untouched.
@@ -484,7 +488,8 @@ new production snapshot:
   ownership-transfer counts, final student counts, and protected groups.
 - Capacity repair/reconciliation pins duplicate parent/package groups,
   retirement account 11589, its parent/package IDs 2341/2687/2688/22717–22730,
-  the reviewed 14 PSY package names, balances, and preserve-sum decisions.
+  the reviewed 14 PSY package names (plus a zero row for each package registered
+  later), balances, and preserve-sum decisions.
 - Setting repair pins user 4768, key `(AG, quiz 3)`, survivor/deletion IDs
   1072/1073, and its archived content/dependency evidence. The migration
   markers encode the rehearsal dates and exact ordered checkpoints.
