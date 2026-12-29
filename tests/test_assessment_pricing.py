@@ -71,11 +71,11 @@ def test_catalog_exposes_approved_iq_mapping_and_unavailable_parent_prices():
     assert iq["unit_prices_toman"] == EXPECTED["نمای هوش"]
 
     parents = by_name["نمای رابطه با والدین"]
-    assert parents["product_id"] is None
+    assert parents["product_id"] == "PSY_PARENTS"
     assert parents["available"] is False
     assert parents["availability_status"] == "unavailable"
     assert parents["unit_prices_toman"] == EXPECTED["نمای رابطه با والدین"]
-    assert parents["mapping_note"] == "این محصول هنوز در سامانه موجود نیست."
+    assert parents["mapping_note"] == "فروش این محصول هنوز آغاز نشده است."
 
 
 def test_catalog_exposes_server_owned_legacy_ag_scl_price_tiers():
@@ -144,6 +144,7 @@ def test_owner_screenshot_example_matches_backend_catalog_and_mixed_quote():
             {"category": "PSY", "product_id": "PSY_ANX", "quantity": 20},
         ],
         [{"category": "PSY", "product_id": None, "assessment_name": "نمای رابطه با والدین", "quantity": 10}],
+        [{"category": "PSY", "product_id": "PSY_PARENTS", "quantity": 10}],
     ],
 )
 def test_purchase_cart_rejects_invalid_duplicate_or_unavailable_lines(items):
@@ -176,6 +177,8 @@ def test_iq_assessment_uses_approved_combined_product_mapping_and_prices(quantit
 def test_parent_assessment_retains_prices_but_is_not_quoteable(quantity):
     with pytest.raises(ProductUnavailableError):
         quote_assessment(None, quantity, "نمای رابطه با والدین")
+    with pytest.raises(ProductUnavailableError):
+        quote_assessment("PSY_PARENTS", quantity)
     with pytest.raises(ProductUnavailableError):
         calculate_draft_total("نمای رابطه با والدین", quantity)
 

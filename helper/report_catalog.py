@@ -102,6 +102,8 @@ PSY_REPORT_KINDS = {
     "family": {"title": "راهنمای خانواده {title} (ویژه مشاور)", "download": "راهنمای خانواده {title}", "icon": "advisor", "advisor": True},
     "teacher": {"title": "برگهٔ معلم {title} (ویژه مشاور)", "download": "برگه معلم {title}", "icon": "advisor", "advisor": True},
     "parent": {"title": "کارنامهٔ والدین {title} (ویژه مشاور)", "download": "کارنامه والدین {title}", "icon": "advisor", "advisor": True},
+    "parent_guide": {"title": "راهنمای ارتباطی والدین {title} (ویژه مشاور)", "download": "راهنمای ارتباطی والدین {title}", "icon": "advisor", "advisor": True},
+    "student_guide": {"title": "راهنمای ارتباطی دانش‌آموز {title} (ویژه مشاور)", "download": "راهنمای ارتباطی دانش‌آموز {title}", "icon": "advisor", "advisor": True},
 }
 
 ADVISOR_REPORTS = {
