@@ -40,12 +40,7 @@ ASSESSMENT_PRICES = (
     AssessmentPrice("نمای وسواس", "PSY_OCD", ((10, 250000), (20, 210000), (50, 170000), (100, 140000))),
     AssessmentPrice("نمای شخصیت (MBTI)", "PSY_MBTI", ((10, 230000), (20, 190000), (50, 150000), (100, 120000))),
     AssessmentPrice("نمای هوش‌های چندگانه (گاردنر)", "PSY_GARDNER", ((10, 280000), (20, 240000), (50, 200000), (100, 180000))),
-    AssessmentPrice(
-        "نمای رابطه با والدین", None,
-        ((10, 265000), (20, 225000), (50, 185000), (100, 155000)),
-        mapping_note="این محصول هنوز در سامانه موجود نیست.",
-        available=False,
-    ),
+    AssessmentPrice("نمای رابطه با والدین", "PSY_PARENTS", ((10, 265000), (20, 225000), (50, 185000), (100, 155000))),
     AssessmentPrice("نمای راهبردهای مواجهه با تنش", "PSY_COPING_STRATEGIES", ((10, 250000), (20, 210000), (50, 170000), (100, 140000))),
     AssessmentPrice("نمای آسیب روانی (SCL90)", "PSY_SCL90", ((10, 280000), (20, 240000), (50, 200000), (100, 180000))),
     AssessmentPrice("نمای نیازهای اساسی (گلسر)", "PSY_NEEDS", ((10, 250000), (20, 210000), (50, 170000), (100, 140000))),
@@ -268,8 +263,6 @@ def quote_purchase_cart(items: list[dict], session=None) -> dict:
 
         if category != "PSY":
             raise ValueError("دسته‌بندی محصول معتبر نیست.")
-        if product_id is None and item.get("assessment_name") == "نمای رابطه با والدین":
-            raise ProductUnavailableError("این ارزیابی فعلاً موجود نیست.")
         quote = quote_assessment(product_id, quantity, item.get("assessment_name"))
         line_quotes.append({
             "key": f"PSY:{quote['product_id']}",

@@ -30,6 +30,7 @@ from helper.db.account_reconciliation import (
     approval_template,
     build_preview,
     build_snapshot_bound_manifest,
+    policy_reference_hash,
     sha256,
     validate_account_reconciliation_checkpoint,
     validate_approval_manifest,
@@ -215,10 +216,51 @@ def approved_manifest(plan):
     return manifest
 
 
+def add_later_package_rows(snapshot, user_ids=(11589,), **counters):
+    """PSY_PARENTS joined after the reviewed 14: live_migration.py gives each account a zero row."""
+    for number, user_id in enumerate(user_ids, start=80001):
+        parent = next((r["capacity_id"] for r in snapshot["capacity_rows"] if r["user_id"] == user_id), 80000)
+        snapshot["capacity_rows"].append(
+            {
+                "capacity_package_id": number,
+                "capacity_id": parent,
+                "user_id": user_id,
+                "package_name": "PSY_PARENTS",
+                "allowed": 0,
+                "used": 0,
+                "total_allowed": 0,
+                "created_time": None,
+                "edited_time": None,
+                **counters,
+            }
+        )
+        reference = next(
+            (
+                r
+                for r in snapshot["references"]
+                if r["source_user_id"] == user_id and r["table"] == "dbo.capacity_package"
+            ),
+            None,
+        )
+        if reference:
+            reference["count"] += 1
+        else:
+            snapshot["references"].append(
+                {
+                    "source_user_id": user_id,
+                    "table": "dbo.capacity_package",
+                    "column": "user_id",
+                    "count": 1,
+                    "supported": True,
+                }
+            )
+    return snapshot
+
+
 def private_policy_for(plan, manifest=None):
     policy = copy.deepcopy(manifest or approved_manifest(plan))
     policy["phone_account_identity_approvals"] = plan["phone_account_identity_approvals"]
-    policy["operational_reference_inventory_sha256"] = plan["operational_reference_inventory_sha256"]
+    policy["operational_reference_inventory_sha256"] = policy_reference_hash(plan)
     policy["profile_id_reference_inventory_sha256"] = plan["profile_id_reference_inventory_sha256"]
     policy["capacity_audit_inventory_sha256"] = plan["capacity_audit_inventory_sha256"]
     policy["approve_reviewed_setting_pair"] = True
@@ -548,7 +590,7 @@ def test_final_copy_preview_binds_shifted_capacity_identity_values_and_dynamic_u
     import helper.db.account_reconciliation as account_reconciliation
 
     monkeypatch.setattr(account_reconciliation, "TARGET", "AGB2B_COPY")
-    snapshot = make_snapshot()
+    snapshot = add_later_package_rows(make_snapshot())
     snapshot["users"].append({"user_id": 20000, "phone": "19999999999", "role": "admin", "name": "new-admin"})
     snapshot["capacity_parents"][0]["capacity_id"] = 9011
     shifted_package_ids = {}
@@ -567,14 +609,14 @@ def test_final_copy_preview_binds_shifted_capacity_identity_values_and_dynamic_u
         row["package_name"]: row["capacity_package_id"] for row in plan["retirement_capacity_inventory"]["packages"]
     } == shifted_package_ids
     assert plan["retirement_capacity_inventory_sha256"] == sha256(plan["retirement_capacity_inventory"])
-    assert plan["preview_sha256"] != make_plan()["preview_sha256"]
+    assert plan["preview_sha256"] != make_plan(add_later_package_rows(make_snapshot()))["preview_sha256"]
 
 
 def test_private_policy_generates_fresh_preview_bound_approval_without_generated_capacity_ids(monkeypatch):
     import helper.db.account_reconciliation as account
 
     monkeypatch.setattr(account, "TARGET", "AGB2B_COPY")
-    snapshot = make_snapshot()
+    snapshot = add_later_package_rows(make_snapshot())
     plan = build_preview(snapshot, {11984: "09123456001", 12554: "09123456002"})
     policy = private_policy_for(plan)
     shifted = copy.deepcopy(snapshot)
@@ -594,7 +636,7 @@ def test_private_policy_stops_when_affected_profile_or_capacity_evidence_changes
     import helper.db.account_reconciliation as account
 
     monkeypatch.setattr(account, "TARGET", "AGB2B_COPY")
-    snapshot = make_snapshot()
+    snapshot = add_later_package_rows(make_snapshot())
     plan = build_preview(snapshot, {11984: "09123456001", 12554: "09123456002"})
     policy = private_policy_for(plan)
     changed = copy.deepcopy(snapshot)
@@ -608,7 +650,7 @@ def test_private_policy_preserves_capacity_entitlements_and_stops_on_changed_bal
     import helper.db.account_reconciliation as account
 
     monkeypatch.setattr(account, "TARGET", "AGB2B_COPY")
-    snapshot = make_snapshot()
+    snapshot = add_later_package_rows(make_snapshot())
     snapshot["capacity_rows"].extend(
         [
             {
@@ -655,14 +697,14 @@ def test_final_copy_shifted_capacity_ids_do_not_approve_changed_retirement_balan
     import helper.db.account_reconciliation as account_reconciliation
 
     monkeypatch.setattr(account_reconciliation, "TARGET", "AGB2B_COPY")
-    snapshot = make_snapshot()
+    snapshot = add_later_package_rows(make_snapshot())
     snapshot["capacity_parents"][0]["capacity_id"] = 9011
     for package_id, row in enumerate(snapshot["capacity_rows"], start=51001):
         row["capacity_package_id"] = package_id
         row["capacity_id"] = 9011
         if row["package_name"] == package_name:
             row["allowed"], row["used"], row["total_allowed"] = allowed, used, total_allowed
-    with pytest.raises(ReconciliationError, match="16 package inventory"):
+    with pytest.raises(ReconciliationError, match="17 package inventory"):
         make_plan(snapshot)
 
 
@@ -1227,3 +1269,50 @@ def test_failed_execution_rolls_back_synthetic_state_and_approval_is_preview_bou
     manifest["preview_sha256"] = "0" * 64
     with pytest.raises(ReconciliationError, match="exact current preview"):
         apply_state_transactionally({"users": make_snapshot()["users"]}, plan, manifest)
+
+
+def test_private_policy_reviewed_with_fourteen_packages_accepts_a_later_zero_package(monkeypatch):
+    """The owner's policy file predates PSY_PARENTS; its zero rows must not force a new review."""
+    import helper.db.account_reconciliation as account
+
+    reviewed = build_preview(make_snapshot(), {11984: "09123456001", 12554: "09123456002"})
+    policy = private_policy_for(reviewed)
+    monkeypatch.setattr(account, "TARGET", "AGB2B_COPY")
+
+    def bind(snapshot):
+        plan = build_preview(snapshot, policy["phone_corrections"])
+        return plan, build_snapshot_bound_manifest(plan, policy)
+
+    accounts = (11589, 6740, 6739)
+    plan, bound = bind(add_later_package_rows(make_snapshot(), accounts))
+    validate_approval_manifest(plan, bound)
+    assert bound["capacity_decisions"]["6740->6739:PSY_PARENTS"]["resulting_allowed"] == 0
+    assert "capacity_package:80001" in bound["retirement_capacity_decisions"]
+
+    for user_id in (6740, 6739):
+        changed = add_later_package_rows(make_snapshot(), accounts)
+        next(
+            row
+            for row in changed["capacity_rows"]
+            if row["user_id"] == user_id and row["package_name"] == "PSY_PARENTS"
+        ).update(allowed=1, total_allowed=1)
+        with pytest.raises(ReconciliationError, match="inventory changed"):
+            bind(changed)
+
+    extra_reference = add_later_package_rows(make_snapshot(), accounts)
+    next(
+        r for r in extra_reference["references"] if r["table"] == "dbo.capacity_package" and r["source_user_id"] == 6740
+    )["count"] += 1
+    with pytest.raises(ReconciliationError, match="references changed"):
+        bind(extra_reference)
+
+
+def test_final_copy_school_needs_a_zero_row_for_every_registered_package(monkeypatch):
+    import helper.db.account_reconciliation as account
+
+    monkeypatch.setattr(account, "TARGET", "AGB2B_COPY")
+    with pytest.raises(ReconciliationError, match="17 package inventory"):
+        make_plan(make_snapshot())
+    with pytest.raises(ReconciliationError, match="17 package inventory"):
+        make_plan(add_later_package_rows(make_snapshot(), allowed=1, total_allowed=1))
+    assert len(make_plan(add_later_package_rows(make_snapshot()))["retirement_capacity_inventory"]["packages"]) == 17

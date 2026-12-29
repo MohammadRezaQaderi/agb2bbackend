@@ -39,7 +39,7 @@ class RebuildTests(unittest.TestCase):
         self.assertEqual(after[(10, "PSY_ANX")], (8, 2))
         self.assertEqual(after[(11, "PSY_NEO")], (1, 0))
         self.assertEqual(after[(99, "PSY_ANX")], (0, 0))
-        self.assertEqual(len(after), 31)
+        self.assertEqual(len(after), 3 + 2 * len(runner.PSY))  # AG, SCL, the other account + every package twice
 
     def test_marker_atomic_anchor(self):
         sql = runner.add_marker_before_commit("BEGIN TRANSACTION;\nCOMMIT TRANSACTION;", "test_marker")

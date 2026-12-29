@@ -20,6 +20,7 @@ from helper.psy_reports import (
     needs,
     neo,
     ocd,
+    parents,
     scl90,
     social,
     study,
@@ -45,6 +46,7 @@ BUILDERS: dict[str, Callable[[PsyReportContext], list[DocumentPlan]]] = {
     gardner.PACKAGE: gardner.build_plans,
     scl90.PACKAGE: scl90.build_plans,
     eqiq.PACKAGE: eqiq.build_plans,
+    parents.PACKAGE: parents.build_plans,
 }
 
 # File names served to students and advisors, per package (see helper/report_catalog.py).
@@ -119,6 +121,14 @@ REPORT_FILES: dict[str, dict[str, str]] = {
     eqiq.PACKAGE: {
         "report": "PSY_EQ_IQ_Report.pdf",
         "summary": "PSY_EQ_IQ_Summary.pdf",
+    },
+    parents.PACKAGE: {
+        "report": "PSY_PARENTS_Report.pdf",
+        "summary": "PSY_PARENTS_Summary.pdf",
+        "protocols": "PSY_PARENTS_Protocols.pdf",
+        "family": "PSY_PARENTS_Family.pdf",
+        "parent_guide": "PSY_PARENTS_ParentGuide.pdf",
+        "student_guide": "PSY_PARENTS_StudentGuide.pdf",
     },
 }
 

@@ -25,6 +25,7 @@ PSY_PACKAGE_TITLES = {
     "PSY_GARDNER": "هوش‌های چندگانه گاردنر",
     "PSY_SCL90": "علائم روانی SCL-90",
     "PSY_STUDY_SKILLS": "مهارت‌های مطالعه",
+    "PSY_PARENTS": "رابطه با والدین",
 }
 
 PACKAGE_DISPLAY_NAMES = {
@@ -53,6 +54,7 @@ PSY_PACKAGE_DESCRIPTIONS = {
     "PSY_GARDNER": "شناخت الگوی هوش‌های چندگانه",
     "PSY_SCL90": "غربالگری علائم روان‌شناختی",
     "PSY_STUDY_SKILLS": "ارزیابی عادت‌ها و مهارت‌های مطالعه",
+    "PSY_PARENTS": "بررسی کیفیت رابطه با والدین و اثر آن بر درس",
 }
 
 

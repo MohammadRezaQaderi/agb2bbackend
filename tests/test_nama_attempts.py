@@ -557,3 +557,46 @@ def test_schema_guard_and_staged_ddl(env, monkeypatch):
 
     assert nama_attempts.schema_ready(create_engine("sqlite://")) is False
     assert q(env["db"], select(func.count()).select_from(RedisLog))[0][0] == 0
+
+
+# ----------------------------------------------------------------------------- PSY_PARENTS
+
+
+def test_parents_package_follows_the_same_path_as_the_other_packages(env, scheduler, monkeypatch):
+    """Ordinary allocation, four questionnaires, one completed attempt and six queued reports."""
+    from helper.psy_reports import parents
+
+    package = "PSY_PARENTS"
+    granted = dict(
+        q(
+            env["db"],
+            select(NamaEntitlement.package_name, NamaEntitlement.attempts_allowed).where(
+                NamaEntitlement.stu_user_id == STU_INS
+            ),
+        )
+    )
+    psy = {name: allowed for name, allowed in granted.items() if name.startswith("PSY_")}
+    assert set(psy) == set(nama.psy_packages()) and len(psy) == 15
+    assert set(psy.values()) == {4}  # no package has its own rule
+
+    def render(context, directory):
+        for plan in parents.build_plans(context):
+            (directory / f"{plan.output}.pdf").write_bytes(b"%PDF-")
+
+    monkeypatch.setattr("helper.psy_reports.render_psy_reports", render)
+    permissions(STU_INS, package, start=1, report=1)
+    assert data(start(package=package))["attempt_no"] == 1
+    quizzes = nama_attempts.package_quiz_ids(package)
+    assert len(quizzes) == 4
+    total = 0
+    for quiz_id in quizzes:
+        for question_id in nama_attempts.quiz_question_ids(package, quiz_id):
+            token, _, message = submit(quiz_id, question_id, 1, package=package)
+            assert token is not None, message
+            total += 1
+    assert total == 89
+    drain(scheduler)
+    assert entitlement(env["db"], package) == (4, 1)
+    assert attempts(env["db"], package)[0][1:3] == ("completed", "ready")
+    folder = env["root"] / PHONE / "psy" / package
+    assert {p.name for p in folder.glob("*.pdf")} == set(REPORT_FILES[package].values())

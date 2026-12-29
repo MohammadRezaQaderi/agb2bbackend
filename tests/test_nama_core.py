@@ -733,3 +733,39 @@ def test_nama_schema_is_staged_outside_the_regular_migration_list(monkeypatch):
     monkeypatch.setenv("AG_DB_DATABASE", "AGB2B")
     with pytest.raises(RuntimeError, match="authorised copy"):
         nama_migration.run(dry_run=True)
+
+
+def test_sync_script_adds_a_registered_package_once_per_eligible_student(db, monkeypatch, capsys):
+    """What the operator runs after deploying PSY_PARENTS: list, apply, apply again."""
+    from scripts import nama_sync_packages
+
+    data(charge(3))
+    monkeypatch.setattr(nama, "PSY_PACKAGE_NAMES", tuple(name for name in PSY if name != "PSY_PARENTS"))
+    data(allocate(STU_INS))
+    data(allocate(STU_INS + 1))
+    monkeypatch.undo()
+    monkeypatch.setattr("helper.db.sqlalchemy.engine.get_engine", lambda: db)
+    monkeypatch.setattr("helper.db.sqlalchemy.session.get_engine", lambda: db)
+    monkeypatch.setattr(config, "NAMA_ENABLED", True)
+    data(allocate(STU_INS + 2))  # allocated after the deployment: nothing left to add
+
+    count = select(func.count()).select_from(NamaEntitlement)
+    before = q(db, count)[0][0]
+    ledger = q(db, select(func.count()).select_from(CapacityLog))
+    assert nama_sync_packages.run(apply=False, batch=1) == {"checked": 3, "granted": 2}
+    assert q(db, count)[0][0] == before
+    assert nama_sync_packages.run(apply=True, batch=1) == {"checked": 3, "granted": 2}
+    assert nama_sync_packages.run(apply=True, batch=1) == {"checked": 3, "granted": 0}
+    assert q(db, count)[0][0] == before + 2
+    assert q(db, select(func.count()).select_from(CapacityLog)) == ledger  # no unit is charged
+    added = q(
+        db,
+        select(NamaEntitlement.stu_user_id, NamaEntitlement.attempts_allowed, NamaEntitlement.origin).where(
+            NamaEntitlement.package_name == "PSY_PARENTS"
+        ),
+    )
+    assert sorted(added) == [
+        (STU_INS, 4, "future_sync"),
+        (STU_INS + 1, 4, "future_sync"),
+        (STU_INS + 2, 4, "allocation"),
+    ]

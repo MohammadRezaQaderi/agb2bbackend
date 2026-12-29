@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from helper.db import rebuild_database
 from helper.db.live_migration import migration_grant_psy_capacity_to_ins_ocon
 from quiz_packages.psy.generated_manifest import PACKAGE_NAMES
 
@@ -89,3 +90,9 @@ def test_school_grant_dry_run_explicitly_targets_sch_users(capsys):
     output = capsys.readouterr().out
     assert f"{len(PACKAGE_NAMES)} PSY packages to 3 sch users" in output
     assert any("u.[role] IN (?)" in statement and params == ("sch",) for statement, params in cursor.statements)
+
+
+def test_refresh_checks_expect_exactly_the_granted_packages():
+    """The rebuild verifier and the migrations must follow the same package list."""
+    assert set(rebuild_database.PSY) == set(PACKAGE_NAMES)
+    assert "PSY_PARENTS" in rebuild_database.PSY and len(rebuild_database.PSY) == 15

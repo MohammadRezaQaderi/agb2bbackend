@@ -18,27 +18,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+
+from quiz_packages.psy.generated_manifest import PACKAGE_NAMES  # noqa: E402
+
 DB_DIR = Path(__file__).resolve().parent
 AUTHORIZED_TARGETS = {"AGB2B_REHEARSAL_COPY", "AGB2B_COPY"}
 PROTECTED_TARGET = "AGB2B"
 TARGET = os.environ.get("AG_DB_DATABASE", "AGB2B_REHEARSAL_COPY")
 ROLES = ("ins", "ocon", "sch")
-PSY = (
-    "PSY_ANX",
-    "PSY_COPING_STRATEGIES",
-    "PSY_DEP",
-    "PSY_EQ_IQ",
-    "PSY_GARDNER",
-    "PSY_INTERNET",
-    "PSY_MBTI",
-    "PSY_MOTIVATION",
-    "PSY_NEEDS",
-    "PSY_NEO",
-    "PSY_OCD",
-    "PSY_SCL90",
-    "PSY_SOCIAL",
-    "PSY_STUDY_SKILLS",
-)
+# Every registered package, exactly what live_migration.py creates and grants.
+PSY = tuple(sorted(PACKAGE_NAMES))
 TABLES = ("purchase_order", "purchase_order_item", "payment_attempt", "payment_verification", "capacity_allocation")
 LIVE_MARKERS = (
     "2026_08_10_add_ocon_logo",
@@ -2743,8 +2732,9 @@ def verify(conn, counts, *, require_complete=True, require_capacity_evidence=Non
             cur,
             f"""SELECT COUNT_BIG(*) FROM dbo.users u
         WHERE role IN ('ins','ocon','sch') AND (SELECT COUNT_BIG(*) FROM dbo.capacity_package p
-        WHERE p.user_id=u.user_id AND p.package_name IN ({placeholders}))<>14""",
+        WHERE p.user_id=u.user_id AND p.package_name IN ({placeholders}))<>?""",
             *PSY,
+            len(PSY),
         ),
         "Missing PSY package pairs.",
     )

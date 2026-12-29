@@ -201,6 +201,19 @@ class DocxTemplate:
         if missing:
             raise TemplateError(f"{self.path.name}: dotted fields not found: {sorted(missing)}")
 
+    def correct_wording(self, sentences: Mapping[str, str]) -> None:
+        """Replace whole paragraphs of a supplied template. Fails if the template holds neither
+        the old nor the corrected sentence, so a changed template can't bring the old one back unseen."""
+        for old, new in sentences.items():
+            paragraphs = [p for p in self._paragraphs() if own_text(p).strip() == old]
+            if not paragraphs and not any(own_text(p).strip() == new for p in self._paragraphs()):
+                raise TemplateError(f"{self.path.name}: sentence to correct was not found: {old[:40]}…")
+            for paragraph in paragraphs:
+                nodes = [n for n in paragraph.iter(f"{W}t") if _owner_paragraph(n) is paragraph]
+                nodes[0].text = new
+                for node in nodes[1:]:
+                    node.text = ""
+
     def replace_variables(self, values: Mapping[str, str]) -> None:
         from helper.office.word_helper import _replace_scl_report3_text_tokens
 

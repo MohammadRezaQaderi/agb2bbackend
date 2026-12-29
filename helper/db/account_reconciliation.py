@@ -18,6 +18,9 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+
+from quiz_packages.psy.generated_manifest import PACKAGE_NAMES  # noqa: E402
+
 AUTHORIZED_TARGETS = {"AGB2B_REHEARSAL_COPY", "AGB2B_COPY"}
 PROTECTED_TARGET = "AGB2B"
 TARGET = os.environ.get("AG_DB_DATABASE", "AGB2B_REHEARSAL_COPY")
@@ -462,10 +465,16 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         )
     school_packages = packages_by_user[11589]
     school_package_names = [str(row["package_name"]) for row in school_packages]
-    expected_school_package_names = {"AG", "SCL", *REVIEWED_RETIREMENT_PSY_PACKAGE_NAMES}
+    # The final COPY holds one structural zero row per registered package, created moments earlier
+    # by live_migration.py. The accepted rehearsal keeps its own reviewed physical rows.
+    expected_psy_names = (
+        frozenset(PACKAGE_NAMES) if TARGET == FINAL_COPY_TARGET else REVIEWED_RETIREMENT_PSY_PACKAGE_NAMES
+    )
+    expected_school_package_names = {"AG", "SCL", *expected_psy_names}
+    expected_package_count = len(expected_school_package_names)
     school_capacity_valid = (
-        len(school_packages) == 16
-        and len({int(row["capacity_package_id"]) for row in school_packages}) == 16
+        len(school_packages) == expected_package_count
+        and len({int(row["capacity_package_id"]) for row in school_packages}) == expected_package_count
         and set(school_package_names) == expected_school_package_names
         and all(
             int(row["allowed"]) == 1 and int(row["used"]) == 0 and int(row["total_allowed"]) == 1
@@ -475,13 +484,13 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
         and all(
             int(row["allowed"]) == int(row["used"]) == int(row["total_allowed"]) == 0
             for row in school_packages
-            if str(row["package_name"]) in REVIEWED_RETIREMENT_PSY_PACKAGE_NAMES
+            if str(row["package_name"]) in expected_psy_names
         )
     )
     if TARGET == FINAL_COPY_TARGET:
         require(
             school_capacity_valid,
-            "School 11589 capacity differs from the exact reviewed parent and 16 package inventory.",
+            f"School 11589 capacity differs from the exact reviewed parent and {expected_package_count} package inventory.",
         )
     else:
         require(
@@ -493,7 +502,7 @@ def build_preview(snapshot: dict[str, Any], phone_replacements: dict[int | str, 
                 (2688, "SCL"),
                 *((package_id, package_name) for package_id, package_name in REVIEWED_RETIREMENT_PSY_PACKAGES.items()),
             },
-            "School 11589 capacity differs from the exact reviewed parent and 16 package inventory.",
+            f"School 11589 capacity differs from the exact reviewed parent and {expected_package_count} package inventory.",
         )
     require(
         not any(int(row["user_id"]) in ACCOUNT_RETIREMENTS for row in snapshot.get("capacity_audit_rows", [])),
@@ -908,7 +917,7 @@ def build_snapshot_bound_manifest(plan: dict[str, Any], policy: dict[str, Any]) 
         "Approved profile, capacity-transfer, or setting inventory changed; require explicit review.",
     )
     require(
-        policy.get("operational_reference_inventory_sha256") == plan["operational_reference_inventory_sha256"]
+        policy.get("operational_reference_inventory_sha256") == policy_reference_hash(plan)
         and policy.get("profile_id_reference_inventory_sha256") == plan["profile_id_reference_inventory_sha256"],
         "Account references changed from the approved private policy.",
     )
@@ -948,10 +957,18 @@ def build_snapshot_bound_manifest(plan: dict[str, Any], policy: dict[str, Any]) 
     approved_collisions = policy.get("capacity_collisions")
     require(isinstance(approved_collisions, dict), "Private capacity collision policy is missing.")
     require(
-        set(approved_collisions) == {item["decision_key"] for item in plan["capacity_collisions"]},
+        set(approved_collisions) == {item["decision_key"] for item in _policy_capacity_collisions(plan)},
         "Capacity collision inventory changed; require explicit review.",
     )
     for item in plan["capacity_collisions"]:
+        if item["decision_key"] not in approved_collisions:  # two later-package zero rows
+            template["capacity_decisions"][item["decision_key"]] = {
+                "source_capacity_package_id": item["source"]["capacity_package_id"],
+                "target_capacity_package_id": item["target"]["capacity_package_id"],
+                "preserve_source_entitlement": False,
+                "resulting_allowed": 0,
+            }
+            continue
         decision = approved_collisions[item["decision_key"]]
         source = {key: item["source"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")}
         target = {key: item["target"][key] for key in ("user_id", "package_name", "allowed", "used", "total_allowed")}
@@ -984,6 +1001,48 @@ def build_snapshot_bound_manifest(plan: dict[str, Any], policy: dict[str, Any]) 
     return template
 
 
+def _is_later_package_zero_row(row: dict[str, Any]) -> bool:
+    """A structural zero row of a package registered after the private policy was reviewed.
+
+    live_migration.py has just created it: it carries no entitlement and no usage, so it needs no
+    owner decision. Any other counter makes it an unreviewed balance, which still stops the run.
+    """
+    return (
+        str(row["package_name"]) in frozenset(PACKAGE_NAMES) - REVIEWED_RETIREMENT_PSY_PACKAGE_NAMES
+        and int(row["allowed"]) == int(row["used"]) == int(row["total_allowed"]) == 0
+    )
+
+
+def _policy_capacity_collisions(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collisions the owner decides; two later-package zero rows merge to zero either way."""
+    return [
+        item
+        for item in plan["capacity_collisions"]
+        if not (_is_later_package_zero_row(item["source"]) and _is_later_package_zero_row(item["target"]))
+    ]
+
+
+def policy_reference_hash(plan: dict[str, Any]) -> str:
+    """Reference inventory without later-package zero rows; every other count must match exactly."""
+    later_rows: dict[int, int] = defaultdict(int)
+    for row in plan["capacity_rows"]:
+        if _is_later_package_zero_row(row):
+            later_rows[int(row["user_id"])] += 1
+    references = []
+    for ref in plan["references"]:
+        if (
+            _reference_table_name(ref.get("table")) == "capacity_package"
+            and ref.get("column") == "user_id"
+            and later_rows.get(int(ref["source_user_id"]))
+        ):
+            count = int(ref["count"]) - later_rows[int(ref["source_user_id"])]
+            if count == 0:
+                continue
+            ref = {**ref, "count": count}
+        references.append(ref)
+    return sha256(references)
+
+
 def approval_policy_fingerprints(plan: dict[str, Any]) -> dict[str, str]:
     """Stable business-key fingerprints; generated capacity identities are omitted."""
     profile_rows = []
@@ -997,6 +1056,7 @@ def approval_policy_fingerprints(plan: dict[str, Any]) -> dict[str, str]:
             for key in ("user_id", "package_name", "allowed", "used", "total_allowed")
         }
         for row in plan["capacity_transfer_inventory"]
+        if not _is_later_package_zero_row(row)
     ]
     transfer_rows.sort(key=lambda row: (int(row["user_id"]), str(row["package_name"])))
     selected_settings = [

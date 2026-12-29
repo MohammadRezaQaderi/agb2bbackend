@@ -26,5 +26,8 @@ When source workbooks change, compile them under a new version such as `v2`.
 Do not overwrite an old generated version that may be referenced by existing
 quiz attempts. Restart the API after deploying the generated files and assets.
 
+Exception: `PSY_PARENTS` was added to `v1` by owner decision. The 14 earlier
+packages in `v1` are unchanged, and a test pins their content.
+
 If `--assets-output` is omitted, all referenced assets are still validated but
 are not copied. This is useful in CI and when only text packages changed.

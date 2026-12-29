@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 from helper.quiz.quiz_data_extractor import get_private_quiz_info, get_quiz_info, get_quiz_table_info
 from helper.quiz_engine import quiz_package_registry
 from quiz_packages.psy.generated_manifest import LATEST_VERSION, PACKAGE_NAMES
@@ -19,6 +22,7 @@ EXPECTED_PACKAGES = (
     "PSY_GARDNER",
     "PSY_SCL90",
     "PSY_STUDY_SKILLS",
+    "PSY_PARENTS",
 )
 
 
@@ -34,12 +38,19 @@ def test_generated_psy_packages_are_complete_and_registered():
     assert LATEST_VERSION == "v1"
     assert PACKAGE_NAMES == EXPECTED_PACKAGES
     assert tuple(generated.PACKAGES) == EXPECTED_PACKAGES
-    assert sum(len(package["quizzes"]) for package in generated.PACKAGES.values()) == 43
-    assert sum(len(_questions(package)) for package in generated.PACKAGES.values()) == 1526
+    assert sum(len(package["quizzes"]) for package in generated.PACKAGES.values()) == 47
+    assert sum(len(_questions(package)) for package in generated.PACKAGES.values()) == 1615
 
     registered = quiz_package_registry.package_names()
     for package_name in EXPECTED_PACKAGES:
         assert package_name in registered
+
+
+def test_adding_the_parents_package_left_the_first_fourteen_unchanged():
+    """PSY_PARENTS joined v1 by owner decision; attempts already stored under v1 rely on the rest."""
+    earlier = {name: package for name, package in load_packages().PACKAGES.items() if name != "PSY_PARENTS"}
+    digest = hashlib.sha256(json.dumps(earlier, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    assert digest == "bdf0a0fe14a7027304775bfb18618ea5c50c2f0f41f8f5317ff6268435cc9628"
 
 
 def test_each_psy_package_has_stable_sequential_question_ids():
