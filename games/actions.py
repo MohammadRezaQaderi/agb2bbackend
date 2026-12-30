@@ -156,6 +156,7 @@ STAFF_SELECT = {
 STAFF_UPDATE = {
     "game_approval_set": _counselor("UPDATE", consultant.approval_set),
     "game_assign_set": _counselor("UPDATE", consultant.assign_set),
+    "game_access_set": _counselor("UPDATE", consultant.access_set),
 }
 
 for _actions in (STUDENT_SELECT, STUDENT_INSERT, STUDENT_UPDATE, STAFF_SELECT, STAFF_UPDATE):

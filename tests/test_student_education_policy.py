@@ -211,21 +211,22 @@ def _change_request(**education):
     }
 
 
-def test_change_student_gateway_rejects_education_edits_and_allows_other_edits(monkeypatch):
-    monkeypatch.setattr(management_gateway, "session_scope", lambda: nullcontext(Mock()))
-    monkeypatch.setattr(management_gateway, "get_student_education", lambda session, user_id: ("first", None))
-    handled = Mock(return_value=("token", None, "ok"))
-    monkeypatch.setattr(management_gateway.institute_service, "change_student", handled)
+def test_without_nama_education_stays_fixed_and_other_edits_work(monkeypatch):
+    session = _database()
+    _register(session, "first", None)
+    monkeypatch.setattr("config.NAMA_ENABLED", False)
+    monkeypatch.setattr(management_gateway.institute_service, "session_scope", lambda: nullcontext(session))
     user = {"role": "ins", "user_id": 10}
 
     rejected = management_gateway.change_student(
         _change_request(education_level="second", education_field="mathematics"), user
     )
-    assert "قابل تغییر نیست" in str(rejected) and not handled.called
+    assert "قابل تغییر نیست" in str(rejected)
+    assert get_student_education(session, 30) == ("first", None)
 
-    management_gateway.change_student(_change_request(education_level="first"), user)
-    management_gateway.change_student(_change_request(), user)
-    assert handled.call_count == 2
+    for request in (_change_request(education_level="first"), _change_request()):
+        assert "error" not in management_gateway.change_student(request, user)
+    assert session.get(Student, 30).city == "یزد"
 
 
 @pytest.mark.parametrize(

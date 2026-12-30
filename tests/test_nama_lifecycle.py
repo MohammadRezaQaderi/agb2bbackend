@@ -378,7 +378,7 @@ def test_dashboard_is_role_scoped_and_separates_students_from_attempts(db):  # n
     assert ins["students"]["with_nama"] == 1
     assert ins["students"]["without_nama"] == ins["students"]["active"] - 1
     assert ins["attempts"] == {"completed": 2, "in_progress": 1, "reports_ready": 2, "reports_historical": 0}
-    assert ins["components"]["AG"] == {"entitled": 1, "completed": 1, "in_progress": 0, "not_started": 0}
+    assert ins["components"]["AG"] == {"entitled": 1, "access": 0, "completed": 1, "in_progress": 0, "not_started": 0}
     assert ins["components"]["SCL"]["not_started"] == 1
     assert ins["components"]["PSY"]["entitled"] == 1
     psy_rows = len(nama.psy_packages())
@@ -590,6 +590,6 @@ def test_dashboard_for_an_account_without_students(db):  # noqa: F811
         session.execute(Student.__table__.update().where(Student.consultant_user_id == OCON).values(is_archived=1))
         session.commit()
     view = data(service.get_dashboard({}, actor("ocon", OCON)))
-    assert view["students"] == {"active": 0, "archived": 1, "with_nama": 0, "without_nama": 0}
+    assert view["students"] == {"defined": 1, "active": 0, "archived": 1, "with_nama": 0, "without_nama": 0}
     assert view["activity"] == [] and all(day["completed"] == 0 for day in view["trend"]["days"])
     assert "consultants" not in view and "nama_available" in view

@@ -34,7 +34,7 @@ from helper.response import (
 )
 from helper.service_errors import service_exception_error_logging
 from helper.student_access import update_student_access_and_capacity
-from helper.student_lifecycle import StudentLifecycleError, lock_student_for_profile_edit
+from helper.student_lifecycle import StudentLifecycleError, edit_education, lock_student_for_profile_edit
 from helper.tracking import get_tracking_code
 
 
@@ -226,12 +226,13 @@ def get_consultants(request_data, user_info):
 def change_student(request_data, user_info):
     try:
         with session_scope() as session:
-            lock_student_for_profile_edit(
+            student = lock_student_for_profile_edit(
                 session,
                 request_data["student_id"],
                 role=user_info.get("role"),
                 actor_user_id=user_info["user_id"],
             )
+            edit_education(session, student, request_data)
             update_student_profile_for_owner(
                 session=session,
                 student_user_id=int(request_data["student_id"]),

@@ -2,14 +2,12 @@ import config
 import services.nama_service as nama_service
 from helper.account_passwords import update_user_and_role_password
 from helper.constants import PACKAGES_DATA
+from helper.db.sqlalchemy.filters import PACKAGE_ACCESS_STATES, PACKAGE_PROGRESS_STATES
 from helper.request_validation import validate_request_data_fields
 from helper.psy_catalog import build_psy_catalog
 from helper.service_errors import not_method_access_return
 from helper.student_access import update_student_accesses_and_capacity
 from helper.validators import password_format_check
-from helper.db.sqlalchemy import session_scope
-from helper.db.sqlalchemy.queries.students import get_student_education
-from helper.student_education import EducationValidationError, reject_education_change
 import services.consultant.consultant_service as consultant_service
 import services.institute.institute_service as institute_service
 import services.owner_consultant.owner_consultant_service as owner_consultant_service
@@ -267,6 +265,24 @@ def change_consultant(request_data, user_info):
 ARCHIVE_ROLES = frozenset({"ins", "sch", "ocon"})
 
 
+def _package_filter_error(request_data, column_filters):
+    """Access and progress filters always belong to one chosen package; never ignore them silently."""
+
+    def value(key):
+        return request_data.get(key, column_filters.get(key))
+
+    access, progress = value("package_access"), value("package_progress")
+    if not access and not progress:
+        return None
+    if not config.NAMA_ENABLED:
+        return "فیلتر نما هنوز فعال نشده است."
+    if str(value("package_name") or "").strip().upper() not in PACKAGES_DATA:
+        return "ابتدا یک آزمون را انتخاب کنید."
+    if (access and access not in PACKAGE_ACCESS_STATES) or (progress and progress not in PACKAGE_PROGRESS_STATES):
+        return "فیلتر انتخاب‌شده معتبر نیست."
+    return None
+
+
 def get_students(request_data, user_info):
     method_type = "SELECT"
     column_filters = request_data.get("filters")
@@ -292,6 +308,9 @@ def get_students(request_data, user_info):
         return error_response(method_type, ACCESS_DENIED_MESSAGE)
     if request_data.get("nama_state") and not config.NAMA_ENABLED:
         return error_response(method_type, "فیلتر نما هنوز فعال نشده است.")
+    filter_error = _package_filter_error(request_data, column_filters)
+    if filter_error:
+        return error_response(method_type, filter_error)
 
     result = role_handler(user_info, {
         "ins": lambda: institute_service.get_students(request_data=request_data, user_info=user_info),
@@ -401,18 +420,8 @@ def change_student(request_data, user_info):
     if not is_valid:
         return validation_error
 
-    # Education is fixed at registration: an edit may repeat the stored values or omit them.
-    try:
-        with session_scope() as session:
-            stored = get_student_education(session, int(request_data["student_id"]))
-        if stored is None:
-            return error_response(method_type, "دانش‌آموز یافت نشد.")
-        reject_education_change(*stored, request_data.get("education_level"), request_data.get("education_field"))
-    except EducationValidationError as exc:
-        return error_response(method_type, str(exc))
-    except (TypeError, ValueError):
-        return error_response(method_type, "دانش‌آموز یافت نشد.")
-
+    # Whether cycle and field may change is decided under the student's row lock in each service
+    # (helper.student_lifecycle.edit_education).
     result = role_handler(user_info, {
         "ins": lambda: institute_service.change_student(request_data=request_data, user_info=user_info),
         "sch": lambda: school_service.change_student(request_data=request_data, user_info=user_info),

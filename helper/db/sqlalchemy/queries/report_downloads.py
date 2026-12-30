@@ -156,4 +156,5 @@ def get_report_download_status(
     if queue == 0:
         return {"status": "queued", "user_id": student["user_id"]}
 
-    return {"status": "ready", "user_id": student["user_id"]}
+    # "ready" here means "look for the file"; a failed job matters only when there is no older file.
+    return {"status": "ready", "user_id": student["user_id"], "job_failed": queue == 3}

@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from helper.db.live_migration import (  # noqa: E402
     Migration,
+    column_exists,
     ensure_migration_log_table,
     get_table_schema,
     is_migration_applied,
@@ -94,6 +95,7 @@ TABLES = {
             [attempts_allowed] INT NOT NULL,
             [attempts_used] INT NOT NULL DEFAULT 0,
             [origin] VARCHAR(20) NOT NULL DEFAULT 'allocation',
+            [restart_after_attempt] INT NULL,
             [created_time] DATETIME NULL DEFAULT GETDATE(),
             [edited_time] DATETIME NULL DEFAULT GETDATE(),
             CONSTRAINT [uq_nama_entitlement_student_package] UNIQUE ([stu_user_id], [package_name]),
@@ -331,8 +333,24 @@ ATTEMPT_QUALITY_SEED_SQL = """
       AND NOT EXISTS (SELECT 1 FROM {schema}.[nama_attempt_quality] AS q WHERE q.[attempt_id] = a.[id])
 """
 
+STUDENT_GAMES_ACCESS_SQL = """
+    CREATE TABLE {schema}.[student_games_access] (
+        [stu_user_id] INT NOT NULL PRIMARY KEY,
+        [enabled] BIT NOT NULL DEFAULT 1,
+        [changed_by] INT NOT NULL,
+        [created_time] DATETIME NULL DEFAULT GETDATE(),
+        [edited_time] DATETIME NULL DEFAULT GETDATE(),
+        CONSTRAINT [fk_student_games_access_student] FOREIGN KEY ([stu_user_id]) REFERENCES {schema}.[stu]([user_id])
+    )
+"""
+
 # Staged tables outside the NAMA readiness gate (created by their own migration step).
-EXTRA_TABLES = {"admin_session": ADMIN_SESSION_SQL, "nama_attempt_quality": ATTEMPT_QUALITY_SQL, **PRICING_TABLES}
+EXTRA_TABLES = {
+    "admin_session": ADMIN_SESSION_SQL,
+    "nama_attempt_quality": ATTEMPT_QUALITY_SQL,
+    "student_games_access": STUDENT_GAMES_ACCESS_SQL,
+    **PRICING_TABLES,
+}
 
 
 def migration_admin_session(conn, cursor, dry_run: bool) -> None:
@@ -372,6 +390,37 @@ def migration_nama_attempt_quality(conn, cursor, dry_run: bool) -> None:
     cursor.execute(ATTEMPT_QUALITY_SEED_SQL.format(schema=schema))
     print(f"APPLIED: {cursor.rowcount} existing completed attempts initialised as confirmed_clear")
     conn.commit()
+
+
+def migration_nama_restart_permission(conn, cursor, dry_run: bool) -> None:
+    """Counselor permission for the next attempt after a completed one. NULL: not enabled."""
+    schema_name = get_table_schema(cursor, "nama_entitlement")
+    if column_exists(cursor, schema_name, "nama_entitlement", "restart_after_attempt"):
+        print("SKIP: nama_entitlement.restart_after_attempt already exists")
+        return
+    schema = quote_identifier(schema_name)
+    sql = f"ALTER TABLE {schema}.[nama_entitlement] ADD [restart_after_attempt] INT NULL"
+    if dry_run:
+        print(f"DRY RUN: {sql}")
+        return
+    cursor.execute(sql)
+    conn.commit()
+    print("APPLIED: added nama_entitlement.restart_after_attempt")
+
+
+def migration_student_games_access(conn, cursor, dry_run: bool) -> None:
+    """Per-student games switch. Empty after creation: every active student keeps the games."""
+    if table_exists(cursor, "student_games_access"):
+        print("SKIP: student_games_access already exists")
+        return
+    sql = STUDENT_GAMES_ACCESS_SQL.format(schema=quote_identifier(get_table_schema(cursor, "stu")))
+    if dry_run:
+        print("DRY RUN: create student_games_access")
+        print(sql.strip())
+        return
+    cursor.execute(sql)
+    conn.commit()
+    print("APPLIED: created student_games_access")
 
 
 def migration_nama_default_policies(conn, cursor, dry_run: bool) -> None:
@@ -445,6 +494,8 @@ NAMA_MIGRATIONS: tuple[Migration, ...] = (
     Migration("2027_03_01_create_admin_session", migration_admin_session),
     Migration("2027_03_10_create_nama_pricing", migration_nama_pricing),
     Migration("2027_04_01_create_nama_attempt_quality", migration_nama_attempt_quality),
+    Migration("2027_05_01_add_nama_restart_permission", migration_nama_restart_permission),
+    Migration("2027_05_01_create_student_games_access", migration_student_games_access),
 )
 
 

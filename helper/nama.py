@@ -43,6 +43,8 @@ from helper.db.sqlalchemy.models import (
 )
 
 CAPACITY_ROLES = frozenset({"ins", "sch", "ocon"})
+# Only the student's own counselor opens the next attempt after a completed one.
+COUNSELOR_ROLES = frozenset({"con", "ocon"})
 MANAGER_RELATION = {
     "ins": "owner_user_id",
     "sch": "owner_user_id",
@@ -69,6 +71,11 @@ MESSAGES = {
     "legacy_unreconciled": "این دانش‌آموز دسترسی‌های قدیمی دارد و باید ابتدا توسط پشتیبانی تطبیق داده شود.",
     "not_entitled": "این دانش‌آموز مجوز این آزمون را ندارد.",
     "quota_exhausted": "سهمیه این آزمون برای دانش‌آموز تمام شده است.",
+    "single_completion": "این آزمون فقط یک بار قابل انجام است و قبلاً تکمیل شده است.",
+    "restart_required": "برای شروع نوبت بعدی، مشاور باید آن را فعال کند.",
+    "attempt_open": "دانش‌آموز یک نوبت ناتمام دارد و می‌تواند همان را ادامه دهد.",
+    "restart_not_needed": "دانش‌آموز هنوز نوبتی را تکمیل نکرده است؛ نیازی به فعال‌سازی نوبت بعدی نیست.",
+    "counselor_only": "فعال‌سازی نوبت بعدی فقط با مشاور دانش‌آموز است.",
     "busy": "درخواست هم‌زمان دیگری در حال انجام است؛ لطفاً دوباره تلاش کنید.",
 }
 
@@ -631,7 +638,11 @@ def _sync_access_json(student: Student, package_name: str, flags: Mapping[str, i
 
 
 def set_permissions(session: Session, actor: Actor, stu_user_id: Any, updates: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Toggle start/report flags inside the student's entitlement. Never touches inventory."""
+    """Toggle start/report flags inside the student's entitlement. Never touches inventory.
+
+    ``restart`` is a separate, counselor-only permission: it opens exactly one next attempt after a
+    completed one. Turning ``start`` off and on never does that.
+    """
     student = authorize_manager(session, actor, stu_user_id)
     updates = list(updates or [])
     if not updates:
@@ -647,11 +658,51 @@ def set_permissions(session: Session, actor: Actor, stu_user_id: Any, updates: I
             raise NamaError("not_entitled", {"package": package_name})
         start = None if item.get("start") is None else int(_flag(item["start"]))
         report = None if item.get("report") is None else int(_flag(item["report"]))
-        if start is None and report is None:
-            raise NamaError("invalid", "start or report is required")
-        planned.append((package_name, start, report))
-    result = {name: _set_flags(session, student, name, start=start, report=report) for name, start, report in planned}
+        restart = None if item.get("restart") is None else int(_flag(item["restart"]))
+        if start is None and report is None and restart is None:
+            raise NamaError("invalid", "start, report or restart is required")
+        if restart is not None and actor.role not in COUNSELOR_ROLES:
+            raise NamaError("counselor_only", {"package": package_name})
+        planned.append((package_name, start, report, restart))
+    result = {}
+    for name, start, report, restart in planned:
+        if restart is not None:
+            _set_restart(session, actor, student, name, enable=bool(restart))
+            if restart and start is None:
+                start = 1  # an enabled next attempt must also be startable
+        result[name] = _set_flags(session, student, name, start=start, report=report)
     return {"stu_id": student.user_id, "packages": result}
+
+
+def _set_restart(session: Session, actor: Actor, student: Student, package_name: str, *, enable: bool) -> None:
+    from helper import nama_attempts
+    from helper.student_lifecycle import audit
+
+    # The same row lock as starting an attempt, so enabling and starting run one after the other.
+    entitlement = nama_attempts._locked_entitlement(session, student.user_id, package_name)
+    nama_attempts.adopt_legacy_attempt(session, entitlement)
+    attempts = nama_attempts.attempts_of(session, student.user_id, package_name)
+    done = nama_attempts.last_completed_no(attempts)
+    if enable:
+        state = nama_attempts.start_state(entitlement, attempts)
+        if state == "in_progress":
+            raise NamaError("attempt_open", {"package": package_name})
+        if state in ("single_completion", "quota_exhausted"):
+            raise NamaError(state, {"package": package_name})
+        if done is None:
+            raise NamaError("restart_not_needed", {"package": package_name})
+    value = done if enable else None
+    if entitlement.restart_after_attempt == value:
+        return
+    entitlement.restart_after_attempt = value
+    audit(
+        session,
+        actor_user_id=actor.actor_id,
+        action="nama_next_attempt",
+        stu_user_id=student.user_id,
+        detail={"package": package_name, "enabled": enable, "after_attempt": done},
+    )
+    session.flush()
 
 
 def _entitlements(session: Session, stu_user_id: int) -> dict[str, NamaEntitlement]:
@@ -691,10 +742,16 @@ def student_view(session: Session, stu_user_id: int) -> dict[str, Any]:
             select(StudentPackageAccess).where(StudentPackageAccess.stu_user_id == stu_user_id)
         ).scalars()
     }
+    from helper import nama_attempts
+
+    attempts: dict[str, list] = {}
+    for attempt in nama_attempts.attempts_of(session, stu_user_id):
+        attempts.setdefault(attempt.package_name, []).append(attempt)
     packages = []
     for name, row in sorted(_entitlements(session, stu_user_id).items()):
         flag = flags.get(name, {"start": 0, "report": 0})
-        remaining = max(row.attempts_allowed - row.attempts_used, 0)
+        state = nama_attempts.start_state(row, attempts.get(name, []))
+        remaining = nama_attempts.usable_attempts(row)
         packages.append(
             {
                 "package": name,
@@ -703,7 +760,8 @@ def student_view(session: Session, stu_user_id: int) -> dict[str, Any]:
                 "attempts_remaining": remaining,
                 "start": flag["start"],
                 "report": flag["report"],
-                "can_start": int(flag["start"] == 1 and remaining > 0),
+                "start_state": state,
+                "can_start": int(flag["start"] == 1 and state == "available"),
             }
         )
     return {

@@ -209,6 +209,25 @@ def assign_set(session: Session, user_info: dict, data: dict) -> dict:
 
 
 @transactional
+def access_set(session: Session, user_info: dict, data: dict) -> dict:
+    """Open or close the games for one student. Progress, coins and notes are never touched."""
+    from helper.db.sqlalchemy.models import StudentGamesAccess
+
+    student = _student(session, user_info, data.get("student_id"))
+    enabled = data.get("enabled")
+    if not isinstance(enabled, bool):
+        raise GameError("روشن یا خاموش بودن بازی‌ها مشخص نیست.", "bad_request")
+    row = session.get(StudentGamesAccess, student.user_id)
+    if row is None:
+        # Two first clicks at once: the primary key lets one win and @transactional repeats the other.
+        row = StudentGamesAccess(stu_user_id=student.user_id)
+        session.add(row)
+    row.enabled, row.changed_by = enabled, int(user_info["user_id"])
+    session.flush()
+    return {"student_id": student.user_id, "enabled": enabled}
+
+
+@transactional
 def group_report(session: Session, user_info: dict, data: dict) -> dict:
     from helper.db.sqlalchemy.models import Student
 

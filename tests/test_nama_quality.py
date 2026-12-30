@@ -40,6 +40,7 @@ from tests.test_nama_attempts import (  # noqa: F401  (fixtures)
     run_attempt,
     scheduler,
     start,
+    start_next,
     student,
     submit,
 )
@@ -423,7 +424,7 @@ def _manager_catalog(stu=STU_INS, who=("con", CON), package=PKG):
 def test_report_workflow_evaluates_each_attempt_and_only_managers_see_it(env, scheduler):
     run_attempt(1)  # one option everywhere, answered instantly
     drain(scheduler)
-    second = data(start())
+    second = start_next()
     _answer_varied(second["attempt_id"])
     _space_answers(f"{PKG}@2", 40)
     drain(scheduler)
@@ -526,7 +527,7 @@ def test_migration_seed_sql_matches_the_session_seed(env):
 
 def test_quality_schema_is_a_staged_additive_step():
     names = [migration.name for migration in nama_migration.NAMA_MIGRATIONS]
-    assert names[-1] == "2027_04_01_create_nama_attempt_quality"
+    assert "2027_04_01_create_nama_attempt_quality" in names
     ddl = nama_migration.ATTEMPT_QUALITY_SQL
     for constraint in (
         "uq_nama_attempt_quality_attempt",

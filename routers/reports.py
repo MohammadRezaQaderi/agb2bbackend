@@ -2,7 +2,7 @@ import os
 import re
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 import config
 import helper.auth_context as auth_context
@@ -12,6 +12,7 @@ from helper.api_responses import api_error
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.report_downloads import get_report_download_status, get_student_user_id_by_phone
 from helper.quiz.quiz_data_extractor import get_package_quiz_counts
+from helper.report_catalog import REPORT_STATUS_MESSAGES
 from helper.report_output import open_report_file, phone_directory
 from helper.service_errors import exception_error_logging
 from services.other.other_gateway import check_student_access
@@ -118,6 +119,7 @@ async def _get_report_pdf(
 
         status = report_status["status"]
         storage_kind = kind
+        job_failed = bool(report_status.get("job_failed"))
         if attempt_aware and config.NAMA_ENABLED and status not in ("student_not_found", "access_denied"):
             # The attempt is resolved on the server from the authorised student; the client's
             # number only selects among that student's own completed attempts.
@@ -131,6 +133,7 @@ async def _get_report_pdf(
                     if attempt is not None:
                         storage_kind = attempt.storage_kind
                         status = _ATTEMPT_STATUS.get(attempt.report_status, "ready")
+                        job_failed = attempt.report_status == "failed"
             except nama.NamaError:
                 return _report_error(404, "نوبت آزمون موردنظر یافت نشد.")
         if status == "student_not_found":
@@ -154,11 +157,45 @@ async def _get_report_pdf(
         opened = open_report_file(phone, storage_kind, report_filename)
         if opened is not None:
             return _pdf_response(opened[0], report_filename)
+        if job_failed:
+            return _report_error(325, REPORT_STATUS_MESSAGES["failed"])
         if os.path.isdir(folder_check):
             return _report_error(322, "کارنامه‌ها درحال آماده سازی می‌باشد.")
         return _report_error(404, "File not found")
     except Exception as e:
         await exception_error_logging(log_endpoint, log_func_name, str(e), "GET")
+        return _report_error(404, "File not found")
+
+
+_ZIP_REFUSALS = {"access_denied": 403, "quiz_incomplete": 321, "preparing": 322, "generating": 323, "queued": 324, "failed": 325}
+
+
+@router.post("/ag_api/get_reports_zip/{phone}/{product}")
+async def get_reports_zip(request: Request, phone: str, product: str):
+    """Every available report of one student's قطب‌نما, خودنما or one راه‌نما package. Managers only."""
+    from starlette.concurrency import run_in_threadpool
+
+    from services.report_archive_service import build_archive
+
+    try:
+        credentials = await _credentials(request)
+        authenticated, _, user_info = await auth_context.authorizer(
+            request_data={"token": credentials.get("token"), "user_id": credentials.get("user_id")}
+        )
+        if not authenticated:
+            return _report_error(401, "نشست شما به پایان رسیده لطفا یکبار خروج کرده و سپس ورود شوید.")
+        if not PHONE_PATTERN.fullmatch(phone) or not _may_download(user_info, phone, student_api=False):
+            return _report_error(403, "شما دسترسی لازم برای دریافت این کارنامه را ندارید.")
+        result = await run_in_threadpool(build_archive, phone, product, credentials.get("attempt_no"))
+        if result.content is None:
+            return _report_error(_ZIP_REFUSALS.get(result.reason, 404), result.message)
+        return Response(
+            content=result.content,
+            media_type="application/zip",
+            headers={**PRIVATE_HEADERS, "Content-Disposition": 'attachment; filename="reports.zip"'},
+        )
+    except Exception as e:
+        await exception_error_logging("ag_api/get_reports_zip", "get_reports_zip", str(e), "GET")
         return _report_error(404, "File not found")
 
 

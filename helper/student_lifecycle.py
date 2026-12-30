@@ -96,11 +96,58 @@ def lock_student_for_profile_edit(
     session: Session, stu_user_id: Any, *, role: str | None, actor_user_id: Any
 ) -> Student:
     """The only entry point for changing a student's identity fields (name, sex, city, birth date,
-    consultant). Rejects edits once a NAMA assignment exists."""
+    consultant, education). Rejects edits once a NAMA assignment exists."""
     student = lock_student(session, stu_user_id, role=role, actor_user_id=actor_user_id)
     if has_nama_assignment(session, student.user_id):
         raise StudentLifecycleError("nama_locked")
     return student
+
+
+class EducationEditError(StudentLifecycleError):
+    """An education edit that is not allowed or not valid; carries the message for the form."""
+
+    def __init__(self, message: str):
+        super().__init__("education")
+        self._message = message
+
+    @property
+    def message(self) -> str:
+        return self._message
+
+
+def edit_education(session: Session, student: Student, requested: dict[str, Any]) -> None:
+    """Change cycle and field of a student without NAMA; the caller holds the profile-edit lock.
+
+    Allocation takes the same lock, so education can never change after NAMA was issued. Students
+    with access or answers from before NAMA keep their education: their reports depend on it.
+    """
+    import config
+    from helper import nama
+    from helper.student_education import (
+        EducationValidationError,
+        canonical_education_field,
+        reject_education_change,
+        validate_registration_education,
+    )
+
+    level = requested.get("education_level") or None
+    field = requested.get("education_field") or None
+    if level is None and field is None:
+        return
+    stored = (student.education_level, student.education_field)
+    try:
+        if not config.NAMA_ENABLED or nama.has_legacy_entitlement(session, student.user_id):
+            reject_education_change(*stored, level, field)
+            return
+        level = level or stored[0]
+        if field is None and level == stored[0]:
+            field = stored[1]
+        new_level, new_field = validate_registration_education(level, field)
+    except EducationValidationError as exc:
+        raise EducationEditError(str(exc)) from None
+    if (new_level, canonical_education_field(new_field)) != (stored[0], canonical_education_field(stored[1])):
+        student.education_level, student.education_field = new_level, new_field
+        session.flush()
 
 
 def assert_student_deletable(session: Session, stu_user_id: int) -> None:

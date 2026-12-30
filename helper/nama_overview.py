@@ -49,10 +49,13 @@ def _empty_package(name: str, allowed: int, used: int) -> dict[str, Any]:
         "start": 0,
         "report": 0,
         "report_status": None,
+        "start_state": "available",
     }
 
 
-def list_summaries(session: Session, user_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+def list_summaries(
+    session: Session, user_ids: Iterable[int], package: str | None = None
+) -> dict[int, dict[str, Any]]:
     """``{stu_user_id: summary}`` for one page of students (5 queries regardless of page size).
 
     summary = {
@@ -61,6 +64,9 @@ def list_summaries(session: Session, user_ids: Iterable[int]) -> dict[int, dict[
       "psy": {"packages": n, "allowed": n, "used": n, "remaining": n,
               "completed": n, "in_progress": n, "start_enabled": n, "report_enabled": n}
     }
+    With ``package`` (a راه‌نما package) the summary also has "selected": the same details as a
+    core package, or None when it is not in the student's NAMA.
+
     A package missing from ``packages`` (or ``psy.packages == 0``) is not part of the
     student's NAMA; it is "unavailable", never "incomplete".
     """
@@ -75,16 +81,21 @@ def list_summaries(session: Session, user_ids: Iterable[int]) -> dict[int, dict[
     ):
         summaries[stu_id].update(assigned=True, source=source)
 
+    selected = str(package or "").strip().upper()
+    detailed = (*CORE, selected) if selected and selected not in CORE else CORE
     packages: dict[int, dict[str, dict[str, Any]]] = defaultdict(dict)
-    for stu_id, name, allowed, used in session.execute(
+    restarts: dict[tuple[int, str], int | None] = {}
+    for stu_id, name, allowed, used, restart in session.execute(
         select(
             NamaEntitlement.stu_user_id,
             NamaEntitlement.package_name,
             NamaEntitlement.attempts_allowed,
             NamaEntitlement.attempts_used,
+            NamaEntitlement.restart_after_attempt,
         ).where(NamaEntitlement.stu_user_id.in_(ids), NamaEntitlement.attempts_allowed > 0)
     ):
         packages[stu_id][name] = _empty_package(name, int(allowed or 0), int(used or 0))
+        restarts[stu_id, name] = restart
 
     for stu_id, name, start, report in session.execute(
         select(
@@ -113,7 +124,7 @@ def list_summaries(session: Session, user_ids: Iterable[int]) -> dict[int, dict[
         if entry is not None and state in ("completed", "in_progress"):
             entry[state] = int(count)
 
-    # Report status of each core package's latest completed attempt (AG/SCL have one attempt).
+    # Report status of each detailed package's latest completed attempt (AG/SCL have one attempt).
     latest = (
         select(
             NamaPackageAttempt.stu_user_id,
@@ -122,14 +133,19 @@ def list_summaries(session: Session, user_ids: Iterable[int]) -> dict[int, dict[
         )
         .where(
             NamaPackageAttempt.stu_user_id.in_(ids),
-            NamaPackageAttempt.package_name.in_(CORE),
+            NamaPackageAttempt.package_name.in_(detailed),
             NamaPackageAttempt.state == "completed",
         )
         .group_by(NamaPackageAttempt.stu_user_id, NamaPackageAttempt.package_name)
         .subquery()
     )
-    for stu_id, name, status in session.execute(
-        select(NamaPackageAttempt.stu_user_id, NamaPackageAttempt.package_name, NamaPackageAttempt.report_status).join(
+    for stu_id, name, status, attempt_no in session.execute(
+        select(
+            NamaPackageAttempt.stu_user_id,
+            NamaPackageAttempt.package_name,
+            NamaPackageAttempt.report_status,
+            NamaPackageAttempt.attempt_no,
+        ).join(
             latest,
             and_(
                 latest.c.stu_user_id == NamaPackageAttempt.stu_user_id,
@@ -141,11 +157,23 @@ def list_summaries(session: Session, user_ids: Iterable[int]) -> dict[int, dict[
         entry = packages.get(stu_id, {}).get(name)
         if entry is not None:
             entry["report_status"] = status
+            entry["start_state"] = _state_after(entry, restarts[stu_id, name] == attempt_no)
 
+    for owned in packages.values():
+        for name in detailed:
+            entry = owned.get(name)
+            if entry is None:
+                continue
+            if entry["in_progress"]:
+                entry["start_state"] = "in_progress"
+            elif not entry["completed"] and not entry["remaining"]:
+                entry["start_state"] = "quota_exhausted"
     for stu_id, summary in summaries.items():
         owned = packages.get(stu_id, {})
         summary["packages"] = {name: owned[name] for name in CORE if name in owned}
         psy = [entry for name, entry in owned.items() if name not in CORE]
+        if len(detailed) > len(CORE):
+            summary["selected"] = owned.get(selected)
         summary["psy"] = {
             "packages": len(psy),
             "allowed": sum(entry["allowed"] for entry in psy),
@@ -159,8 +187,21 @@ def list_summaries(session: Session, user_ids: Iterable[int]) -> dict[int, dict[
     return summaries
 
 
-def attach_summaries(session: Session, students: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    summaries = list_summaries(session, [row.get("user_id") for row in students])
+def _state_after(entry: dict[str, Any], restart_enabled: bool) -> str:
+    """``nama_attempts.start_state`` of a package with a completed and no unfinished attempt."""
+    from helper.nama_attempts import SINGLE_COMPLETION
+
+    if entry["package"] in SINGLE_COMPLETION:
+        return "single_completion"
+    if not entry["remaining"]:
+        return "quota_exhausted"
+    return "available" if restart_enabled else "restart_required"
+
+
+def attach_summaries(
+    session: Session, students: list[dict[str, Any]], package: str | None = None
+) -> list[dict[str, Any]]:
+    summaries = list_summaries(session, [row.get("user_id") for row in students], package)
     for row in students:
         row["nama"] = summaries.get(int(row["user_id"])) if row.get("user_id") is not None else None
     return students
@@ -194,7 +235,9 @@ def _account_name(session: Session, role: str, user_id: int) -> str | None:
     return " ".join(part for part in (row or ()) if part) or None
 
 
-def dashboard(session: Session, *, role: str, user_id: int, range_days: Any = 30) -> dict[str, Any]:
+def dashboard(
+    session: Session, *, role: str, user_id: int, range_days: Any = 30, include_trend: bool = True
+) -> dict[str, Any]:
     """Role-scoped overview. Student counts and attempt counts are reported separately; only
     active (non-archived) students are counted; packages a student is not entitled to are
     never counted as incomplete. Every query is a grouped or bounded query over the caller's
@@ -243,6 +286,23 @@ def dashboard(session: Session, *, role: str, user_id: int, range_days: Any = 30
         .where(active, NamaEntitlement.attempts_allowed > 0, NamaEntitlement.package_name.notin_(CORE))
     ).scalar_one()
 
+    # Students whose start permission is on now ("has access"), inside their NAMA only.
+    access_join = and_(
+        StudentPackageAccess.stu_user_id == NamaEntitlement.stu_user_id,
+        StudentPackageAccess.package_name == NamaEntitlement.package_name,
+        StudentPackageAccess.permission == 1,
+    )
+    with_access = (
+        select(func.count(func.distinct(NamaEntitlement.stu_user_id)))
+        .join(Student, Student.user_id == NamaEntitlement.stu_user_id)
+        .join(StudentPackageAccess, access_join)
+        .where(active, NamaEntitlement.attempts_allowed > 0)
+    )
+    access = {
+        **{key: with_access.where(NamaEntitlement.package_name == key) for key in CORE},
+        "PSY": with_access.where(NamaEntitlement.package_name.notin_(CORE)),
+    }
+
     components = {
         "AG": {"entitled": 0, "completed": 0, "in_progress": 0},
         "SCL": {"entitled": 0, "completed": 0, "in_progress": 0},
@@ -268,6 +328,8 @@ def dashboard(session: Session, *, role: str, user_id: int, range_days: Any = 30
         elif state == "in_progress":
             in_progress += count
             components[key]["in_progress"] += count
+    for key, part in components.items():
+        part["access"] = int(session.execute(access[key]).scalar_one() or 0)
     for key in CORE:
         # One attempt each: entitled students who have not started yet.
         part = components[key]
@@ -312,6 +374,7 @@ def dashboard(session: Session, *, role: str, user_id: int, range_days: Any = 30
     result: dict[str, Any] = {
         "account_name": _account_name(session, role, user_id),
         "students": {
+            "defined": int(students_active or 0) + int(students_archived or 0),
             "active": int(students_active or 0),
             "archived": int(students_archived or 0),
             "with_nama": int(with_nama or 0),
@@ -324,9 +387,10 @@ def dashboard(session: Session, *, role: str, user_id: int, range_days: Any = 30
             "reports_historical": int(historical_reports or 0),
         },
         "components": components,
-        "trend": _trend(session, active, range_days),
         "activity": _activity(session, active),
     }
+    if include_trend:
+        result["trend"] = _trend(session, active, range_days)
     if role in ("ins", "sch"):
         result["consultants"] = int(
             session.execute(

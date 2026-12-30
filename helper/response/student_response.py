@@ -46,6 +46,7 @@ def build_student_list_response(
                 "archived_by": stu.get("archived_by"),
                 "access": access_data,
                 **({"nama": stu["nama"]} if "nama" in stu else {}),
+                **({"games_enabled": stu["games_enabled"]} if "games_enabled" in stu else {}),
             }
         )
     return responses

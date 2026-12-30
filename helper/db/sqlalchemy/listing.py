@@ -61,26 +61,34 @@ def fetch_students_for_request(
         "sort_direction": request_data.get("sort_direction"),
     }
     if not is_paginated_request(request_data):
-        return _with_nama(session, attach_normalized_student_access(session, list_students(**query_options))), None
+        return _with_nama(session, attach_normalized_student_access(session, list_students(**query_options)), request_data), None
 
     page = paginate_students(
         **query_options,
         page=request_data.get("page"),
         page_size=request_data.get("page_size"),
     )
-    return _with_nama(session, attach_normalized_student_access(session, page.items)), page
+    return _with_nama(session, attach_normalized_student_access(session, page.items), request_data), page
 
 
-def _with_nama(session: Session, students: list[dict]) -> list[dict]:
+def _with_nama(session: Session, students: list[dict], request_data: dict) -> list[dict]:
     """Under NAMA every list row carries a compact assignment/entitlement summary, batch
-    loaded for the whole page (no per-row queries). Legacy mode returns rows unchanged."""
+    loaded for the whole page (no per-row queries). Legacy mode returns rows unchanged.
+    ``summary_package`` adds the same details for one chosen راه‌نما package."""
     import config
 
     if not config.NAMA_ENABLED:
         return students
     from helper import nama_overview
 
-    return nama_overview.attach_summaries(session, students)
+    nama_overview.attach_summaries(session, students, package=request_data.get("summary_package"))
+    if config.GAMES_ENABLED:
+        from games.access import games_switches
+
+        switches = games_switches(session, [row["user_id"] for row in students if row.get("user_id") is not None])
+        for row in students:
+            row["games_enabled"] = switches.get(row.get("user_id"), True)
+    return students
 
 
 def fetch_consultants_for_request(
