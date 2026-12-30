@@ -276,9 +276,10 @@ def start_state(entitlement: NamaEntitlement, attempts: list[NamaPackageAttempt]
 
 def usable_attempts(entitlement: NamaEntitlement) -> int:
     """Attempts that can still be started one day. The stored quota is not changed."""
-    if entitlement.package_name in SINGLE_COMPLETION and entitlement.attempts_used > 0:
-        return 0
-    return max(entitlement.attempts_allowed - entitlement.attempts_used, 0)
+    allowed = entitlement.attempts_allowed
+    if entitlement.package_name in SINGLE_COMPLETION:
+        allowed = min(allowed, 1)
+    return max(allowed - entitlement.attempts_used, 0)
 
 
 # --------------------------------------------------------------------------- legacy adoption

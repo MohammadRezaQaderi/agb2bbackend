@@ -105,6 +105,7 @@ def test_the_five_single_packages_are_real_packages():
 @pytest.mark.parametrize("package", SINGLE)
 def test_a_single_package_is_completed_once_and_nobody_can_reopen_it(env, package):  # noqa: F811
     permissions(STU_INS, package, start=1)
+    assert managed(package)["attempts_remaining"] == 1
     first = data(start(package=package))
     assert data(start(package=package))["attempt_id"] == first["attempt_id"]  # unfinished: continue
     finish_open(package)
