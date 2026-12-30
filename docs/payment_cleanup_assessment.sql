@@ -40,7 +40,7 @@ SELECT state, COUNT(*) AS orders, SUM(allocated) AS with_allocated_capacity, SUM
 FROM (
     SELECT o.state,
            CASE WHEN EXISTS (SELECT 1 FROM dbo.capacity_allocation a WHERE a.order_id = o.order_id) THEN 1 ELSE 0 END AS allocated,
-           CASE WHEN EXISTS (SELECT 1 FROM dbo.payment_verification v WHERE v.order_id = o.order_id AND v.outcome = 'succeeded') THEN 1 ELSE 0 END AS confirmed
+           CASE WHEN EXISTS (SELECT 1 FROM dbo.payment_verification v WHERE v.order_id = o.order_id AND v.outcome = 'succeeded' AND v.verified = 1) THEN 1 ELSE 0 END AS confirmed
     FROM dbo.purchase_order o
 ) orders_with_flags GROUP BY state ORDER BY state;
 GO

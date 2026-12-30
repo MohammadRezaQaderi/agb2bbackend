@@ -1,13 +1,23 @@
 """List Bank Mellat payments that did not finish, and complete those the bank has confirmed.
 
 Listing is the default and changes nothing. ``--resume`` continues one order from the last step
-recorded for it; it may ask the bank to settle, and adds the purchased capacity when that succeeds.
-It cannot complete a payment the bank never confirmed to this application.
+recorded for it; it may ask the bank to confirm or settle, and adds the purchased capacity when that
+succeeds. Only the bank's "0" counts.
+
+When the bank's answer stays unclear, look the payment up in the merchant panel by its bank order id
+and record what the panel shows. Without ``--apply`` nothing is changed.
+
+  --settled   paid and settled: the capacity is added, without asking the bank again
+  --verified  paid and verified, not settled: the bank is asked to settle, then the capacity is added
+  --not-paid  absent, failed or reversed: the attempt is closed and the account can pay again
 
 Each line ends with what to do next; PRICING_PAYMENT_PHASE3_MELLAT.md explains the review.
 
     python scripts/mellat_payments.py
     python scripts/mellat_payments.py --resume <order_id>
+    python scripts/mellat_payments.py --settled <order_id> --bank-reference <n> --amount-rial <n>
+        --operator <name> --note <what the panel shows> [--apply]
+    python scripts/mellat_payments.py --not-paid <order_id> --operator <name> --note <text> [--apply]
 """
 
 from __future__ import annotations
@@ -23,10 +33,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sqlalchemy import and_, select  # noqa: E402
 
 import config  # noqa: E402
-from helper.db.sqlalchemy import session_scope  # noqa: E402
+from helper.db.sqlalchemy import create_session, session_scope  # noqa: E402
 from helper.db.sqlalchemy.models import ApiLog, PaymentAttempt, PaymentVerification, PurchaseOrder  # noqa: E402
-from services.purchase_gateway import PAYMENT_LOG_ENDPOINT, resume_confirmed_payment  # noqa: E402
-from services.purchase_orders import verified_payment_predicate  # noqa: E402
+from services.purchase_gateway import resume_payment  # noqa: E402
+from services.purchase_orders import (  # noqa: E402
+    PAYMENT_LOG_ENDPOINT,
+    PaymentReview,
+    payment_transaction_with_retry,
+    record_payment_review,
+)
 
 
 def last_events(session, since) -> dict[int, tuple[str, str | None]]:
@@ -46,7 +61,9 @@ def last_events(session, since) -> dict[int, tuple[str, str | None]]:
     return events
 
 
-def next_action(settled: bool, confirmed: bool, event: tuple[str, str | None] | None) -> str:
+def next_action(
+    settled: bool, confirmed: bool, event: tuple[str, str | None] | None, uncertain: bool = False
+) -> str:
     step, bank_code = event or (None, None)
     if step == "check_products":
         return "OWNER DECISION: the product was closed by a NAMA change"
@@ -58,6 +75,8 @@ def next_action(settled: bool, confirmed: bool, event: tuple[str, str | None] | 
         return "RESUME: the bank confirmed; settlement can be requested"
     if step == "bank_verify" and bank_code:
         return f"OPERATOR REVIEW: the bank answered verification with code {bank_code}"
+    if uncertain:
+        return "OPERATOR REVIEW: the bank's result is unknown; --resume asks the bank again"
     if step in (None, "callback_not_paid"):
         return "NONE: unpaid or abandoned, unless the purchaser reports a charge"
     return "OPERATOR REVIEW: the bank's result is unknown"
@@ -73,7 +92,6 @@ def unfinished_payments() -> list[dict]:
             and_(
                 PaymentVerification.payment_attempt_id == PaymentAttempt.id,
                 PaymentVerification.outcome == "succeeded",
-                verified_payment_predicate(),
             ),
         )
         .where(PurchaseOrder.state == "pending", PaymentAttempt.state.in_(("initialized", "verified")))
@@ -88,6 +106,8 @@ def unfinished_payments() -> list[dict]:
                 "step": "settled, not allocated"
                 if attempt.state == "verified"
                 else "confirmed, settlement not recorded"
+                if verification and verification.verified
+                else "uncertain, the account can't pay again"
                 if verification
                 else "no confirmation from the bank",
                 "order_id": order.order_id,
@@ -95,22 +115,64 @@ def unfinished_payments() -> list[dict]:
                 "amount_toman": order.total_amount_toman,
                 "bank_order_id": attempt.id,
                 "started": attempt.created_time,
-                "next": next_action(attempt.state == "verified", verification is not None, events.get(attempt.id)),
+                "next": next_action(
+                    attempt.state == "verified",
+                    verification is not None and verification.verified,
+                    events.get(attempt.id),
+                    verification is not None,
+                ),
             }
             for order, attempt, verification in rows
         ]
 
 
+def review_payment(order_id: str, review: PaymentReview, *, apply: bool) -> int:
+    def work(session):
+        record_payment_review(session, order_id, review)
+        if not apply:
+            session.rollback()
+
+    try:
+        payment_transaction_with_retry(create_session, work)
+    except ValueError as exc:
+        print(f"{order_id}: refused, nothing changed: {exc}")
+        return 1
+    if not apply:
+        print(f"{order_id}: can be recorded as {review.finding}; nothing changed, add --apply to record it")
+        return 0
+    print(f"{order_id}: recorded as {review.finding}")
+    if review.finding == "not_paid":
+        return 0
+    status = resume_payment(order_id)
+    print(f"{order_id}: {status}")
+    return 0 if status == "paid" else 1
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--resume", metavar="ORDER_ID", help="complete this order from its last recorded step")
-    order_id = parser.parse_args(argv).resume
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False
+    )
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--resume", metavar="ORDER_ID", help="continue this order from its last recorded step")
+    for finding in ("settled", "verified", "not-paid"):
+        action.add_argument(f"--{finding}", metavar="ORDER_ID", help=f"the merchant panel shows it {finding}")
+    parser.add_argument("--bank-reference", help="SaleReferenceId shown by the panel")
+    parser.add_argument("--amount-rial", type=int, help="amount shown by the panel, in rials")
+    parser.add_argument("--operator", default="", help="who looked it up")
+    parser.add_argument("--note", default="", help="what the panel shows")
+    parser.add_argument("--apply", action="store_true", help="record the finding; without it nothing is changed")
+    args = parser.parse_args(argv)
+    order_id = args.resume
     print(f"database: {config.DB_DATABASE}")
+    for finding in ("settled", "verified", "not_paid"):
+        if getattr(args, finding):
+            review = PaymentReview(finding, args.operator, args.note, args.bank_reference, args.amount_rial)
+            return review_payment(getattr(args, finding), review, apply=args.apply)
     if order_id:
         try:
-            status = resume_confirmed_payment(order_id)
+            status = resume_payment(order_id)
         except ValueError:
-            print(f"{order_id}: not resumable; no unfinished payment confirmed by the bank is recorded")
+            print(f"{order_id}: not resumable; nobody has returned from the bank with a payment for it")
             return 1
         print(f"{order_id}: {status}")
         return 0 if status == "paid" else 1

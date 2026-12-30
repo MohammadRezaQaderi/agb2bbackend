@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from sqlalchemy import select, true
+from sqlalchemy import false, select, true
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -27,6 +27,7 @@ from helper.assessment_pricing import (
     quote_purchase_cart,
 )
 from helper.db.sqlalchemy.models import (
+    ApiLog,
     CapacityAllocation,
     CapacityLog,
     CapacityPackage,
@@ -37,8 +38,14 @@ from helper.db.sqlalchemy.models import (
     PurchaseOrder,
     PurchaseOrderItem,
     School,
+    User,
 )
 from services.payment_foundation import OrderState, VerifiedPayment
+
+
+PAYMENT_LOG_ENDPOINT = "payment/mellat"
+# A callback may still be waiting for the bank, so "not paid" can't be concluded sooner.
+NOT_PAID_REVIEW_DELAY = timedelta(minutes=30)
 
 
 def verified_payment_predicate():
@@ -156,6 +163,7 @@ def create_purchase_order(
         if prior.request_fingerprint != fingerprint:
             raise OrderConflictError("این کلید قبلاً برای سفارش دیگری استفاده شده است.")
         return prior
+    _require_no_unfinished_payment(session, user_id)
 
     quote_items = [
         {
@@ -242,6 +250,7 @@ def get_purchase_order(session: Session, order_id: str, user_info: Mapping[str, 
         "created_time": order.created_time,
         "expires_at": order.expires_at,
         "payment_confirmed": confirmed_payment(session, order.order_id) is not None,
+        "payment_uncertain": uncertain_payment(session, order) is not None,
         "items": [
             {
                 "category": line.category,
@@ -296,7 +305,7 @@ def purchase_order_summaries(
     orders = orders[:page_size]
     order_ids = [order.order_id for order in orders]
     items: dict[str, list[dict[str, Any]]] = {order_id: [] for order_id in order_ids}
-    confirmed: set[str] = set()
+    outcomes: dict[str, bool] = {}
     if order_ids:
         for line in session.execute(
             select(PurchaseOrderItem).where(PurchaseOrderItem.order_id.in_(order_ids)).order_by(PurchaseOrderItem.id)
@@ -309,15 +318,12 @@ def purchase_order_summaries(
                     "quantity": line.quantity,
                 }
             )
-        confirmed = set(
-            session.execute(
-                select(PaymentVerification.order_id).where(
-                    PaymentVerification.order_id.in_(order_ids),
-                    PaymentVerification.outcome == "succeeded",
-                    verified_payment_predicate(),
-                )
-            ).scalars()
-        )
+        for order_id, verified in session.execute(
+            select(PaymentVerification.order_id, PaymentVerification.verified).where(
+                PaymentVerification.order_id.in_(order_ids), PaymentVerification.outcome == "succeeded"
+            )
+        ):
+            outcomes[order_id] = outcomes.get(order_id, False) or bool(verified)
     return {
         "orders": [
             {
@@ -328,7 +334,8 @@ def purchase_order_summaries(
                 "created_time": order.created_time,
                 "expires_at": order.expires_at,
                 "paid_at": order.paid_at,
-                "payment_confirmed": order.order_id in confirmed,
+                "payment_confirmed": outcomes.get(order.order_id) is True,
+                "payment_uncertain": order.state == OrderState.PENDING.value and outcomes.get(order.order_id) is False,
                 "items": items[order.order_id],
             }
             for order in orders
@@ -383,6 +390,71 @@ def confirmed_payment(session: Session, order_id: str) -> PaymentVerification | 
     )
 
 
+def uncertain_payment(session: Session, order: PurchaseOrder) -> PaymentVerification | None:
+    """A payment the purchaser returned from the bank with, that the bank has not confirmed to us.
+
+    Stored as ``outcome = succeeded, verified = 0`` before the bank is asked, so an outage, a lost
+    answer, a code we can't interpret or a crash all leave it here. It is never proof of payment.
+    """
+    if order.state != OrderState.PENDING.value:
+        return None
+    return (
+        session.execute(
+            select(PaymentVerification)
+            .where(
+                PaymentVerification.order_id == order.order_id,
+                PaymentVerification.outcome == "succeeded",
+                PaymentVerification.verified == false(),
+            )
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+
+
+def claimed_reference(verification: PaymentVerification) -> str:
+    """The bank reference of a payment, confirmed or only claimed."""
+    return verification.provider_reference.rsplit(":", 1)[-1]
+
+
+def _claim_reference(attempt: PaymentAttempt, reference: str) -> str:
+    # Never the bare number: a claim must not occupy the unique reference of someone's real payment.
+    return f"claim:{attempt.id}:{reference}"
+
+
+def _lock_account(session: Session, user_id: int) -> None:
+    """Serialize what may start or question a payment of one account. Taken after the order's lock."""
+    statement = select(User.user_id).where(User.user_id == user_id)
+    session.execute(statement.with_hint(User, "WITH (UPDLOCK, ROWLOCK)", dialect_name="mssql")).all()
+
+
+def _require_no_unfinished_payment(session: Session, user_id: int) -> None:
+    """No new payment while any order of the account may already have been paid for."""
+    unfinished = (
+        session.execute(
+            select(PaymentVerification.verified)
+            .join(PurchaseOrder, PurchaseOrder.order_id == PaymentVerification.order_id)
+            .where(
+                PurchaseOrder.purchaser_user_id == user_id,
+                PurchaseOrder.state == OrderState.PENDING.value,
+                PaymentVerification.outcome == "succeeded",
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if any(unfinished):
+        raise OrderConflictError(
+            "پرداخت یکی از سفارش‌های این حساب در بانک تأیید شده و در حال تکمیل است؛ دوباره پرداخت نکنید."
+        )
+    if unfinished:
+        raise OrderConflictError(
+            "نتیجه پرداخت یکی از سفارش‌های این حساب در بانک نامشخص است و ممکن است مبلغ کم شده باشد؛ "
+            "تا روشن شدن نتیجه دوباره پرداخت نکنید."
+        )
+
+
 def _require_no_confirmed_payment(session: Session, order: PurchaseOrder) -> None:
     if order.state == OrderState.PENDING.value and confirmed_payment(session, order.order_id) is not None:
         raise OrderConflictError("پرداخت این سفارش در بانک تأیید شده و در حال تکمیل است؛ دوباره پرداخت نکنید.")
@@ -405,6 +477,7 @@ def create_payment_attempt(
         raise PermissionError("به این سفارش دسترسی ندارید.")
     require_current_products(session, order.order_id)
     _require_no_confirmed_payment(session, order)
+    _require_no_unfinished_payment(session, order.purchaser_user_id)
     timestamp = now or _utc_now()
     if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 100:
         raise ValueError("کلید تکرارپذیری پرداخت معتبر نیست.")
@@ -524,6 +597,9 @@ def record_payment_initialization(
         or redirect_host.lower().rstrip(".") not in normalized_hosts
     ):
         raise ValueError("اطلاعات آغاز پرداخت معتبر نیست.")
+    # The bank may have taken a while to issue this link; another order may have become unclear since.
+    _lock_account(session, order.purchaser_user_id)
+    _require_no_unfinished_payment(session, order.purchaser_user_id)
     redirect_digest = hashlib.sha256(redirect_url.encode("utf-8")).hexdigest()
     timestamp = now or _utc_now()
     if order.state != OrderState.PENDING.value or attempt.state not in {"created", "initialized"}:
@@ -588,6 +664,8 @@ def transition_unpaid_order(
     if active_attempt is not None:
         raise OrderConflictError("تا تعیین نتیجه تلاش پرداخت فعال، لغو یا انقضای سفارش ممکن نیست.")
     _require_no_confirmed_payment(session, order)
+    if uncertain_payment(session, order) is not None:
+        raise OrderConflictError("نتیجه پرداخت این سفارش در بانک نامشخص است.")
     order.state = target.value
     order.canceled_at = timestamp if target == OrderState.CANCELED else order.canceled_at
     order.edited_time = timestamp
@@ -625,23 +703,157 @@ def _locked_capacity(session: Session, user_id: int, product_id: str) -> Capacit
 def _add_verification(
     session: Session, attempt: PaymentAttempt, evidence: VerifiedPaymentEvidence
 ) -> PaymentVerification:
-    verification = PaymentVerification(
-        payment_attempt_id=attempt.id,
-        order_id=attempt.order_id,
-        provider=evidence.provider,
-        provider_reference=evidence.payment.provider_reference,
-        outcome="succeeded",
-        amount_toman=evidence.payment.amount_toman,
-        currency=evidence.payment.currency,
-        verified=True,
-        verification_payload_hash=evidence.verification_payload_hash,
-        verified_at=evidence.verified_at,
-        created_time=evidence.verified_at,
-        edited_time=evidence.verified_at,
-    )
-    session.add(verification)
+    """Record the bank's confirmation, replacing the claim it was asked about."""
+    verification = _verification_of(session, attempt)
+    if verification is None:
+        verification = PaymentVerification(
+            payment_attempt_id=attempt.id, order_id=attempt.order_id, created_time=evidence.verified_at
+        )
+        session.add(verification)
+    verification.provider = evidence.provider
+    verification.provider_reference = evidence.payment.provider_reference
+    verification.outcome = "succeeded"
+    verification.amount_toman = evidence.payment.amount_toman
+    verification.currency = evidence.payment.currency
+    verification.verified = True
+    verification.verification_payload_hash = evidence.verification_payload_hash
+    verification.verified_at = evidence.verified_at
+    # Not evidence.verified_at: an unchanged value would make the ORM write the server's local time.
+    verification.edited_time = _utc_now()
     session.flush()
     return verification
+
+
+def _verification_of(session: Session, attempt: PaymentAttempt) -> PaymentVerification | None:
+    return (
+        session.execute(select(PaymentVerification).where(PaymentVerification.payment_attempt_id == attempt.id))
+        .scalars()
+        .first()
+    )
+
+
+def record_payment_claim(session: Session, evidence: VerifiedPaymentEvidence) -> None:
+    """Before each request to the bank: from here on the account can't start another payment.
+
+    Allocates nothing, proves nothing, and is safe to repeat. A repeat only notes the time, so an
+    operator can't conclude "not paid" while an answer may still be on its way.
+    """
+    order = _locked_order(session, evidence.order_id)
+    attempt = (
+        session.execute(select(PaymentAttempt).where(PaymentAttempt.attempt_id == evidence.payment_attempt_id))
+        .scalars()
+        .first()
+    )
+    if order is None or attempt is None or attempt.order_id != order.order_id:
+        raise ValueError("سفارش یا تلاش پرداخت یافت نشد.")
+    if order.state == OrderState.PAID.value:
+        return
+    if order.state != OrderState.PENDING.value or attempt.state not in {"initialized", "verified"}:
+        raise OrderConflictError("وضعیت سفارش برای ثبت پرداخت معتبر نیست.")
+    _lock_account(session, order.purchaser_user_id)
+    recorded = _verification_of(session, attempt)
+    if recorded is not None:
+        recorded.edited_time = _utc_now()
+        session.flush()
+        return
+    session.add(
+        PaymentVerification(
+            payment_attempt_id=attempt.id,
+            order_id=order.order_id,
+            provider=evidence.provider,
+            provider_reference=_claim_reference(attempt, evidence.payment.provider_reference),
+            outcome="succeeded",
+            amount_toman=attempt.amount_toman,
+            currency=attempt.currency,
+            verified=False,
+            verification_payload_hash=evidence.verification_payload_hash,
+            verified_at=evidence.verified_at,
+            created_time=evidence.verified_at,
+            edited_time=evidence.verified_at,
+        )
+    )
+    session.flush()
+
+
+@dataclass(frozen=True)
+class PaymentReview:
+    """What an operator saw in the bank's merchant panel for one unfinished payment."""
+
+    finding: str  # "settled", "verified" or "not_paid"
+    operator: str
+    note: str
+    bank_reference: str | None = None
+    amount_rial: int | None = None
+
+
+def record_payment_review(
+    session: Session, order_id: str, review: PaymentReview, *, now: datetime | None = None
+) -> None:
+    """Apply an operator's finding to an unfinished payment, with its audit row, in one transaction.
+
+    ``settled`` and ``verified`` only replace the bank's missing answer; the order is then finished
+    by the normal resume. ``not_paid`` closes the attempt and lets the account pay again.
+    """
+    if review.finding not in {"settled", "verified", "not_paid"}:
+        raise ValueError("unknown finding")
+    if not review.operator.strip() or not review.note.strip():
+        raise ValueError("the operator's name and a note are required")
+    order = _locked_order(session, order_id)
+    if order is None or order.state != OrderState.PENDING.value:
+        raise OrderConflictError("no unfinished order with this id")
+    verification = confirmed_payment(session, order_id) or uncertain_payment(session, order)
+    if verification is None:
+        raise OrderConflictError("no confirmed or uncertain payment is recorded for this order")
+    _lock_account(session, order.purchaser_user_id)
+    attempt = session.get(PaymentAttempt, verification.payment_attempt_id)
+    timestamp = now or _utc_now()
+    if attempt.state == "verified":
+        raise OrderConflictError("settlement is already recorded; use --resume")
+    if review.finding == "not_paid":
+        if timestamp - verification.edited_time < NOT_PAID_REVIEW_DELAY:
+            raise OrderConflictError("too early to conclude that it was not paid; wait 30 minutes and look again")
+        verification.outcome = "canceled"
+        attempt.state = "failed"
+        attempt.completed_at = timestamp
+    else:
+        if review.amount_rial != attempt.amount_toman * 10:
+            raise OrderConflictError("the amount in the panel is not the amount of this order")
+        if not review.bank_reference or review.bank_reference != claimed_reference(verification):
+            raise OrderConflictError("the panel's reference is not the one the purchaser returned with")
+        used_by = session.execute(
+            select(PaymentVerification.id).where(
+                PaymentVerification.provider == verification.provider,
+                PaymentVerification.provider_reference == review.bank_reference,
+                PaymentVerification.id != verification.id,
+            )
+        ).first()
+        if used_by is not None:
+            raise OrderConflictError("this bank reference already belongs to another payment")
+        verification.provider_reference = review.bank_reference
+        verification.verified = True
+        verification.verified_at = timestamp
+        if review.finding == "settled":
+            attempt.state = "verified"
+    verification.edited_time = timestamp
+    attempt.edited_time = timestamp
+    session.add(
+        ApiLog(
+            user_id=order.purchaser_user_id,
+            end_point=PAYMENT_LOG_ENDPOINT,
+            func_name=f"operator_{review.finding}",
+            data=json.dumps(
+                {
+                    "order_id": order_id,
+                    "bank_order_id": attempt.id,
+                    "bank_code": None,
+                    "operator": review.operator.strip(),
+                },
+                ensure_ascii=False,
+            ),
+            error_p=review.note.strip(),
+        )
+    )
+    session.flush()
 
 
 def _payable_attempt(

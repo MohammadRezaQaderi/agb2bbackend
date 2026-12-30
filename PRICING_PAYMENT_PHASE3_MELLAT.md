@@ -20,8 +20,8 @@ All actions are behind the existing authenticated management dispatcher and its 
 
 - INSERT ag_create_purchase_order: accepts items and idempotency_key; recalculates the backend quote and stores immutable snapshots.
 - INSERT ag_start_purchase_payment: accepts order_id and idempotency_key; creates/reuses an attempt, calls bpPayRequest, stores the RefId and redirect digest, and returns a transient redirect URL.
-- INSERT ag_resume_purchase_payment: accepts order_id; finishes an own order whose payment the bank has already confirmed and returns the order plus payment_status. It never starts a payment.
-- SELECT ag_get_purchase_order: accepts order_id; returns only the authenticated purchaser's order. payment_confirmed tells that the bank confirmed a payment, even while the order is still pending.
+- INSERT ag_resume_purchase_payment: accepts order_id; finishes an own order whose payment the bank has already confirmed, or asks the bank again about an uncertain one, and returns the order plus payment_status. It never starts a payment.
+- SELECT ag_get_purchase_order: accepts order_id; returns only the authenticated purchaser's order. payment_confirmed tells that the bank confirmed a payment, even while the order is still pending. payment_uncertain tells that the purchaser returned from the bank with a payment the bank has not confirmed to us; it is never proof of payment.
 - SELECT ag_list_purchase_orders: accepts page (from 1), page_size (1 to 50, default 20) and open_only; returns the purchaser's own orders, newest first, with has_more. It contains no bank references.
 
 Public bank callback:
@@ -43,15 +43,18 @@ Each successful bank answer is committed before the next step, in columns that a
 
 | Recorded state (order still pending) | Meaning | Recovery |
 |---|---|---|
-| attempt `initialized`, no `payment_verification` row | the bank has not confirmed a payment to us: unpaid, abandoned, outage or lost answer | a repeated callback tries again; otherwise an operator checks the bank's merchant panel |
-| attempt `initialized`, succeeded verification | confirmed; settlement not recorded | resume asks the bank to settle; any answer other than 0 needs an operator |
-| attempt `verified`, succeeded verification | settled; capacity not allocated | resume allocates without contacting the bank |
+| attempt `initialized`, no `payment_verification` row | nobody returned from the bank with a payment: unpaid or abandoned | none |
+| attempt `initialized`, verification `succeeded` with `verified = 0` | **uncertain**: the purchaser returned with a payment, but the bank has not answered 0. Outage, lost answer, a code we can't interpret, or a crash | resume or a repeated callback asks the bank again; otherwise operator review |
+| attempt `initialized`, verification `succeeded` with `verified = 1` | confirmed; settlement not recorded | resume asks the bank to settle; any answer other than 0 needs an operator |
+| attempt `verified`, verification `succeeded` with `verified = 1` | settled; capacity not allocated | resume allocates without contacting the bank |
 
+- The uncertain row is committed **before** the bank is asked to verify. If it can't be written, the bank is not asked. Its reference is stored as `claim:<bank_order_id>:<SaleReferenceId>`, so an unproven number can't occupy the unique reference of a real payment. No column was added.
+- While any order of an account is uncertain, or confirmed but unfinished, the backend refuses new orders and payment links for the whole account, from any tab or session. The check is repeated under a lock on the account after the bank has issued a link, so a link is never handed out after the claim was recorded.
 - Resume runs on a repeated callback, on ag_resume_purchase_payment, or with `python scripts/mellat_payments.py --resume <order_id>`. No job runs it automatically.
 - `python scripts/mellat_payments.py` lists all three groups and changes nothing.
 - Every stop writes one api_logs row: end_point `payment/mellat`, func_name = the step that did not finish, data = `order_id`, `bank_order_id` (the number sent to the bank for this attempt) and `bank_code` (null when the bank did not answer), plus the time. The same essentials go to the process log, also when the database can't be written. Credentials, raw bank answers, RefId and SaleReferenceId are not logged; the confirmed SaleReferenceId is kept in `payment_verification`.
 - While a confirmed payment is unfinished, the order cannot start another payment, be canceled, or be closed by the NAMA conversion (`confirmed_payment_not_allocated` blocks its plan).
-- Codes 43 and 45 are described by third-party clients as "already verified" and "already settled". They are not accepted as success until Behpardakht's own documentation confirms them, so a lost bank answer needs an operator.
+- Codes 43 and 45 are described by third-party clients as "already verified" and "already settled". They are not accepted as success until Behpardakht's own documentation confirms them, so a lost bank answer needs an operator. They never release or complete a payment by themselves.
 
 ## Operator review
 
@@ -66,13 +69,26 @@ Each successful bank answer is committed before the next step, in columns that a
 
 If an event could not be written to api_logs, the list can't show its code; search the process log for `Payment stopped at`.
 
-From the merchant panel, search by `bank_order_id` and note: whether the payment exists, its amount in rials (ten times the order's tomans), whether it is verified, settled or reversed, with the times, and the bank's reference.
+First run `--resume <order_id>` once: after an outage the bank may simply answer now. If it is still unclear, search the merchant panel by `bank_order_id` and note whether the payment exists, its amount in rials (ten times the order's tomans), whether it is verified, settled or reversed, with the times, and the bank's reference (SaleReferenceId). Then record what the panel shows:
 
-- **Not paid or reversed:** nothing was sold. Leave the order as it is.
-- **Paid, not settled:** if the list says RESUME, resume it. Otherwise ask Behpardakht how to proceed; the backend can't continue without its own confirmation.
-- **Settled, but we have no confirmation of it:** the backend can't complete this order yet. Keep the evidence and escalate to the owner. Don't add the capacity by an admin charge while the order can still be completed: a later resume would add it a second time.
+| The panel shows | Command | Effect |
+|---|---|---|
+| Paid and **settled** | `--settled <order_id> --bank-reference <n> --amount-rial <n>` | the capacity is added once, without asking the bank |
+| Paid and **verified, not settled** | `--verified <order_id> --bank-reference <n> --amount-rial <n>` | the bank is asked to settle; the capacity is added only if it answers 0 |
+| **Absent, failed or reversed** | `--not-paid <order_id>` | the attempt is closed without capacity, and the account can pay again with a new order |
+| Paid, but neither verified nor reversed yet | none | wait and look again; ask Behpardakht if it stays so |
 
-The backend never records a settlement the bank did not confirm with `0`, and never refunds or reverses a payment.
+Each needs `--operator <name>` and `--note <what the panel shows>`. Without `--apply` the command only says whether it would be accepted. Example:
+
+    python scripts/mellat_payments.py --settled <order_id> --bank-reference <n> --amount-rial <n> --operator <name> --note "settled, 14:05"
+
+- The amount and the reference must be those of the order. If they differ, nothing is recorded: escalate to the owner.
+- `--not-paid` is refused until 30 minutes after the bank was last asked, because its answer may still arrive. Use it only when the panel shows a final result: once closed, a late return from the bank is logged as `callback_conflict` and does not add capacity.
+- A recorded settlement can't be declared unpaid. Refunds are an owner decision.
+- Every finding writes an `api_logs` row (`operator_settled`, `operator_verified`, `operator_not_paid`) with the operator's name and note, in the same transaction.
+- Don't add the capacity by an admin charge while the order can still be completed: a later resume would add it a second time.
+
+The backend never records a confirmation or settlement without the bank's `0` or an operator's finding, and never refunds or reverses a payment.
 
 ## Unpaid orders
 
@@ -110,7 +126,7 @@ Credentials have no source-code defaults. Do not copy secrets into Git or print 
 - No discount behavior is copied.
 - No capacity is allocated from callback form fields.
 - Payment stays disabled unless AG_MELLAT_ENABLED=true.
-- The current callback intentionally does not mark a nonzero ResCode as a verified failure. A separate inquiry/reconciliation policy is required before releasing an initialized attempt for retry after an ambiguous callback.
+- The current callback intentionally does not mark a nonzero ResCode as a verified failure. Only an operator's finding releases an attempt after an ambiguous callback.
 - The frontend must use the authenticated actions above and redirect to the returned redirect_url. The return page must fetch the order status from ag_get_purchase_order; query-string status alone is not authoritative.
 
 
