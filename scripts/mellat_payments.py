@@ -10,6 +10,7 @@ and record what the panel shows. Without ``--apply`` nothing is changed.
   --settled   paid and settled: the capacity is added, without asking the bank again
   --verified  paid and verified, not settled: the bank is asked to settle, then the capacity is added
   --not-paid  absent, failed or reversed: the attempt is closed and the account can pay again
+  --paid      paid, but the purchaser never returned: the bank is asked to verify and settle it
 
 Each line ends with what to do next; PRICING_PAYMENT_PHASE3_MELLAT.md explains the review.
 
@@ -26,7 +27,7 @@ import argparse
 import json
 import os
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -62,7 +63,11 @@ def last_events(session, since) -> dict[int, tuple[str, str | None]]:
 
 
 def next_action(
-    settled: bool, confirmed: bool, event: tuple[str, str | None] | None, uncertain: bool = False
+    settled: bool,
+    confirmed: bool,
+    event: tuple[str, str | None] | None,
+    uncertain: bool = False,
+    open_minutes: float | None = None,
 ) -> str:
     step, bank_code = event or (None, None)
     if step == "check_products":
@@ -77,7 +82,13 @@ def next_action(
         return f"OPERATOR REVIEW: the bank answered verification with code {bank_code}"
     if uncertain:
         return "OPERATOR REVIEW: the bank's result is unknown; --resume asks the bank again"
-    if step in (None, "callback_not_paid"):
+    if open_minutes is not None:
+        if open_minutes < 30:
+            return "WAIT: the purchaser may still be paying"
+        if step == "callback_not_paid":
+            return f"OPERATOR REVIEW: the purchaser returned unpaid with code {bank_code}, which proves nothing"
+        return "OPERATOR REVIEW: the bank page was opened and no result arrived"
+    if step in (None, "callback_not_paid", "operator_not_paid"):
         return "NONE: unpaid or abandoned, unless the purchaser reports a charge"
     return "OPERATOR REVIEW: the bank's result is unknown"
 
@@ -97,6 +108,7 @@ def unfinished_payments() -> list[dict]:
         .where(PurchaseOrder.state == "pending", PaymentAttempt.state.in_(("initialized", "verified")))
         .order_by(PurchaseOrder.id)
     )
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     with session_scope() as session:
         rows = session.execute(query).all()
         # api_logs uses the server's local time, orders use UTC: leave a day of margin.
@@ -109,7 +121,9 @@ def unfinished_payments() -> list[dict]:
                 if verification and verification.verified
                 else "uncertain, the account can't pay again"
                 if verification
-                else "no confirmation from the bank",
+                else "no confirmation from the bank"
+                if attempt.completed_at
+                else "bank page open, the account can only continue this order",
                 "order_id": order.order_id,
                 "user_id": order.purchaser_user_id,
                 "amount_toman": order.total_amount_toman,
@@ -120,6 +134,9 @@ def unfinished_payments() -> list[dict]:
                     verification is not None and verification.verified,
                     events.get(attempt.id),
                     verification is not None,
+                    None
+                    if verification or attempt.completed_at
+                    else (now - attempt.edited_time).total_seconds() / 60,
                 ),
             }
             for order, attempt, verification in rows
@@ -154,25 +171,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--resume", metavar="ORDER_ID", help="continue this order from its last recorded step")
-    for finding in ("settled", "verified", "not-paid"):
+    for finding in ("paid", "settled", "verified", "not-paid"):
         action.add_argument(f"--{finding}", metavar="ORDER_ID", help=f"the merchant panel shows it {finding}")
     parser.add_argument("--bank-reference", help="SaleReferenceId shown by the panel")
     parser.add_argument("--amount-rial", type=int, help="amount shown by the panel, in rials")
+    parser.add_argument("--bank-order-id", type=int, help="needed when the purchaser never returned")
     parser.add_argument("--operator", default="", help="who looked it up")
     parser.add_argument("--note", default="", help="what the panel shows")
     parser.add_argument("--apply", action="store_true", help="record the finding; without it nothing is changed")
     args = parser.parse_args(argv)
     order_id = args.resume
     print(f"database: {config.DB_DATABASE}")
-    for finding in ("settled", "verified", "not_paid"):
+    for finding in ("paid", "settled", "verified", "not_paid"):
         if getattr(args, finding):
-            review = PaymentReview(finding, args.operator, args.note, args.bank_reference, args.amount_rial)
+            review = PaymentReview(
+                finding, args.operator, args.note, args.bank_reference, args.amount_rial, args.bank_order_id
+            )
             return review_payment(getattr(args, finding), review, apply=args.apply)
     if order_id:
         try:
             status = resume_payment(order_id)
         except ValueError:
-            print(f"{order_id}: not resumable; nobody has returned from the bank with a payment for it")
+            print(f"{order_id}: not resumable; nobody has returned from the bank with a payment for it; see --paid")
             return 1
         print(f"{order_id}: {status}")
         return 0 if status == "paid" else 1

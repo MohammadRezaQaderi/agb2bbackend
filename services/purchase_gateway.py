@@ -38,6 +38,7 @@ from services.purchase_orders import (
     get_purchase_order,
     payment_transaction_with_retry,
     purchase_order_summaries,
+    record_canceled_return,
     record_payment_claim,
     record_payment_initialization,
     record_payment_progress,
@@ -50,6 +51,9 @@ logger = logging.getLogger(__name__)
 
 MAX_ORDER_PAGE = 10_000
 MAX_ORDER_PAGE_SIZE = 50
+# The only return that lets the account pay for another order. Every other code leaves the bank
+# page open: the same order can be continued, or an operator decides.
+CANCELED_RETURN_CODES = frozenset({"17"})
 MELLAT_REDIRECT_HOSTS = {"mellat": {"bpm.shaparak.ir"}}
 
 
@@ -435,7 +439,14 @@ def process_mellat_callback(
             _report_payment(payment, "callback_conflict", reason=conflict)
         return {"status": "conflict", "order_id": order_id}
     if unpaid:
-        # Reported by the purchaser's browser, so it is only recorded and closes nothing.
+        # Reported by the purchaser's browser, so it never ends the attempt.
         _report_payment(payment, "callback_not_paid", bank_code=res_code)
+        if res_code in CANCELED_RETURN_CODES:
+            try:
+                payment_transaction_with_retry(
+                    create_session, lambda session: record_canceled_return(session, order_id, payment.attempt_pk)
+                )
+            except Exception as exc:  # stays open, which is the safe side
+                _report_payment(payment, "record_return", reason=f"{type(exc).__name__}: {exc}")
         return {"status": "not_paid", "order_id": order_id}
     return {"status": _complete_payment(payment), "order_id": order_id}

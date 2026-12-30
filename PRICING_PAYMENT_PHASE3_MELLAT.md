@@ -21,7 +21,7 @@ All actions are behind the existing authenticated management dispatcher and its 
 - INSERT ag_create_purchase_order: accepts items and idempotency_key; recalculates the backend quote and stores immutable snapshots.
 - INSERT ag_start_purchase_payment: accepts order_id and idempotency_key; creates/reuses an attempt, calls bpPayRequest, stores the RefId and redirect digest, and returns a transient redirect URL.
 - INSERT ag_resume_purchase_payment: accepts order_id; finishes an own order whose payment the bank has already confirmed, or asks the bank again about an uncertain one, and returns the order plus payment_status. It never starts a payment.
-- SELECT ag_get_purchase_order: accepts order_id; returns only the authenticated purchaser's order. payment_confirmed tells that the bank confirmed a payment, even while the order is still pending. payment_uncertain tells that the purchaser returned from the bank with a payment the bank has not confirmed to us; it is never proof of payment.
+- SELECT ag_get_purchase_order: accepts order_id; returns only the authenticated purchaser's order. payment_confirmed tells that the bank confirmed a payment, even while the order is still pending. payment_uncertain tells that the purchaser returned from the bank with a payment the bank has not confirmed to us; it is never proof of payment. payment_open tells that a bank page was handed out and no result is known.
 - SELECT ag_list_purchase_orders: accepts page (from 1), page_size (1 to 50, default 20) and open_only; returns the purchaser's own orders, newest first, with has_more. It contains no bank references.
 
 Public bank callback:
@@ -43,13 +43,17 @@ Each successful bank answer is committed before the next step, in columns that a
 
 | Recorded state (order still pending) | Meaning | Recovery |
 |---|---|---|
-| attempt `initialized`, no `payment_verification` row | nobody returned from the bank with a payment: unpaid or abandoned | none |
+| attempt `initialized`, no `payment_verification` row, `completed_at` empty | **open**: a bank page was handed out and no result is known. The purchaser may be paying, may have paid without returning, or may have left | the purchaser continues the same order; otherwise operator review |
+| the same, `completed_at` set | ended without a payment: the bank returned the purchaser with code 17, or an operator found nothing. A late payment is still verified and completed | none |
 | attempt `initialized`, verification `succeeded` with `verified = 0` | **uncertain**: the purchaser returned with a payment, but the bank has not answered 0. Outage, lost answer, a code we can't interpret, or a crash | resume or a repeated callback asks the bank again; otherwise operator review |
 | attempt `initialized`, verification `succeeded` with `verified = 1` | confirmed; settlement not recorded | resume asks the bank to settle; any answer other than 0 needs an operator |
 | attempt `verified`, verification `succeeded` with `verified = 1` | settled; capacity not allocated | resume allocates without contacting the bank |
 
 - The uncertain row is committed **before** the bank is asked to verify. If it can't be written, the bank is not asked. Its reference is stored as `claim:<bank_order_id>:<SaleReferenceId>`, so an unproven number can't occupy the unique reference of a real payment. No column was added.
-- While any order of an account is uncertain, or confirmed but unfinished, the backend refuses new orders and payment links for the whole account, from any tab or session. The check is repeated under a lock on the account after the bank has issued a link, so a link is never handed out after the claim was recorded.
+- **One open payment per account.** While any order of an account is open, uncertain, or confirmed but unfinished, the backend refuses new orders and bank links for its other orders, from any tab, session or direct call. Age alone never lifts this: neither the order's time limit nor a missing callback proves that nothing was paid.
+- A start holds a lock on the account from before its checks until the link is recorded, also while the bank issues it. Of several concurrent starts only one asks the bank.
+- The open order itself can always be continued: any start for it returns the same bank link, from another tab or after the order's 30 minutes too. No second bank request is made.
+- Only a return with code 17 frees the account without an operator (`CANCELED_RETURN_CODES`). Any other code, or 0 without a readable reference, leaves the payment open. Continuing the canceled order opens it again.
 - Resume runs on a repeated callback, on ag_resume_purchase_payment, or with `python scripts/mellat_payments.py --resume <order_id>`. No job runs it automatically.
 - `python scripts/mellat_payments.py` lists all three groups and changes nothing.
 - Every stop writes one api_logs row: end_point `payment/mellat`, func_name = the step that did not finish, data = `order_id`, `bank_order_id` (the number sent to the bank for this attempt) and `bank_code` (null when the bank did not answer), plus the time. The same essentials go to the process log, also when the database can't be written. Credentials, raw bank answers, RefId and SaleReferenceId are not logged; the confirmed SaleReferenceId is kept in `payment_verification`.
@@ -64,6 +68,7 @@ Each successful bank answer is committed before the next step, in columns that a
 |---|---|
 | RESUME | Run the script with `--resume <order_id>`. It continues only from what the bank confirmed |
 | OPERATOR REVIEW | The bank gave a code we can't interpret, or its result is unknown. Check the merchant panel as below |
+| WAIT | The bank page was opened less than 30 minutes ago |
 | OWNER DECISION | The product was closed by a NAMA change. Honour, convert or refund is the owner's choice |
 | NONE | Unpaid or abandoned. Review it only if the purchaser reports a charge |
 
@@ -78,12 +83,19 @@ First run `--resume <order_id>` once: after an outage the bank may simply answer
 | **Absent, failed or reversed** | `--not-paid <order_id>` | the attempt is closed without capacity, and the account can pay again with a new order |
 | Paid, but neither verified nor reversed yet | none | wait and look again; ask Behpardakht if it stays so |
 
+If the purchaser **never returned**, the backend has no reference to ask the bank about. The panel supplies it. Add `--bank-order-id <n>`, which must be the one in the list, to `--settled` or `--verified`, or use:
+
+| The panel shows | Command | Effect |
+|---|---|---|
+| Paid, not verified | `--paid <order_id> --bank-order-id <n> --bank-reference <n> --amount-rial <n>` | the bank is asked to verify and settle; any answer other than 0 leaves it uncertain |
+| Absent, or canceled | `--not-paid <order_id>` | the account can pay again; if a payment arrives later, it is still verified and completed |
+
 Each needs `--operator <name>` and `--note <what the panel shows>`. Without `--apply` the command only says whether it would be accepted. Example:
 
     python scripts/mellat_payments.py --settled <order_id> --bank-reference <n> --amount-rial <n> --operator <name> --note "settled, 14:05"
 
 - The amount and the reference must be those of the order. If they differ, nothing is recorded: escalate to the owner.
-- `--not-paid` is refused until 30 minutes after the bank was last asked, because its answer may still arrive. Use it only when the panel shows a final result: once closed, a late return from the bank is logged as `callback_conflict` and does not add capacity.
+- `--not-paid` is refused until 30 minutes after the bank was last asked, or the bank page was last opened, because a result may still arrive. Use it only when the panel shows a final result: once an uncertain payment is closed, a late return from the bank is logged as `callback_conflict` and does not add capacity.
 - A recorded settlement can't be declared unpaid. Refunds are an owner decision.
 - Every finding writes an `api_logs` row (`operator_settled`, `operator_verified`, `operator_not_paid`) with the operator's name and note, in the same transaction.
 - Don't add the capacity by an admin charge while the order can still be completed: a later resume would add it a second time.
@@ -92,7 +104,20 @@ The backend never records a confirmation or settlement without the bank's `0` or
 
 ## Unpaid orders
 
-There is no cancel action. An unpaid order stays `pending`; the same attempt can be paid again until the order expires, 30 minutes after it was created. After that a new order is needed. The expired order is not relabelled and can still be completed if the bank confirms a payment for it.
+There is no cancel action. An order that was never sent to the bank expires 30 minutes after it was created and blocks nothing. An order with an open bank page stays `pending` and can be continued until a result is known. After a return with code 17 it can be continued until the order expires, or replaced by a new one.
+
+## Questions for Behpardakht
+
+No official answer to these is in the repository, and none was found publicly. The backend relies on none of them; the last column says what an answer would allow.
+
+| # | Question | Until answered | An answer would allow |
+|---|---|---|---|
+| 1 | How long after `bpPayRequest` can a RefId be paid? Is payment impossible after that, also when the page was already open? | an unreturned payment blocks the account until it is continued, canceled at the bank, or reviewed | freeing it automatically after that time |
+| 2 | After the purchaser is returned with ResCode 17, can the same RefId still be paid (for example with the browser's Back button)? Which other ResCodes guarantee that no money was taken and none can be taken on that RefId? | only 17 frees the account; a later payment is still honoured | trusting 17 fully, and freeing on more codes |
+| 3 | Can one RefId, or one `orderId`, ever be charged twice? | continuing an order returns the same RefId | confirming that continuing is safe |
+| 4 | Is there a service that tells the state of a sale by `orderId` alone, without SaleReferenceId? What do `bpInquiryRequest` and its codes return for a sale that was never paid, paid but not verified, or reversed? | an operator looks it up in the merchant panel | an automatic check of unreturned payments |
+| 5 | Is a paid sale that is not verified reversed automatically? After how long, and can `bpVerifyRequest` still return 0 after that? The same for verified but not settled. | nothing is assumed; the panel decides | a fixed time after which review is conclusive |
+| 6 | Do 43 and 45 on a repeated request guarantee that the earlier verify or settle of the same sale succeeded? | they count as unclear | completing such orders without an operator |
 
 ## Orders open at a NAMA flag change
 

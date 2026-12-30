@@ -28,7 +28,7 @@ from test_payment_lifecycle import *  # noqa: F403 - collects its tests here
 
 from helper import nama_pricing
 from helper.db import db_creator, live_migration, nama_migration
-from services import purchase_gateway, purchase_orders
+from services import purchase_orders
 
 pyodbc.pooling = False
 INSTANCE = "AGB2BPaymentLifecycleTest"
@@ -103,37 +103,28 @@ def shop(server, monkeypatch):
     engine.dispose()
 
 
-def evidence_of(shop, order_id, attempt_pk):
-    with lifecycle.session_scope() as session:
-        order = session.query(lifecycle.PurchaseOrder).filter_by(order_id=order_id).one()
-        attempt = session.get(lifecycle.PaymentAttempt, attempt_pk)
-        return purchase_gateway._payment_in_progress(session, order, attempt, "700001", None).evidence
-
-
-def test_a_start_waits_for_the_claim_and_is_then_refused(shop, monkeypatch):
-    """The start has passed its first check and has a bank link when the claim is being written."""
-    draft = shop.order(lifecycle.SCL, key="tab-2")
-    order_id, attempt, _ref = shop.started(lifecycle.AG)
-    evidence = evidence_of(shop, order_id, attempt)
-    at_the_bank, claimed = threading.Event(), threading.Event()
+def test_a_second_start_waits_while_the_bank_issues_the_first_link(shop, monkeypatch):
+    first, second = shop.order(lifecycle.SCL, key="tab-1"), shop.order(lifecycle.SCL, key="tab-2")
+    at_the_bank, answer_now = threading.Event(), threading.Event()
     original = shop.bank.bpPayRequest
 
     def slow(**kwargs):
         at_the_bank.set()
-        assert claimed.wait(30)
+        assert answer_now.wait(30)
         return original(**kwargs)
 
     monkeypatch.setattr(shop.bank, "bpPayRequest", slow)
-    with ThreadPoolExecutor(1) as pool:
-        answer = pool.submit(shop.start, draft)
+    with ThreadPoolExecutor(2) as pool:
+        winner = pool.submit(shop.start, first)
         assert at_the_bank.wait(30)
-        with Session(shop_engine()) as session, session.begin():
-            purchase_orders.record_payment_claim(session, evidence)  # not committed yet
-            claimed.set()
-            time.sleep(2)
-            assert not answer.done(), "the start did not wait for the account lock"
-        assert lifecycle.UNCERTAIN in answer.result(30)["error"]
-    assert lifecycle.books()["orders"][draft] == "draft"
+        loser = pool.submit(shop.start, second)
+        time.sleep(2)
+        assert not loser.done(), "the second start did not wait for the account lock"
+        answer_now.set()
+        assert winner.result(30)["tracking_code"]
+        assert lifecycle.OPEN in loser.result(30)["error"]
+    assert shop.bank.issued == 1
+    assert lifecycle.books()["orders"][second] == "draft"
 
 
 def test_a_claim_waits_for_a_start_that_was_first(shop):
@@ -163,11 +154,19 @@ def shop_engine():
     return lifecycle.session_module.get_engine()
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        lifecycle.test_starts_racing_an_unclear_callback_never_pay_after_it,
+        lifecycle.test_only_one_of_many_concurrent_starts_gets_a_bank_page,
+        lifecycle.test_concurrent_starts_of_one_order_share_its_bank_page,
+    ],
+)
 @pytest.mark.parametrize("snapshot", ["ON", "OFF"])
-def test_races_with_and_without_row_versioning(shop, snapshot):
+def test_races_with_and_without_row_versioning(shop, snapshot, scenario):
     """Neither isolation setting lets a start succeed after the claim, and nothing deadlocks."""
     connection = pyodbc.connect(url().replace("AGB2B_COPY", "master"), autocommit=True, timeout=30)
     connection.execute(f"ALTER DATABASE AGB2B_COPY SET READ_COMMITTED_SNAPSHOT {snapshot} WITH ROLLBACK IMMEDIATE")
     connection.close()
     shop_engine().dispose()
-    lifecycle.test_starts_racing_an_unclear_callback_never_pay_after_it(shop)
+    scenario(shop)
