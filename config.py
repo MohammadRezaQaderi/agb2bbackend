@@ -201,7 +201,6 @@ MELLAT_RETURN_URL = _env(
 # there; anything missing or invalid keeps payment closed. Never log or print the phone numbers.
 MELLAT_TEST_MODE = _env("AG_MELLAT_TEST_MODE", "")
 MELLAT_TEST_PHONES = _env("AG_MELLAT_TEST_PHONES", "")
-MELLAT_TEST_QUANTITY = _env("AG_MELLAT_TEST_QUANTITY", "")
 
 # NAMA unified product. Off until the coordinated cutover: the NAMA tables may exist, but
 # signup, access changes, purchases and the NAMA actions keep the legacy behaviour until

@@ -166,7 +166,6 @@ def create_purchase_order(
             raise OrderConflictError("این کلید قبلاً برای سفارش دیگری استفاده شده است.")
         return prior
     _require_no_unfinished_payment(session, user_id)
-    mellat_test_mode.require_unused(session, user_id)
 
     quote_items = [
         {
@@ -524,7 +523,6 @@ def create_payment_attempt(
     # written: two starts of one account can neither both pass nor wait for each other's rows.
     _lock_account(session, order.purchaser_user_id)
     _require_no_unfinished_payment(session, order.purchaser_user_id, order.order_id)
-    mellat_test_mode.require_unused(session, order.purchaser_user_id, order.order_id)
     timestamp = now or _utc_now()
     if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 100:
         raise ValueError("کلید تکرارپذیری پرداخت معتبر نیست.")

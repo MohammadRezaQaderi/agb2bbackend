@@ -1,4 +1,4 @@
-"""Restricted real-payment test on the test site: named accounts, one product, one fixed total.
+"""Restricted real-payment test on the test site: named accounts, 1 NAMA per order, one fixed total.
 
 Opt-in (``AG_MELLAT_TEST_MODE=1``) and closed for every account unless all settings are valid.
 On the test database Mellat never opens without it, so a forgotten or misspelled setting can't
@@ -15,8 +15,6 @@ import logging
 import re
 from urllib.parse import urlsplit
 
-from sqlalchemy import select
-
 import config
 from helper.db.sqlalchemy.models import PurchaseOrder
 
@@ -24,10 +22,11 @@ logger = logging.getLogger(__name__)
 
 TEST_DATABASE = "AGB2B_COPY"
 TEST_HOST = "testproject1.baazmoon.com"
+QUANTITY = 1
 TOTAL_TOMAN = 10_000  # 100,000 rials at the bank
 MAX_ACCOUNTS = 3
 PRICE_SOURCE = "mellat_test_price"
-VERSION_PREFIX = "mellat-test-"
+PRICE_VERSION = f"mellat-test-{TOTAL_TOMAN}x{QUANTITY}"
 
 _OFF = {"", "0", "false", "no", "off"}
 _ON = {"1", "true", "yes", "on"}
@@ -73,13 +72,6 @@ def allowed_phones() -> frozenset[str]:
     return frozenset(phones)
 
 
-def quantity() -> int | None:
-    """The approved number of NAMA. There is no default; the fixed total must divide evenly by it."""
-    raw = config.MELLAT_TEST_QUANTITY.strip()
-    value = int(raw) if re.fullmatch(r"[0-9]{1,5}", raw) else 0
-    return value if value > 0 and TOTAL_TOMAN % value == 0 else None
-
-
 def _is_test_site(url: str) -> bool:
     try:
         return (urlsplit(url.strip()).hostname or "").lower() == TEST_HOST
@@ -97,7 +89,6 @@ def problems() -> list[str]:
         "AGB2B_MELLAT_RETURN_URL": _is_test_site(config.MELLAT_RETURN_URL),
         "AG_NAMA_ENABLED": config.NAMA_ENABLED,
         "AG_MELLAT_TEST_PHONES": bool(allowed_phones()),
-        "AG_MELLAT_TEST_QUANTITY": quantity() is not None,
     }
     return [name for name, valid in checks.items() if not valid]
 
@@ -115,33 +106,11 @@ def require_account(user_info) -> None:
         raise TestPaymentRefused("پرداخت آزمایشی برای این حساب در دسترس نیست.")
 
 
-def require_unused(session, user_id: int, order_id: str | None = None) -> None:
-    """Each account buys once. Ask after the check for unfinished payments: an order leaves that
-    state only by being paid, so one that is completed in between is still seen here."""
-    if not applies():
-        return
-    paid = session.execute(
-        select(PurchaseOrder.order_id)
-        .where(
-            PurchaseOrder.purchaser_user_id == user_id,
-            PurchaseOrder.state == "paid",
-            PurchaseOrder.price_schedule_version.startswith(VERSION_PREFIX, autoescape=True),
-        )
-        .limit(2)
-    ).scalars()
-    if set(paid) - {order_id}:
-        raise TestPaymentRefused("خرید آزمایشی این حساب قبلاً انجام شده است.", "TEST_PAYMENT_USED")
-
-
-def _version() -> str:
-    return f"{VERSION_PREFIX}{TOTAL_TOMAN}x{quantity()}"
-
-
 def require_payable(order: PurchaseOrder) -> None:
     """Orders are never repriced: the test pays only for its own, and nothing else pays for those."""
-    is_test_order = order.price_schedule_version.startswith(VERSION_PREFIX)
+    is_test_order = order.price_schedule_version == PRICE_VERSION
     if applies():
-        if order.price_schedule_version != _version() or order.total_amount_toman != TOTAL_TOMAN:
+        if not is_test_order or order.total_amount_toman != TOTAL_TOMAN:
             raise TestPaymentRefused("این سفارش با شرایط پرداخت آزمایشی ثبت نشده است و قابل پرداخت نیست.")
     elif is_test_order:
         raise TestPaymentRefused("این سفارش آزمایشی است و قابل پرداخت نیست.")
@@ -149,33 +118,31 @@ def require_payable(order: PurchaseOrder) -> None:
 
 def quote(items) -> dict:
     """The one approved purchase. Only product and quantity are read from the request."""
-    approved = quantity()
-    if problems() or approved is None:
+    if problems():
         raise TestPaymentRefused("پرداخت آزمایشی برای این حساب در دسترس نیست.")
     item = items[0] if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict) else {}
     if (
         item.get("category") != "NAMA"
         or item.get("product_id") != "NAMA"
         or type(item.get("quantity")) is not int
-        or item["quantity"] != approved
+        or item["quantity"] != QUANTITY
     ):
         raise TestPaymentRefused(
-            f"در پرداخت آزمایشی فقط خرید {approved} نما ممکن است.", "TEST_PAYMENT_QUANTITY", test_quantity=approved
+            f"در پرداخت آزمایشی فقط خرید {QUANTITY} نما ممکن است.", "TEST_PAYMENT_QUANTITY", test_quantity=QUANTITY
         )
-    unit = TOTAL_TOMAN // approved
     line = {
         "key": "NAMA",
         "category": "NAMA",
         "product_id": "NAMA",
         "product_name": "نما",
-        "quantity": approved,
-        "unit_price_toman": unit,
+        "quantity": QUANTITY,
+        "unit_price_toman": TOTAL_TOMAN // QUANTITY,
         "line_total_toman": TOTAL_TOMAN,
         "currency": "IRT",
         "available": True,
         "price_source": PRICE_SOURCE,
-        "price_schedule_version": _version(),
-        "tier_min_quantity": approved,
+        "price_schedule_version": PRICE_VERSION,
+        "tier_min_quantity": QUANTITY,
     }
     return {
         "items": [line],
@@ -183,6 +150,6 @@ def quote(items) -> dict:
         "currency": "IRT",
         "payment_enabled": True,
         "tiers": [],
-        "max_quantity": approved,
-        "test_quantity": approved,
+        "max_quantity": QUANTITY,
+        "test_quantity": QUANTITY,
     }

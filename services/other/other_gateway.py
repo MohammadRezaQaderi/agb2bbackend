@@ -161,8 +161,6 @@ def quote_purchase_cart_action(request_data, user_info):
     try:
         if mellat_test_mode.applies():
             mellat_test_mode.require_account(user_info)
-            with session_scope() as session:
-                mellat_test_mode.require_unused(session, user_info["user_id"])
         quote = quote_purchase_cart(request_data.get("items"))
     except mellat_test_mode.TestPaymentRefused as exc:
         return {**error_response("SELECT", str(exc)), "error_code": exc.code, **exc.details}

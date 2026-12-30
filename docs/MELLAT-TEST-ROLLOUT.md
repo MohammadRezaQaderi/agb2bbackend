@@ -9,12 +9,12 @@ Never touched: `AGB2B`, production services, `report-scheduler-*` (stays stopped
 | Rule | Where it is enforced |
 |---|---|
 | Only the listed accounts (1 to 3) get a quote, an order or a bank link. Everyone else gets «پرداخت آزمایشی برای این حساب در دسترس نیست.» | backend, from the phone stored for the signed-in account |
-| Only the approved number of NAMA, for exactly 10,000 toman (100,000 rials) | backend: quote, order and bank request |
-| Each account buys once | backend |
+| Every order is exactly 1 NAMA for exactly 10,000 toman (100,000 rials) | backend: quote, order and bank request |
+| An account may buy again, any number of times, but only after its previous payment is resolved. Each paid order adds 1 NAMA; repeating a click, a request or a bank return adds nothing | backend |
 | Orders made at another price are not repriced and can't be paid | backend |
 | A payment already started is completed even if the account or the test is removed | bank returns, resume and operator commands don't ask the test rules |
 
-Payment is closed for everyone when any setting below is missing or invalid. On `AGB2B_COPY`, `AG_MELLAT_ENABLED=true` alone opens nothing. Elsewhere, leave the three test settings out: switching the test on there closes purchases, and never lowers a price.
+Payment is closed for everyone when any setting below is missing or invalid. On `AGB2B_COPY`, `AG_MELLAT_ENABLED=true` alone opens nothing. Elsewhere, leave the two test settings out: switching the test on there closes purchases, and never lowers a price.
 
 ## Settings
 
@@ -24,7 +24,6 @@ In the server's `.env` only. Never put the numbers in Git, chat, a pull request 
 |---|---|
 | `AG_MELLAT_TEST_MODE` | `1` |
 | `AG_MELLAT_TEST_PHONES` | 1 to 3 mobile numbers of the test accounts, separated by commas |
-| `AG_MELLAT_TEST_QUANTITY` | the approved number of NAMA; 10,000 must divide evenly by it (1, 2, 4, 5, 8, 10, …) |
 | `AG_ENV` | written out, and not `production` |
 | `AG_DB_DATABASE` | `AGB2B_COPY` |
 | `AG_NAMA_ENABLED` | `1` |
@@ -36,7 +35,6 @@ In the server's `.env` only. Never put the numbers in Git, chat, a pull request 
 ## Before starting
 
 - Both pull requests are merged into `develop`: backend 43 first, then management frontend 19.
-- The owner has approved the number of NAMA.
 - Behpardakht has confirmed that the terminal accepts requests from this server's address and returns to the callback address above.
 - The listed accounts exist, are an institute, a school or an independent counselor, and somebody can open the merchant panel.
 - Nobody starts a Refresh during the test. It refuses to run while Mellat is on, and would delete the test orders.
@@ -110,7 +108,7 @@ ren build_mellat build
 pm2 start <app>
 ```
 
-Then, still without any payment: a listed account sees the approved number and ۱۰٬۰۰۰ تومان, with «درگاه پرداخت فعال نیست». Another account sees «پرداخت آزمایشی برای این حساب در دسترس نیست.» and no price.
+Then, still without any payment: a listed account sees ۱ نما and ۱۰٬۰۰۰ تومان, with «درگاه پرداخت فعال نیست». Another account sees «پرداخت آزمایشی برای این حساب در دسترس نیست.» and no price.
 
 **6. Open the gateway.** Set `AG_MELLAT_ENABLED=true` in `.env`, then:
 
@@ -123,13 +121,13 @@ curl -s -o NUL -w "%{http_code} %{redirect_url}" -X POST https://testproject1.ba
 
 Expected: `READY`, then `303` with `…/payment/result?payment_status=invalid_callback`. This proves that the bank's return reaches the API. It is not a payment.
 
-**7. The owner pays once.** Check that the bank page shows **100,000 rials** before entering a card; if not, leave the page. Afterwards:
+**7. The owner pays.** Check that the bank page shows **100,000 rials** before entering a card; if not, leave the page. Afterwards:
 
 ```bat
 venv\Scripts\python.exe scripts\mellat_payments.py
 ```
 
-Expected: the site says «پرداخت تأیید شد و ظرفیت به حساب شما افزوده شد», the account has exactly the approved number more, the merchant panel shows one settled payment of 100,000 rials, and nothing is unfinished. «سوابق پرداخت» does not show it: that page lists only payments of the old system. For anything else, don't pay again: follow "Operator review" in `PRICING_PAYMENT_PHASE3_MELLAT.md`.
+Expected: the site says «پرداخت تأیید شد و ظرفیت به حساب شما افزوده شد», the account has exactly 1 NAMA more, the merchant panel shows one settled payment of 100,000 rials, and nothing is unfinished. «سوابق پرداخت» does not show it: that page lists only payments of the old system. Only then may the same account buy again; every purchase takes another 10,000 toman. For anything else, don't pay again: follow "Operator review" in `PRICING_PAYMENT_PHASE3_MELLAT.md`.
 
 ## Rollback
 

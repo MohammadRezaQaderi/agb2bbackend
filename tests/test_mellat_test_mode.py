@@ -10,21 +10,21 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import test_payment_lifecycle as lifecycle
 from sqlalchemy import select
-from test_payment_lifecycle import NAMA, books, shop  # noqa: F401 - shop is a fixture
+from test_payment_lifecycle import books, shop  # noqa: F401 - shop is a fixture
 
 import config
 from helper import mellat_test_mode
-from helper.db.sqlalchemy.models import ApiLog, PurchaseOrder, PurchaseOrderItem, User
+from helper.db.sqlalchemy.models import ApiLog, CapacityPackage, PurchaseOrder, PurchaseOrderItem, User
 from helper.db.sqlalchemy.session import session_scope
 from scripts import mellat_test_status
 
+NAMA = {"category": "NAMA", "product_id": "NAMA", "quantity": 1}
 DENIED = "پرداخت آزمایشی برای این حساب در دسترس نیست."
 SITE = "https://testproject1.baazmoon.com"
 ALLOWED = "09120000041"
 VALID = {
     "MELLAT_TEST_MODE": "1",
     "MELLAT_TEST_PHONES": ALLOWED,
-    "MELLAT_TEST_QUANTITY": "5",
     "MELLAT_CALLBACK_URL": f"{SITE}/ag_api/payment/mellat/callback",
     "MELLAT_RETURN_URL": f"{SITE}/payment/result",
     "DB_DATABASE": "AGB2B_COPY",
@@ -78,7 +78,7 @@ def normal_order(shop, monkeypatch, user_id=41, key="before"):  # noqa: F811
         patch.setattr(config, "MELLAT_TEST_MODE", "")
         patch.setattr(config, "MELLAT_ENABLED", False)
         data = create(shop, key=key, user_id=user_id)["response"]["data"]
-    assert data["total_amount_toman"] == 750_000
+    assert data["total_amount_toman"] == 150_000
     return data["order_id"]
 
 
@@ -87,7 +87,7 @@ def normal_order(shop, monkeypatch, user_id=41, key="before"):  # noqa: F811
 
 def test_quote_order_and_bank_carry_the_same_fixed_total(site):
     quoted = quote(site)["response"]["data"]
-    assert (quoted["total_amount_toman"], quoted["test_quantity"], quoted["payment_enabled"]) == (10_000, 5, True)
+    assert (quoted["total_amount_toman"], quoted["test_quantity"], quoted["payment_enabled"]) == (10_000, 1, True)
     order = create(site)["response"]["data"]
     assert order["total_amount_toman"] == 10_000
     payment = site.start(order["order_id"])["response"]["data"]
@@ -95,25 +95,26 @@ def test_quote_order_and_bank_carry_the_same_fixed_total(site):
     assert [request["amount"] for request in site.bank.requests] == [100_000]
     with session_scope() as session:
         line = session.scalars(select(PurchaseOrderItem)).one()
-        assert (line.quantity, line.unit_price_toman, line.line_total_toman) == (5, 2_000, 10_000)
+        assert (line.quantity, line.unit_price_toman, line.line_total_toman) == (1, 10_000, 10_000)
         assert line.price_source == "mellat_test_price"
 
 
 def test_paid_test_purchase_adds_only_the_approved_quantity(site):
     order_id, attempt, ref = site.started(NAMA)
     assert [site.callback(attempt, ref) for _ in range(3)] == [("paid", order_id)] * 3
-    assert books()["capacity"] == {"NAMA": 5}
+    assert books()["capacity"] == {"NAMA": 1}
     assert site.bank.calls == ["verify", "settle"]
 
 
 @pytest.mark.parametrize(
     "item",
     [
-        {**NAMA, "quantity": 1},
-        {**NAMA, "quantity": 6},
+        {**NAMA, "quantity": 0},
+        {**NAMA, "quantity": -1},
+        {**NAMA, "quantity": 2},
         {**NAMA, "quantity": 100_000},
-        {**NAMA, "quantity": "5"},
-        {**NAMA, "quantity": 5.0},
+        {**NAMA, "quantity": "1"},
+        {**NAMA, "quantity": 1.0},
         {**NAMA, "quantity": True},
         lifecycle.AG,
         {**NAMA, "category": "AG"},
@@ -121,8 +122,8 @@ def test_paid_test_purchase_adds_only_the_approved_quantity(site):
 )
 def test_nothing_but_the_approved_purchase_is_sold(site, item):
     for answer in (quote(site, item), create(site, item)):
-        assert refusal(answer) == "در پرداخت آزمایشی فقط خرید 5 نما ممکن است."
-    assert quote(site, item)["test_quantity"] == 5
+        assert refusal(answer) == "در پرداخت آزمایشی فقط خرید 1 نما ممکن است."
+    assert quote(site, item)["test_quantity"] == 1
     assert books()["orders"] == {}
 
 
@@ -131,7 +132,7 @@ def test_a_price_or_a_second_line_in_the_request_changes_nothing(site):
     data = create(site, cheap, total_amount_toman=5, phone="09120000099")["response"]["data"]
     assert data["total_amount_toman"] == 10_000
     twice = site.call("ag_create_purchase_order", {"items": [NAMA, NAMA], "idempotency_key": "twice"})
-    assert "فقط خرید 5 نما" in refusal(twice)
+    assert "فقط خرید 1 نما" in refusal(twice)
 
 
 # --------------------------------------------------------------------------- accounts
@@ -183,21 +184,6 @@ def test_a_stored_phone_in_another_format_is_recognised(site):
     assert quote(site)["tracking_code"]
 
 
-def test_each_account_buys_once(site, monkeypatch):
-    spare = site.order(NAMA, key="spare")
-    order_id, attempt, ref = site.started(NAMA)
-    assert site.callback(attempt, ref) == ("paid", order_id)
-    used = "خرید آزمایشی این حساب قبلاً انجام شده است."
-    assert refusal(quote(site)) == used
-    assert refusal(create(site, key="again")) == used
-    assert refusal(site.start(spare)) == used
-    assert create(site)["response"]["data"]["state"] == "paid"  # a repeated request finds its own order
-    assert books()["capacity"] == {"NAMA": 5}
-    # The next account is not affected.
-    monkeypatch.setattr(config, "MELLAT_TEST_PHONES", f"{ALLOWED},09120000042")
-    assert quote(site, user_id=42)["tracking_code"]
-
-
 # --------------------------------------------------------------------------- closed unless everything is valid
 
 
@@ -209,7 +195,6 @@ def test_each_account_buys_once(site, monkeypatch):
             f"{ALLOWED};09120000042", f"{ALLOWED} 09120000042", "*", "true", "02112345678",
             f"{ALLOWED},09120000042,09120000043,09120000044",
         )),
-        *(("MELLAT_TEST_QUANTITY", value) for value in ("", "0", "-5", "3", "5.0", "five", "10001", "100000", "۵")),
         *(("MELLAT_TEST_MODE", value) for value in ("", "0", "false", "off", "ture", "2")),
         ("DB_DATABASE", "AGB2B"),
         ("DB_DATABASE", "AGB2B_COPY2"),
@@ -239,18 +224,18 @@ def test_production_without_the_test_is_unchanged(site, monkeypatch):
     # Numbers left behind mean nothing there.
     for user_id in (41, 42):
         data = quote(site, user_id=user_id)["response"]["data"]
-        assert (data["total_amount_toman"], data.get("test_quantity")) == (750_000, None)
+        assert (data["total_amount_toman"], data.get("test_quantity")) == (150_000, None)
     assert refusal(site.start(test_order)) == "این سفارش آزمایشی است و قابل پرداخت نیست."
     order_id, _attempt, _ref = site.started(NAMA, key="normal", user_id=42)
-    assert site.read(order_id, 42)["response"]["data"]["total_amount_toman"] == 750_000
-    assert [request["amount"] for request in site.bank.requests] == [7_500_000]
+    assert site.read(order_id, 42)["response"]["data"]["total_amount_toman"] == 150_000
+    assert [request["amount"] for request in site.bank.requests] == [1_500_000]
 
 
 def test_the_test_site_without_mellat_is_unchanged(site, monkeypatch):
     monkeypatch.setattr(config, "MELLAT_TEST_MODE", "")
     monkeypatch.setattr(config, "MELLAT_ENABLED", False)
     data = quote(site, user_id=42)["response"]["data"]
-    assert (data["total_amount_toman"], data["payment_enabled"]) == (750_000, False)
+    assert (data["total_amount_toman"], data["payment_enabled"]) == (150_000, False)
 
 
 def test_prices_can_be_checked_before_mellat_is_enabled(site, monkeypatch):
@@ -268,17 +253,10 @@ def test_existing_orders_are_neither_repriced_nor_payable(site, monkeypatch):
     order_id = normal_order(site, monkeypatch)
     assert refusal(site.start(order_id)) == "این سفارش با شرایط پرداخت آزمایشی ثبت نشده است و قابل پرداخت نیست."
     # Repeating its request returns it as it was.
-    assert create(site, key="before")["response"]["data"]["total_amount_toman"] == 750_000
-    assert site.read(order_id)["response"]["data"]["total_amount_toman"] == 750_000
+    assert create(site, key="before")["response"]["data"]["total_amount_toman"] == 150_000
+    assert site.read(order_id)["response"]["data"]["total_amount_toman"] == 150_000
     assert site.bank.requests == []
     assert site.started(NAMA, key="after")  # and it is not in the way of the test
-
-
-def test_an_order_for_another_approved_quantity_is_not_payable(site, monkeypatch):
-    order_id = site.order(NAMA)
-    monkeypatch.setattr(config, "MELLAT_TEST_QUANTITY", "1")
-    assert refusal(site.start(order_id))
-    assert site.bank.requests == []
 
 
 @pytest.mark.parametrize(
@@ -287,7 +265,6 @@ def test_an_order_for_another_approved_quantity_is_not_payable(site, monkeypatch
         {"MELLAT_TEST_PHONES": "09120000099"},
         {"MELLAT_TEST_PHONES": ""},
         {"MELLAT_TEST_MODE": "0"},
-        {"MELLAT_TEST_QUANTITY": "1"},
     ],
 )
 def test_a_payment_in_progress_completes_after_the_account_or_the_test_is_removed(site, monkeypatch, change):
@@ -300,7 +277,7 @@ def test_a_payment_in_progress_completes_after_the_account_or_the_test_is_remove
     site.bank.on.clear()
     answer = site.call("ag_resume_purchase_payment", {"order_id": order_id})
     assert answer["response"]["data"]["payment_status"] == "paid"
-    assert books()["capacity"] == {"NAMA": 5}
+    assert books()["capacity"] == {"NAMA": 1}
 
 
 def test_a_removed_account_gets_no_link_but_its_late_payment_counts(site, monkeypatch):
@@ -309,7 +286,7 @@ def test_a_removed_account_gets_no_link_but_its_late_payment_counts(site, monkey
     assert refusal(site.start(order_id)) == DENIED
     lifecycle.release(order_id)
     assert site.callback(attempt, ref) == ("paid", order_id)
-    assert books()["capacity"] == {"NAMA": 5}
+    assert books()["capacity"] == {"NAMA": 1}
 
 
 def test_an_operator_can_resolve_a_removed_accounts_payment(site, monkeypatch):
@@ -321,16 +298,100 @@ def test_an_operator_can_resolve_a_removed_accounts_payment(site, monkeypatch):
     assert books()["orders"][order_id] == "paid"
 
 
-# --------------------------------------------------------------------------- several tabs
+# --------------------------------------------------------------------------- buying again
+
+
+def test_every_paid_order_adds_one_and_costs_the_same(site):
+    paid = []
+    for number in range(1, 4):
+        order_id, attempt, ref = site.started(NAMA, key=f"purchase-{number}")
+        assert site.callback(attempt, ref, reference=f"70000{number}") == ("paid", order_id)
+        paid.append((order_id, attempt, ref, f"70000{number}"))
+        assert books()["capacity"] == {"NAMA": number}
+    assert [request["amount"] for request in site.bank.requests] == [100_000] * 3
+    # Everything of every purchase again: the callback, the order and payment requests, and resume.
+    for number, (order_id, attempt, ref, reference) in enumerate(paid, 1):
+        assert site.callback(attempt, ref, reference=reference) == ("paid", order_id)
+        assert create(site, key=f"purchase-{number}")["response"]["data"]["order_id"] == order_id
+        refusal(site.start(order_id))
+        resumed = site.call("ag_resume_purchase_payment", {"order_id": order_id})["response"]["data"]
+        assert resumed["payment_status"] == "paid"
+    now = books()
+    assert (now["capacity"], now["logs"], now["allocations"]) == ({"NAMA": 3}, 3, 3)
+    assert len(site.bank.requests) == 3
+    assert site.bank.calls == ["verify", "settle"] * 3
+
+
+def test_concurrent_callbacks_of_a_repeated_purchase_add_one(site):
+    first = site.started(NAMA, key="first")
+    site.callback(first[1], first[2])
+    order_id, attempt, ref = site.started(NAMA, key="second")
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _index: site.callback(attempt, ref, reference="700002"), range(4)))
+    assert site.callback(attempt, ref, reference="700002") == ("paid", order_id)
+    assert books()["capacity"] == {"NAMA": 2}
+
+
+@pytest.mark.parametrize("unresolved", ["open", "canceled", "uncertain", "unclear code", "confirmed"])
+def test_the_next_purchase_waits_until_the_previous_one_is_resolved(site, unresolved):
+    spare = site.order(NAMA, key="spare")
+    order_id, attempt, ref = site.started(NAMA)
+    site.bank.on.update(
+        {
+            "uncertain": {"verify": "unreachable"},
+            "unclear code": {"verify": "43"},
+            "confirmed": {"settle": "unreachable"},
+        }.get(unresolved, {})
+    )
+    if unresolved == "canceled":
+        site.callback(attempt, ref, reference=None, code="17")
+    elif unresolved != "open":
+        site.callback(attempt, ref)
+    refusal(create(site, key="next"))
+    refusal(site.start(spare))
+    assert len(site.bank.requests) == 1
+    assert books()["capacity"] == {}
+    site.bank.on.clear()
+    if unresolved == "unclear code":
+        assert lifecycle.review("settled", order_id, *lifecycle.panel(order_id)) == 0
+    assert site.callback(attempt, ref) == ("paid", order_id)
+    assert books()["capacity"] == {"NAMA": 1}
+    # Resolved: an order made earlier can be paid now, and a new one can be made.
+    assert site.start(spare)["tracking_code"]
+    assert len(site.bank.requests) == 2
+
+
+def test_after_an_operator_release_a_new_purchase_is_possible(site):
+    order_id, attempt, ref = site.started(NAMA)
+    lifecycle.release(order_id)
+    second, second_attempt, second_ref = site.started(NAMA, key="second")
+    assert site.callback(second_attempt, second_ref) == ("paid", second)
+    # The released link was paid after all: another 10,000 toman were taken, so it adds its own.
+    assert site.callback(attempt, ref, reference="700002") == ("paid", order_id)
+    assert books()["capacity"] == {"NAMA": 2}
+
+
+def test_accounts_do_not_share_payments_or_capacity(site, monkeypatch):
+    monkeypatch.setattr(config, "MELLAT_TEST_PHONES", f"{ALLOWED},09120000042")
+    order_id = site.started(NAMA)[0]  # left open
+    other, attempt, ref = site.started(NAMA, user_id=42)
+    assert site.callback(attempt, ref) == ("paid", other)
+    assert refusal(site.read(order_id, user_id=42))
+    assert site.read(order_id)["response"]["data"]["state"] == "pending"
+    with session_scope() as session:
+        owners = session.execute(
+            select(CapacityPackage.user_id, CapacityPackage.allowed).where(CapacityPackage.allowed != 0)
+        ).all()
+    assert [tuple(row) for row in owners] == [(42, 1)]
 
 
 def test_tabs_share_one_payment(site):
-    first, second = site.order(NAMA, key="tab-1"), site.order(NAMA, key="tab-2")
-    with ThreadPoolExecutor(2) as pool:
-        answers = list(pool.map(site.start, (first, second)))
-    assert sorted(bool(answer.get("tracking_code")) for answer in answers) == [False, True]
+    orders = [site.order(NAMA, key=f"tab-{number}") for number in range(4)]
+    with ThreadPoolExecutor(4) as pool:
+        answers = list(pool.map(site.start, orders))
+    assert sum(bool(answer.get("tracking_code")) for answer in answers) == 1
     assert len(site.bank.requests) == 1
-    winner = first if answers[0].get("tracking_code") else second
+    winner = next(order for order, answer in zip(orders, answers, strict=True) if answer.get("tracking_code"))
     again = site.start(winner, key="another-tab")
     assert again["response"]["data"]["redirect_url"].endswith("REF1")
     assert len(site.bank.requests) == 1

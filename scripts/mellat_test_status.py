@@ -35,7 +35,7 @@ def main() -> int:
     found = mellat_test_mode.problems()
     print(f"settings: {'OK' if not found else 'CHECK ' + ', '.join(found)}")
     print(f"AG_MELLAT_ENABLED: {'on' if config.MELLAT_ENABLED else 'off'}")
-    print(f"approved purchase: {mellat_test_mode.quantity() or '-'} NAMA for {mellat_test_mode.TOTAL_TOMAN} toman")
+    print(f"approved purchase: {mellat_test_mode.QUANTITY} NAMA for {mellat_test_mode.TOTAL_TOMAN} toman")
     with session_scope() as session:
         if session.get_bind().dialect.name == "mssql":
             connected = session.execute(text("SELECT DB_NAME()")).scalar_one()
