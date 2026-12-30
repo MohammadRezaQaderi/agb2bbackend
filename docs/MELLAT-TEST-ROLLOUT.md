@@ -129,7 +129,7 @@ Expected: `READY`, then `303` with `…/payment/result?payment_status=invalid_ca
 venv\Scripts\python.exe scripts\mellat_payments.py
 ```
 
-Expected: the site says «پرداخت تأیید شد و ظرفیت به حساب شما افزوده شد», the account has exactly the approved number more, the merchant panel shows one settled payment of 100,000 rials, and nothing is unfinished. For anything else, don't pay again: follow "Operator review" in `PRICING_PAYMENT_PHASE3_MELLAT.md`.
+Expected: the site says «پرداخت تأیید شد و ظرفیت به حساب شما افزوده شد», the account has exactly the approved number more, the merchant panel shows one settled payment of 100,000 rials, and nothing is unfinished. «سوابق پرداخت» does not show it: that page lists only payments of the old system. For anything else, don't pay again: follow "Operator review" in `PRICING_PAYMENT_PHASE3_MELLAT.md`.
 
 ## Rollback
 
