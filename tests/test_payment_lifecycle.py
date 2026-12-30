@@ -943,30 +943,32 @@ def test_a_forged_cancellation_does_not_shorten_the_operators_wait(shop):
     assert is_open(shop, order_id)
 
 
-def test_forged_cancellations_racing_new_orders_in_two_sessions_free_nothing(shop, monkeypatch):
+def test_forged_cancellations_racing_new_orders_from_several_browsers_free_nothing(shop, monkeypatch):
+    """An account has one token, shared by its browsers and replaced after signing out."""
     drafts = [shop.order(SCL, key=f"tab-{index}") for index in range(4)]
     order_id, attempt, ref = shop.started(AG)
+
+    def race():
+        barrier = threading.Barrier(8)
+
+        def go(index):
+            browser = Shop(TestClient(shop.client.app), shop.bank)
+            barrier.wait(timeout=10)
+            return forge_unpaid(browser, attempt, ref) if index % 2 else browser.start(drafts[index // 2])
+
+        with ThreadPoolExecutor(8) as pool:
+            answers = list(pool.map(go, range(8)))
+        assert answers[1::2] == [("not_paid", order_id)] * 4
+        assert all(answer["tracking_code"] is None and OPEN in answer["error"] for answer in answers[::2])
+        assert shop.bank.issued == 1
+        assert is_open(shop, order_id)
+
+    race()
     with session_scope() as session:
-        session.add(Token(token="synthetic-second-session", user_id=41))
-    barrier = threading.Barrier(8)
-
-    def start(draft, token):
-        data = {"order_id": draft, "idempotency_key": "pay-1", "user_id": 41, "token": token}
-        body = {"action_type": "ag_start_purchase_payment", "request_data": data}
-        return shop.client.post("/ag_api/insert_request", json=body).json()
-
-    def go(index):
-        barrier.wait(timeout=10)
-        if index % 2:
-            return forge_unpaid(shop, attempt, ref)
-        return start(drafts[index // 2], TOKENS[41] if index % 4 else "synthetic-second-session")
-
-    with ThreadPoolExecutor(8) as pool:
-        answers = list(pool.map(go, range(8)))
-    assert answers[1::2] == [("not_paid", order_id)] * 4
-    assert all(answer["tracking_code"] is None and OPEN in answer["error"] for answer in answers[::2])
-    assert shop.bank.issued == 1
-    assert is_open(shop, order_id)
+        session.query(Token).filter(Token.user_id == 41).delete()
+        session.add(Token(token="synthetic-new-session", user_id=41))
+    monkeypatch.setitem(TOKENS, 41, "synthetic-new-session")
+    race()
 
 
 def test_a_forged_cancellation_racing_the_real_payment_does_not_lose_it(shop):
