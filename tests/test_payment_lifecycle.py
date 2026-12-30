@@ -172,6 +172,8 @@ def open_shop(engine, monkeypatch):
     monkeypatch.setattr(session_module, "get_engine", lambda: engine)
     monkeypatch.setattr(engine_module, "get_engine", lambda: engine)
     nama_pricing.reset_cache()
+    # SQL Server numbers the profiles itself; SQLite can't, because they are not the primary key.
+    by_hand = engine.dialect.name == "sqlite"
     with session_scope() as session:
         session.add_all(
             [
@@ -182,8 +184,8 @@ def open_shop(engine, monkeypatch):
         session.flush()
         session.add_all(
             [
-                Institute(user_id=41, ins_id=1041, name="Synthetic institute"),
-                School(user_id=42, sch_id=1042, name="Synthetic school"),
+                Institute(user_id=41, name="Synthetic institute", **({"ins_id": 1041} if by_hand else {})),
+                School(user_id=42, name="Synthetic school", **({"sch_id": 1042} if by_hand else {})),
                 *(Token(token=token, user_id=user_id) for user_id, token in TOKENS.items()),
             ]
         )
