@@ -9,7 +9,8 @@ and record what the panel shows. Without ``--apply`` nothing is changed.
 
   --settled   paid and settled: the capacity is added, without asking the bank again
   --verified  paid and verified, not settled: the bank is asked to settle, then the capacity is added
-  --not-paid  absent, failed or reversed: the attempt is closed and the account can pay again
+  --not-paid  absent, failed or reversed: the account can pay again. This does not close the old
+              bank link: if it is paid later, that payment is completed as well
   --paid      paid, but the purchaser never returned: the bank is asked to verify and settle it
 
 Each line ends with what to do next; PRICING_PAYMENT_PHASE3_MELLAT.md explains the review.
@@ -42,6 +43,12 @@ from services.purchase_orders import (  # noqa: E402
     PaymentReview,
     payment_transaction_with_retry,
     record_payment_review,
+)
+
+
+NOT_PAID_WARNING = (
+    "note: this releases the account only. Whether the old bank link can still be paid is not known; "
+    "if it is, both payments are taken and each adds its own capacity"
 )
 
 
@@ -89,7 +96,7 @@ def next_action(
             return f"OPERATOR REVIEW: the purchaser returned unpaid with code {bank_code}, which proves nothing"
         return "OPERATOR REVIEW: the bank page was opened and no result arrived"
     if step in (None, "callback_not_paid", "operator_not_paid"):
-        return "NONE: unpaid or abandoned, unless the purchaser reports a charge"
+        return "NONE: released by an operator; look again if the purchaser reports a charge"
     return "OPERATOR REVIEW: the bank's result is unknown"
 
 
@@ -121,7 +128,7 @@ def unfinished_payments() -> list[dict]:
                 if verification and verification.verified
                 else "uncertain, the account can't pay again"
                 if verification
-                else "no confirmation from the bank"
+                else "released by an operator, the old bank link may still be payable"
                 if attempt.completed_at
                 else "bank page open, the account can only continue this order",
                 "order_id": order.order_id,
@@ -154,6 +161,8 @@ def review_payment(order_id: str, review: PaymentReview, *, apply: bool) -> int:
     except ValueError as exc:
         print(f"{order_id}: refused, nothing changed: {exc}")
         return 1
+    if review.finding == "not_paid":
+        print(NOT_PAID_WARNING)
     if not apply:
         print(f"{order_id}: can be recorded as {review.finding}; nothing changed, add --apply to record it")
         return 0
@@ -175,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         action.add_argument(f"--{finding}", metavar="ORDER_ID", help=f"the merchant panel shows it {finding}")
     parser.add_argument("--bank-reference", help="SaleReferenceId shown by the panel")
     parser.add_argument("--amount-rial", type=int, help="amount shown by the panel, in rials")
-    parser.add_argument("--bank-order-id", type=int, help="needed when the purchaser never returned")
+    parser.add_argument("--bank-order-id", type=int, help="needed when the purchaser never returned, or with another reference")
     parser.add_argument("--operator", default="", help="who looked it up")
     parser.add_argument("--note", default="", help="what the panel shows")
     parser.add_argument("--apply", action="store_true", help="record the finding; without it nothing is changed")

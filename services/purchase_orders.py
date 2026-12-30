@@ -435,14 +435,16 @@ def _lock_account(session: Session, user_id: int) -> None:
 def _open_link():
     """A bank page was handed out and no result is known. Neither time nor silence closes it.
 
-    ``completed_at`` on an ``initialized`` attempt means that it ended without a payment: the bank
-    returned the purchaser as canceled, or an operator found nothing. A late payment still counts.
+    ``completed_at`` on an ``initialized`` attempt means that an operator released the account after
+    finding no payment. That proves nothing about later: a payment for this link still counts.
     """
     return and_(PaymentAttempt.state == "initialized", PaymentAttempt.completed_at.is_(None))
 
 
 def _orders_with_open_link(session: Session, user_id: int) -> set[str]:
-    returned = select(PaymentVerification.id).where(PaymentVerification.payment_attempt_id == PaymentAttempt.id)
+    returned = select(PaymentVerification.id).where(
+        PaymentVerification.payment_attempt_id == PaymentAttempt.id, PaymentVerification.outcome == "succeeded"
+    )
     return set(
         session.execute(
             select(PaymentAttempt.order_id)
@@ -531,7 +533,7 @@ def create_payment_attempt(
         .scalars()
         .first()
     )
-    if prior:
+    if prior and not (prior.state == "initialized" and prior.completed_at):
         return prior
     active_attempt = (
         session.execute(
@@ -546,6 +548,8 @@ def create_payment_attempt(
         .first()
     )
     if active_attempt is not None:
+        if active_attempt.completed_at is not None:
+            raise OrderConflictError("پرداخت این سفارش پس از بررسی بسته شده است؛ سفارش تازه‌ای ثبت کنید.")
         if active_attempt.state == "initialized":
             return active_attempt  # another tab, or the key was lost: continue the one payment there is
         raise OrderConflictError("برای این سفارش یک تلاش پرداخت فعال وجود دارد.")
@@ -658,7 +662,6 @@ def record_payment_initialization(
             and attempt.provider_payment_id == provider_payment_id
             and attempt.redirect_url_sha256 == redirect_digest
         ):
-            attempt.completed_at = None  # handed out again, so it is open again
             attempt.edited_time = _utc_now()
             session.flush()
             return PaymentInitializationResult(attempt=attempt, redirect_url=redirect_url)
@@ -801,7 +804,9 @@ def record_payment_claim(session: Session, evidence: VerifiedPaymentEvidence) ->
         raise OrderConflictError("وضعیت سفارش برای ثبت پرداخت معتبر نیست.")
     _lock_account(session, order.purchaser_user_id)
     recorded = _verification_of(session, attempt)
-    if recorded is not None:
+    if is_closed_claim(recorded, evidence.payment.provider_reference):
+        raise OrderConflictError("این پرداخت پس از بررسی اپراتور بسته شده است.")
+    if recorded is not None and recorded.outcome == "succeeded":
         recorded.edited_time = _utc_now()
         session.flush()
         return
@@ -810,44 +815,35 @@ def record_payment_claim(session: Session, evidence: VerifiedPaymentEvidence) ->
     )
 
 
+def is_closed_claim(verification: PaymentVerification | None, reference: str) -> bool:
+    """An operator found this very payment failed or reversed. Another reference is another payment."""
+    return (
+        verification is not None
+        and verification.outcome == "canceled"
+        and claimed_reference(verification) == reference
+    )
+
+
 def _add_claim(
     session: Session, attempt: PaymentAttempt, reference: str, timestamp: datetime, payload_hash: str | None = None
 ) -> PaymentVerification:
-    claim = PaymentVerification(
-        payment_attempt_id=attempt.id,
-        order_id=attempt.order_id,
-        provider=attempt.provider,
-        provider_reference=_claim_reference(attempt, reference),
-        outcome="succeeded",
-        amount_toman=attempt.amount_toman,
-        currency=attempt.currency,
-        verified=False,
-        verification_payload_hash=payload_hash,
-        verified_at=timestamp,
-        created_time=timestamp,
-        edited_time=timestamp,
-    )
-    session.add(claim)
+    claim = _verification_of(session, attempt)  # one row per attempt: a later payment replaces a closed one
+    if claim is None:
+        claim = PaymentVerification(
+            payment_attempt_id=attempt.id, order_id=attempt.order_id, created_time=timestamp
+        )
+        session.add(claim)
+    claim.provider = attempt.provider
+    claim.provider_reference = _claim_reference(attempt, reference)
+    claim.outcome = "succeeded"
+    claim.amount_toman = attempt.amount_toman
+    claim.currency = attempt.currency
+    claim.verified = False
+    claim.verification_payload_hash = payload_hash
+    claim.verified_at = timestamp
+    claim.edited_time = timestamp
     session.flush()
     return claim
-
-
-def record_canceled_return(session: Session, order_id: str, attempt_pk: int) -> None:
-    """The bank sent the purchaser back as canceled: the account may pay for another order.
-
-    The attempt stays payable, because the browser carried this message: if a payment for it
-    arrives after all, it is verified and completed like any other.
-    """
-    order = _locked_order(session, order_id)
-    attempt = session.get(PaymentAttempt, attempt_pk)
-    _lock_account(session, order.purchaser_user_id)
-    if (
-        order.state == OrderState.PENDING.value
-        and attempt.state == "initialized"
-        and _verification_of(session, attempt) is None
-    ):
-        attempt.completed_at = attempt.edited_time = _utc_now()
-        session.flush()
 
 
 @dataclass(frozen=True)
@@ -868,9 +864,12 @@ def record_payment_review(
     """Apply an operator's finding to an unfinished payment, with its audit row, in one transaction.
 
     ``settled`` and ``verified`` only replace the bank's missing answer; the order is then finished
-    by the normal resume. ``not_paid`` closes the attempt and lets the account pay again.
-    A purchaser who never returned left no reference: the panel supplies it, matched by the bank
-    order id. ``paid`` records only that, so that the resume can ask the bank to confirm it.
+    by the normal resume. The panel's reference may be new: a purchaser who never returned left
+    none, and one posted by a browser can be wrong. It is then matched by the bank order id.
+    ``paid`` records only that reference, so that the resume can ask the bank to confirm it.
+
+    ``not_paid`` releases the account. It says what the panel showed at that moment, not that the
+    old link can no longer be paid, so the attempt stays payable and a later payment still counts.
     """
     if review.finding not in {"paid", "settled", "verified", "not_paid"}:
         raise ValueError("unknown finding")
@@ -895,14 +894,9 @@ def record_payment_review(
         if attempt is None:
             raise OrderConflictError("this order was never sent to the bank")
         if review.finding != "not_paid":
-            if review.bank_order_id != attempt.id:
-                raise OrderConflictError("nobody returned with this payment: --bank-order-id must be the one listed")
-            reference = review.bank_reference or ""
-            if not (reference.isascii() and reference.isdecimal() and len(reference) <= 50):
-                raise OrderConflictError("the panel's reference is needed, digits only")
-            verification = _add_claim(session, attempt, reference, timestamp)
+            verification = _claim_from_panel(session, attempt, review, timestamp)
         elif attempt.completed_at is not None:
-            raise OrderConflictError("this payment is already closed; the account can pay again")
+            raise OrderConflictError("this payment is already released; the account can pay again")
     if attempt.state == "verified":
         raise OrderConflictError("settlement is already recorded; use --resume")
     if review.finding == "not_paid":
@@ -911,12 +905,12 @@ def record_payment_review(
         attempt.completed_at = timestamp
         if verification is not None:
             verification.outcome = "canceled"
-            attempt.state = "failed"
-        # Without a return the link may still work: the attempt stays payable, so a late payment is not lost.
     else:
         if review.amount_rial != attempt.amount_toman * 10:
             raise OrderConflictError("the amount in the panel is not the amount of this order")
-        if not review.bank_reference or review.bank_reference != claimed_reference(verification):
+        if not verification.verified and review.bank_reference != claimed_reference(verification):
+            verification = _claim_from_panel(session, attempt, review, timestamp)
+        if review.bank_reference != claimed_reference(verification):
             raise OrderConflictError("the panel's reference is not the one the purchaser returned with")
         used_by = session.execute(
             select(PaymentVerification.id).where(
@@ -956,6 +950,19 @@ def record_payment_review(
         )
     )
     session.flush()
+
+
+def _claim_from_panel(
+    session: Session, attempt: PaymentAttempt, review: PaymentReview, timestamp: datetime
+) -> PaymentVerification:
+    if review.bank_order_id != attempt.id:
+        raise OrderConflictError(
+            "nobody returned with this reference: --bank-order-id must be the one listed and shown by the panel"
+        )
+    reference = review.bank_reference or ""
+    if not (reference.isascii() and reference.isdecimal() and len(reference) <= 50):
+        raise OrderConflictError("the panel's reference is needed, digits only")
+    return _add_claim(session, attempt, reference, timestamp)
 
 
 def _payable_attempt(

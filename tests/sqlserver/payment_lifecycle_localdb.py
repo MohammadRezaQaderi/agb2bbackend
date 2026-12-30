@@ -160,6 +160,7 @@ def shop_engine():
         lifecycle.test_starts_racing_an_unclear_callback_never_pay_after_it,
         lifecycle.test_only_one_of_many_concurrent_starts_gets_a_bank_page,
         lifecycle.test_concurrent_starts_of_one_order_share_its_bank_page,
+        lifecycle.test_a_forged_cancellation_racing_the_real_payment_does_not_lose_it,
     ],
 )
 @pytest.mark.parametrize("snapshot", ["ON", "OFF"])

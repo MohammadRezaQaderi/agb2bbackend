@@ -471,14 +471,12 @@ def test_unpaid_return_keeps_the_same_attempt_payable(shop):
     assert shop.callback(attempt, ref) == ("paid", order_id)
 
 
-def test_expired_order_cannot_start_again_but_a_confirmed_payment_still_counts(shop):
-    order_id, attempt, ref = shop.started(AG)
-    shop.callback(attempt, ref, reference=None, code="17")
+def test_expired_order_cannot_be_started(shop):
+    order_id = shop.order(AG)
     with session_scope() as session:
         session.scalars(select(PurchaseOrder)).one().expires_at = datetime(2026, 1, 1)
     assert shop.start(order_id)["tracking_code"] is None
-    assert books()["orders"][order_id] == "pending"
-    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert (shop.bank.issued, books()["orders"][order_id]) == (0, "draft")
 
 
 def test_payment_for_a_canceled_order_is_reported_and_not_settled(shop):
@@ -597,12 +595,14 @@ def test_unpaid_return_and_refused_start_are_recorded(shop, monkeypatch):
     order_id, attempt, ref = shop.started(AG)
     shop.callback(attempt, ref, reference=None, code="17")
     assert events() == [("callback_not_paid", "17")]
+    assert next_steps() == ["WAIT"]
+    release(order_id)
     assert next_steps() == ["NONE"]
 
     second = shop.order(SCL, key="order-2")
     monkeypatch.setattr(shop.bank, "bpPayRequest", lambda **_kwargs: "421")
     assert shop.start(second)["tracking_code"] is None
-    assert events()[1:] == [("bank_start", "421")]
+    assert events()[1:] == [("operator_not_paid", None), ("bank_start", "421")]
     assert books()["orders"][second] == "draft"
 
 
@@ -687,6 +687,16 @@ def review(finding, order_id, *extra, apply=True):
     return mellat_payments.main([f"--{finding}", order_id, *who, *extra, *(["--apply"] if apply else [])])
 
 
+def release(order_id):
+    """An operator looked it up half an hour later and found no payment."""
+    earlier = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=31)
+    with session_scope() as session:
+        for table in (PaymentAttempt, PaymentVerification):
+            for row in session.scalars(select(table).where(table.order_id == order_id)):
+                row.edited_time = earlier
+    assert review("not-paid", order_id) == 0
+
+
 PANEL = ("--bank-reference", "700001")
 
 
@@ -708,10 +718,10 @@ def panel(order_id):
     ],
 )
 def test_unclear_payment_blocks_every_new_payment_of_the_account(shop, step, behaviour, expected, message):
-    # Other tabs: two orders, one with a canceled payment link, exist before this one becomes unclear.
+    # Other tabs: two orders, one released after its bank page was opened, exist before this becomes unclear.
     drafted = shop.order(SCL, key="tab-3")
-    linked, attempt, ref = shop.started(SCL, key="tab-2")
-    shop.callback(attempt, ref, reference=None, code="17")
+    linked, _attempt, _ref = shop.started(SCL, key="tab-2")
+    release(linked)
     order_id, _attempt, _ref = unclear(shop, step, behaviour)
     assert states(shop, order_id) == expected
     issued, before = shop.bank.issued, books()
@@ -775,9 +785,10 @@ def test_unreadable_reference_is_not_a_claim(shop, reference):
     assert_books(UNTOUCHED, order_id, "pending")
 
 
-def test_unpaid_and_abandoned_orders_do_not_block(shop):
-    first, attempt, ref = shop.started(AG)
-    shop.callback(attempt, ref, reference=None, code="17")
+def test_drafts_and_released_orders_do_not_block(shop):
+    shop.order(SCL, key="draft")
+    first, _attempt, _ref = shop.started(AG)
+    release(first)
     assert states(shop, first) == ("pending", False, False)
     second, attempt, ref = shop.started(SCL, key="order-2")
     assert shop.callback(attempt, ref) == ("paid", second)
@@ -811,10 +822,10 @@ def test_the_bank_is_not_asked_when_the_claim_cannot_be_recorded(shop, monkeypat
 
 
 def test_starts_racing_an_unclear_callback_never_pay_after_it(shop):
-    """A canceled payment turns out to be paid while four tabs start new ones."""
+    """A released payment turns out to be paid while four tabs start new ones."""
     drafts = [shop.order(SCL, key=f"tab-{index}") for index in range(4)]
     order_id, attempt, ref = shop.started(AG)
-    shop.callback(attempt, ref, reference=None, code="17")
+    release(order_id)
     shop.bank.on["verify"] = "61"
     barrier = threading.Barrier(5)
 
@@ -901,21 +912,102 @@ def test_concurrent_starts_of_one_order_share_its_bank_page(shop):
     assert (len(links), shop.bank.issued) == (1, 1)
 
 
-def test_a_canceled_return_frees_the_account_until_the_page_is_opened_again(shop):
+def forge_unpaid(shop, attempt, ref, code="17"):
+    """Anyone who has seen the bank link can post this; it carries no session and no proof."""
+    return shop.callback(attempt, ref, reference=None, code=code)
+
+
+def test_a_forged_cancellation_changes_nothing(shop):
     draft = shop.order(SCL, key="tab-2")
     order_id, attempt, ref = shop.started(AG)
-    shop.callback(attempt, ref, reference=None, code="17")
-    assert not is_open(shop, order_id)
-    assert shop.start(order_id)["tracking_code"]
+    before = books()
+    for _ in range(3):
+        assert forge_unpaid(shop, attempt, ref) == ("not_paid", order_id)
+        assert is_open(shop, order_id)
+        assert OPEN in shop.start(draft)["error"]
+        assert OPEN in shop.call("ag_create_purchase_order", {"items": [SCL], "idempotency_key": "new"})["error"]
+        age_links(days=2)
+    assert (books(), shop.bank.issued, shop.bank.calls) == (before, 1, [])
+    assert next_steps() == ["OPERATOR REVIEW"]
+    # The same order continues with the same link, and its payment counts.
+    assert link(shop.start(order_id, key="another-tab")).endswith(ref)
+    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert forge_unpaid(shop, attempt, ref) == ("conflict", order_id)
+    assert_books(PAID_AG, order_id, "paid")
+
+
+def test_a_forged_cancellation_does_not_shorten_the_operators_wait(shop):
+    order_id, attempt, ref = shop.started(AG)
+    forge_unpaid(shop, attempt, ref)
+    assert review("not-paid", order_id) == 1
     assert is_open(shop, order_id)
-    assert OPEN in shop.start(draft)["error"]
-    shop.callback(attempt, ref, reference=None, code="17")
-    assert shop.start(draft)["tracking_code"]
-    assert OPEN in shop.start(order_id)["error"]
+
+
+def test_forged_cancellations_racing_new_orders_in_two_sessions_free_nothing(shop, monkeypatch):
+    drafts = [shop.order(SCL, key=f"tab-{index}") for index in range(4)]
+    order_id, attempt, ref = shop.started(AG)
+    with session_scope() as session:
+        session.add(Token(token="synthetic-second-session", user_id=41))
+    barrier = threading.Barrier(8)
+
+    def start(draft, token):
+        data = {"order_id": draft, "idempotency_key": "pay-1", "user_id": 41, "token": token}
+        body = {"action_type": "ag_start_purchase_payment", "request_data": data}
+        return shop.client.post("/ag_api/insert_request", json=body).json()
+
+    def go(index):
+        barrier.wait(timeout=10)
+        if index % 2:
+            return forge_unpaid(shop, attempt, ref)
+        return start(drafts[index // 2], TOKENS[41] if index % 4 else "synthetic-second-session")
+
+    with ThreadPoolExecutor(8) as pool:
+        answers = list(pool.map(go, range(8)))
+    assert answers[1::2] == [("not_paid", order_id)] * 4
+    assert all(answer["tracking_code"] is None and OPEN in answer["error"] for answer in answers[::2])
+    assert shop.bank.issued == 1
+    assert is_open(shop, order_id)
+
+
+def test_a_forged_cancellation_racing_the_real_payment_does_not_lose_it(shop):
+    order_id, attempt, ref = shop.started(AG)
+    barrier = threading.Barrier(6)
+
+    def go(index):
+        barrier.wait(timeout=10)
+        return forge_unpaid(shop, attempt, ref) if index else shop.callback(attempt, ref)
+
+    with ThreadPoolExecutor(6) as pool:
+        assert list(pool.map(go, range(6)))[0] == ("paid", order_id)
+    assert_books(PAID_AG, order_id, "paid")
+
+
+def test_a_forged_reference_neither_blocks_the_operator_nor_loses_the_payment(shop):
+    """The posted reference was wrong. The panel's own one is accepted with the bank order id."""
+    order_id, attempt, ref = shop.started(AG)
+    shop.bank.on["verify"] = ["61"]
+    shop.callback(attempt, ref, reference="999999")
+    extra = panel(order_id)
+    before = books()
+    assert review("paid", order_id, *extra) == 1
+    assert review("paid", order_id, *extra, "--bank-order-id", str(attempt + 1)) == 1
+    assert books() == before
+    assert review("paid", order_id, *extra, "--bank-order-id", str(attempt)) == 0
+    assert_books(PAID_AG, order_id, "paid")
 
 
 @pytest.mark.parametrize(
-    ("code", "reference"), [("34", None), ("11", "700001"), ("", None), ("017", None), ("0", None), ("0", "7" * 51)]
+    ("code", "reference"),
+    [
+        ("17", None),
+        ("17", "700001"),
+        ("34", None),
+        ("11", "700001"),
+        ("", None),
+        ("017", None),
+        ("0", None),
+        ("0", "7" * 51),
+    ],
 )
 def test_other_returns_do_not_prove_that_nothing_was_paid(shop, code, reference):
     draft = shop.order(SCL, key="tab-2")
@@ -927,24 +1019,25 @@ def test_other_returns_do_not_prove_that_nothing_was_paid(shop, code, reference)
     assert "proves nothing" in mellat_payments.unfinished_payments()[0]["next"]
 
 
-def test_a_canceled_return_that_cannot_be_recorded_leaves_the_page_open(shop, monkeypatch):
-    order_id, attempt, ref = shop.started(AG)
-    monkeypatch.setattr(purchase_gateway, "record_canceled_return", lambda *_args: 1 / 0)
-    assert shop.callback(attempt, ref, reference=None, code="17") == ("not_paid", order_id)
-    assert is_open(shop, order_id)
-
-
-def test_a_payment_arriving_after_a_canceled_return_is_never_lost(shop):
-    """Both pages were paid although the first came back canceled: each is its own purchase."""
+def test_a_late_payment_after_an_operators_release_is_completed_as_well(shop, capsys):
+    """The residual risk: a release can't revoke the bank link, so both pages can be paid."""
     draft = shop.order(SCL, key="tab-2")
     first, attempt, ref = shop.started(AG)
-    shop.callback(attempt, ref, reference=None, code="17")
+    release(first)
+    assert "Whether the old bank link can still be paid is not known" in capsys.readouterr().out
     assert shop.start(draft)["tracking_code"]
     assert shop.callback(attempt, ref) == ("paid", first)
     second = next(pk for pk in books()["attempts"] if pk != attempt)
     assert shop.callback(second, "REF2", reference="700002") == ("paid", draft)
     assert books()["capacity"] == {"AG": 20, "SCL": 10}
-    assert shop.callback(attempt, ref, reference=None, code="17") == ("conflict", first)
+
+
+def test_a_released_order_is_not_sent_to_the_bank_again(shop):
+    order_id, _attempt, _ref = shop.started(AG)
+    release(order_id)
+    for key in ("pay-1", "pay-2"):
+        assert "سفارش تازه" in shop.start(order_id, key=key)["error"]
+    assert (shop.bank.issued, is_open(shop, order_id)) == (1, False)
 
 
 def test_an_open_page_does_not_block_another_account(shop):
@@ -1072,7 +1165,7 @@ def test_operator_finds_it_was_not_paid_and_the_account_can_pay_again(shop, step
     age_payments()
     assert review("not-paid", order_id) == 0
     assert states(shop, order_id) == ("pending", False, False)
-    assert next_steps() == []
+    assert next_steps() == ["NONE"]
     # Reloading the old return page can neither revive the payment nor block the account again.
     shop.bank.calls.clear()
     assert shop.callback(attempt, ref) == ("conflict", order_id)
@@ -1081,6 +1174,19 @@ def test_operator_finds_it_was_not_paid_and_the_account_can_pay_again(shop, step
     second, attempt, ref = shop.started(SCL, key="order-2")
     assert shop.callback(attempt, ref, reference="700002") == ("paid", second)
     assert books()["capacity"] == {"SCL": 10}
+
+
+@pytest.mark.parametrize("step", ["verify", "settle"])
+def test_another_payment_on_a_released_link_is_not_lost(shop, step):
+    """What the operator closed was one payment, perhaps a forged one. The link itself may still work."""
+    order_id, attempt, ref = unclear(shop, step, "61")
+    release(order_id)
+    shop.bank.on["verify"] = ["unreachable"]
+    assert shop.callback(attempt, ref, reference="700005") == ("verification_pending", order_id)
+    assert states(shop, order_id) == ("pending", False, True)
+    assert UNCERTAIN in shop.call("ag_create_purchase_order", {"items": [SCL], "idempotency_key": "n"})["error"]
+    assert shop.callback(attempt, ref, reference="700005") == ("paid", order_id)
+    assert_books({**PAID_AG, "verifications": ["700005"]}, order_id, "paid")
 
 
 def test_asking_the_bank_again_restarts_the_waiting_time(shop):
