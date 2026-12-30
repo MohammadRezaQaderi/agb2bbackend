@@ -1,7 +1,8 @@
 """Who may reach a student in the games section.
 
-- The student: only their own data, and only while the student record is active.
-- ins / sch: progress and the group report of the students they own. Never notes, chapter requests or the
+- The student: only their own data, and only while the student record is active and their school, institute or
+  counselor has not switched the games off for them.
+- ins / sch: progress, the group report and the games switch of the students they own. Never notes, chapter requests or the
   "needs a talk" sign.
 - con: the students assigned to them, while both belong to the same institute or school.
 - ocon: the students assigned to them.
@@ -50,6 +51,20 @@ def is_active_student(session: Session, user_id: int) -> bool:
     return session.scalar(
         select(Student.user_id).where(Student.user_id == user_id, Student.is_archived == false())
     ) is not None
+
+
+def games_switches(session: Session, user_ids: list[int]) -> dict[int, bool]:
+    """The on/off switches of these students. A student without a row has the games."""
+    from helper.db.sqlalchemy.models import StudentGamesAccess
+
+    if not user_ids:
+        return {}
+    rows = session.execute(
+        select(StudentGamesAccess.stu_user_id, StudentGamesAccess.enabled).where(
+            StudentGamesAccess.stu_user_id.in_(user_ids)
+        )
+    )
+    return {user_id: bool(enabled) for user_id, enabled in rows}
 
 
 def counselor_of(session: Session, student_id: int) -> int | None:

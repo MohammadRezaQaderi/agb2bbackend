@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from games import content, criteria, economy, engine, recommend, safety, settings
-from games.access import counselor_of, is_active_student
+from games.access import counselor_of, games_switches, is_active_student
 from games.catalog import (
     BENCHMARK_GAMES, CHALLENGE_GAMES, GAMES, STARTER_GAMES, WORLDS, Game, main_path_end, public_game,
 )
@@ -78,6 +78,9 @@ def transactional(func_):
 def require_active(session: Session, user_id: int) -> None:
     if not is_active_student(session, user_id):
         raise GameError("بازی‌ها فقط برای حساب فعال دانش‌آموز باز است.", "inactive")
+    if not games_switches(session, [user_id]).get(user_id, True):
+        # Checked on every request of the student. Nothing is deleted: progress is there again when it is on.
+        raise GameError("بازی‌ها فعلاً برایت بسته است. پیشرفتت سر جایش می‌ماند.", "inactive")
 
 
 # ---------------------------------------------------------------- helpers

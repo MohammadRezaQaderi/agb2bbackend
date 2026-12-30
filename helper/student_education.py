@@ -56,17 +56,17 @@ def canonical_education_field(education_field: str | None) -> str | None:
 
 def validate_registration_education(education_level, education_field) -> tuple[str, str | None]:
     """Education of a newly registered student: first cycle has no field, second needs one."""
-    if education_level not in EDUCATION_LEVEL_IDS:
+    if not isinstance(education_level, str) or education_level not in EDUCATION_LEVEL_IDS:
         raise EducationValidationError("دوره تحصیلی انتخاب‌شده معتبر نیست.")
     if education_level == "first":
         return "first", None
-    if education_field not in EDUCATION_FIELD_IDS:
+    if not isinstance(education_field, str) or education_field not in EDUCATION_FIELD_IDS:
         raise EducationValidationError("رشته تحصیلی انتخاب‌شده معتبر نیست.")
     return "second", education_field
 
 
 def reject_education_change(stored_level, stored_field, requested_level, requested_field) -> None:
-    """Education is fixed at registration; an edit request may only repeat the stored values."""
+    """Education is fixed once the student has any access; an edit request may only repeat the stored values."""
     if requested_level not in (None, "") and requested_level != stored_level:
         raise EducationValidationError("دوره تحصیلی دانش‌آموز پس از ثبت‌نام قابل تغییر نیست.")
     if requested_field not in (None, "") and (

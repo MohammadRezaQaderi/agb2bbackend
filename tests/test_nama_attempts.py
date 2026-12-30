@@ -126,8 +126,23 @@ def nama_balance(engine):
     )
 
 
+def enable_next(package=PKG, stu=STU_INS):
+    """The student's counselor opens the next attempt after a completed one."""
+    return service.set_permissions({"stu_id": stu, "updates": [{"package": package, "restart": 1}]}, actor("con", CON))
+
+
+def has_completed():
+    with session_scope() as session:
+        return nama_attempts.last_completed_no(nama_attempts.attempts_of(session, STU_INS, PKG)) is not None
+
+
+def start_next():
+    data(enable_next())
+    return data(start())
+
+
 def run_attempt(value):
-    started = data(start())
+    started = start_next() if has_completed() else data(start())
     answer_all(value, started["attempt_id"] if started["attempt_no"] > 1 else None)
     return started
 
@@ -164,7 +179,7 @@ def test_ag_and_scl_start_once(env, package):
 def test_resume_consumes_nothing_and_works_with_no_quota_left(env):
     for value in (1, 2, 3):
         run_attempt(value)
-    fourth = data(start())
+    fourth = start_next()
     answer_all(4, fourth["attempt_id"], quizzes=QUIZZES[:1])
     assert entitlement(env["db"]) == (4, 4)  # nothing left to reserve
     again = data(start())
@@ -227,7 +242,7 @@ def _answers(engine, storage_kind):
 def test_attempts_keep_separate_answers_and_stale_pages_cannot_write(env):
     first = run_attempt(1)
     snapshot = _answers(env["db"], PKG)
-    second = data(start())
+    second = start_next()
     question = nama_attempts.quiz_question_ids(PKG, QUIZZES[0])[0]
     # Without naming attempt 2, a page left open on attempt 1 cannot write into attempt 2.
     assert submit(QUIZZES[0], question, 2)[2] == nama.MESSAGES["attempt_required"]
@@ -364,7 +379,7 @@ def test_jobs_must_match_their_attempt_and_legacy_payloads_mean_attempt_one(env,
     scheduler.redis.items.clear()
     scheduler.process_queue_item(json.dumps({"user_id": str(STU_INS), "kind": PKG}))
     assert report_body(env, 1)["history"] == 0
-    second = data(start())
+    second = start_next()
     with pytest.raises(ValueError):  # not completed yet
         scheduler.process_queue_item(
             json.dumps({"user_id": str(STU_INS), "kind": PKG, "attempt_id": second["attempt_id"]})
@@ -387,7 +402,7 @@ def test_history_lists_each_attempt_and_respects_the_report_flag(env, scheduler)
     for value in (1, 2):
         run_attempt(value)
         drain(scheduler)
-    data(start())
+    start_next()
     package = _history(service.student_get_history({"package": PKG}, student()))
     assert (package["attempts_allowed"], package["attempts_reserved"], package["attempts_completed"]) == (4, 3, 2)
     assert package["attempts_in_progress"] == 1 and package["attempts_remaining"] == 1
@@ -458,7 +473,7 @@ def test_student_download_needs_both_flags_and_managers_keep_access(env, client)
 def test_start_off_hides_package_from_student_history_and_entitlements(env, scheduler):
     run_attempt(1)
     drain(scheduler)
-    data(start())  # attempt 2 left unfinished
+    start_next()  # attempt 2 left unfinished
     before = _history(service.student_get_history({"package": PKG}, student()))
     permissions(STU_INS, PKG, start=0, report=1)
     history = data(service.student_get_history({}, student()))

@@ -23,12 +23,15 @@ from helper.db.sqlalchemy.models import (  # noqa: E402
     QuizLabel,
     SclScore,
     Student,
+    StudentGamesAccess,
     Token,
     User,
 )
 
 MSSQL = os.getenv("GAMES_TEST_MSSQL")
-HOST_TABLES = [m.__table__ for m in (User, Student, Consultant, OwnerConsultant, Token, QuizLabel, SclScore)]
+HOST_TABLES = [
+    m.__table__ for m in (User, Student, StudentGamesAccess, Consultant, OwnerConsultant, Token, QuizLabel, SclScore)
+]
 
 
 def _guard(connection):

@@ -17,6 +17,7 @@ REPORT_STATUS_MESSAGES = {
     "preparing": "تولید کارنامه تمام شده و فایل در حال آماده‌سازی است.",
     "failed": "تولید کارنامه با خطا روبه‌رو شده است. لطفا با پشتیبانی در ارتباط باشید.",
     "not_requested": "آزمون‌ها کامل شده‌اند، اما درخواست تولید کارنامه ثبت نشده است.",
+    "file_missing": "کارنامه تولید شده، اما فایل آن روی سرور پیدا نشد. لطفا با پشتیبانی در ارتباط باشید.",
     "not_available": "تولید این کارنامه هنوز در سامانه فعال نشده است.",
 }
 
@@ -169,6 +170,10 @@ def _base_status(
     return "not_requested"
 
 
+# While a new set is being made the download route refuses even an older file; say so here too.
+_JOB_RUNNING = (0, 1)
+
+
 def _product_status(report_statuses: list[str], fallback: str) -> str:
     if report_statuses and all(status == "ready" for status in report_statuses):
         return "ready"
@@ -180,6 +185,7 @@ def _product_status(report_statuses: list[str], fallback: str) -> str:
         "quiz_incomplete",
         "report_access_denied",
         "access_denied",
+        "file_missing",
         "not_requested",
         "not_available",
     ):
@@ -245,6 +251,7 @@ def build_student_report_catalog(
                 permission == 1
                 and report_permission == 1
                 and completed_quizzes >= quiz_count
+                and queue_statuses.get(package_name) not in _JOB_RUNNING
                 and file_available(package_name, report_definition["file_name"])
             ):
                 report_status = "ready"
@@ -338,6 +345,7 @@ def build_student_report_catalog(
             if (
                 report_permission == 1
                 and completed_quizzes >= quiz_count
+                and queue_statuses.get(package_name) not in _JOB_RUNNING
                 and file_available(package_name, file_name)
             ):
                 report_status = "ready"

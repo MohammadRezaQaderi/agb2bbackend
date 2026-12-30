@@ -34,6 +34,7 @@ from tests.test_nama_attempts import (
     permissions,
     run_attempt,
     start,
+    start_next,
     student,
     submit,
 )
@@ -342,7 +343,7 @@ def test_a_migrated_attempt_continues_where_it_stopped(env, quiz_one_done):  # n
 
 def test_a_repeated_psy_attempt_keeps_the_same_rules(env):  # noqa: F811
     first = run_attempt(1)
-    second = data(start())["attempt_id"]
+    second = start_next()["attempt_id"]
     opening = nama_attempts.quiz_question_ids(PKG, QUIZZES[0])
     count = q(env["db"], select(func.count()).select_from(QuizQuestionAnswer))
     later = nama_attempts.quiz_question_ids(PKG, QUIZZES[1])[0]

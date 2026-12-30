@@ -35,7 +35,7 @@ def _connection_string(database):
 
 
 def main() -> int:
-    from helper.db import db_creator
+    from helper.db import db_creator, nama_migration
 
     tool = _tool()
     for step in ("stop", "delete"):
@@ -48,6 +48,7 @@ def main() -> int:
             master.execute(f"ALTER DATABASE {DATABASE} SET ALLOW_SNAPSHOT_ISOLATION ON")
         connection = pyodbc.connect(_connection_string(DATABASE))
         db_creator.create_tables(connection, connection.cursor(), db_creator.DEFAULT_TABLES)
+        nama_migration.migration_student_games_access(connection, connection.cursor(), False)
         connection.commit()
         connection.close()
         environment = {**os.environ, "GAMES_TEST_MSSQL": _connection_string(DATABASE), "PYTHONIOENCODING": "utf-8"}

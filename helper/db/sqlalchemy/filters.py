@@ -3,6 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+PACKAGE_ACCESS_STATES = frozenset({"granted", "none"})
+PACKAGE_PROGRESS_STATES = frozenset({"not_started", "in_progress", "completed"})
+
+
 @dataclass(frozen=True)
 class StudentFilters:
     search: str | None = None
@@ -19,6 +23,9 @@ class StudentFilters:
     archive_state: str = "active"
     # None, "assigned" or "none": filter on whether the student holds a NAMA assignment.
     nama_state: str | None = None
+    # Both apply to ``package_name`` only. Access is the student's start permission inside the NAMA.
+    package_access: str | None = None
+    package_progress: str | None = None
 
     @classmethod
     def from_request(cls, request_data: dict | None) -> "StudentFilters":
@@ -40,6 +47,8 @@ class StudentFilters:
             archive_state = "archived" if _clean_bool(value("archived", "is_archived")) is True else "active"
         archived = archive_state == "archived"
         nama_state = _clean_string(value("nama_state"))
+        package_access = _clean_string(value("package_access"))
+        package_progress = _clean_string(value("package_progress"))
 
         return cls(
             search=_clean_string(value("search")),
@@ -54,6 +63,8 @@ class StudentFilters:
             archived=archived,
             archive_state=archive_state,
             nama_state=nama_state if nama_state in {"assigned", "none"} else None,
+            package_access=package_access if package_access in PACKAGE_ACCESS_STATES else None,
+            package_progress=package_progress if package_progress in PACKAGE_PROGRESS_STATES else None,
         )
 
 

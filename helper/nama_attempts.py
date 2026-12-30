@@ -78,6 +78,10 @@ nama.MESSAGES.update(
     }
 )
 
+# Completed once in total per student. Every other assessment may be repeated within its quota, but
+# each next attempt needs the counselor's permission (NamaEntitlement.restart_after_attempt).
+SINGLE_COMPLETION = frozenset({"PSY_MBTI", "PSY_NEO", "PSY_EQ_IQ", "PSY_NEEDS", "PSY_GARDNER"})
+
 REPORT_WAITING = ("pending", "queued")
 STALE_PENDING_SECONDS = 120
 
@@ -88,14 +92,18 @@ _schema_ok = False
 
 
 def schema_ready(engine) -> bool:
-    """True when every NAMA table exists; NAMA refuses to act on an incomplete schema."""
+    """True when every NAMA table and later column exists; NAMA refuses to act on an incomplete schema."""
     global _schema_ok
     if _schema_ok:
         return True
     from helper.db.nama_migration import REQUIRED_TABLES
 
     inspector = inspect(engine)
-    _schema_ok = all(inspector.has_table(name) for name in REQUIRED_TABLES)
+    _schema_ok = (
+        all(inspector.has_table(name) for name in REQUIRED_TABLES)
+        and inspector.has_table("student_games_access")
+        and any(column["name"] == "restart_after_attempt" for column in inspector.get_columns("nama_entitlement"))
+    )
     return _schema_ok
 
 
@@ -241,6 +249,39 @@ def _locked_entitlement(session: Session, stu_user_id: int, package_name: str) -
     return row
 
 
+def last_completed_no(attempts: list[NamaPackageAttempt]) -> int | None:
+    return max((attempt.attempt_no for attempt in attempts if attempt.state == "completed"), default=None)
+
+
+def start_state(entitlement: NamaEntitlement, attempts: list[NamaPackageAttempt]) -> str:
+    """What starting this package means now, apart from the start flag.
+
+    in_progress        resume the unfinished attempt; always allowed, its quota is already reserved
+    single_completion  completed, and this package is completed only once
+    quota_exhausted    no attempt left
+    restart_required   completed, and no manager of the student has enabled the next attempt
+    available          a new attempt may start
+    """
+    if any(attempt.state == "in_progress" for attempt in attempts):
+        return "in_progress"
+    done = last_completed_no(attempts)
+    if done is not None and entitlement.package_name in SINGLE_COMPLETION:
+        return "single_completion"
+    if entitlement.attempts_used >= entitlement.attempts_allowed:
+        return "quota_exhausted"
+    if done is not None and entitlement.restart_after_attempt != done:
+        return "restart_required"
+    return "available"
+
+
+def usable_attempts(entitlement: NamaEntitlement) -> int:
+    """Attempts that can still be started one day. The stored quota is not changed."""
+    allowed = entitlement.attempts_allowed
+    if entitlement.package_name in SINGLE_COMPLETION:
+        allowed = min(allowed, 1)
+    return max(allowed - entitlement.attempts_used, 0)
+
+
 # --------------------------------------------------------------------------- legacy adoption
 
 
@@ -295,6 +336,10 @@ def start_attempt(session: Session, stu_user_id: int, package_name: Any) -> dict
     current = _open_attempt(session, stu_user_id, package_name)
     if current is not None:
         return {**view(current), "resumed": True}
+    # The entitlement row is locked above, so two starts can never pass this check together.
+    state = start_state(entitlement, attempts_of(session, stu_user_id, package_name))
+    if state != "available":
+        raise nama.NamaError(state)
     attempt_no = nama.reserve_attempt(session, stu_user_id, package_name)  # raises quota_exhausted
     attempt = NamaPackageAttempt(
         stu_user_id=stu_user_id,
@@ -617,6 +662,56 @@ def earlier_results(session: Session, attempt: NamaPackageAttempt) -> list[dict[
 
 # --------------------------------------------------------------------------- history and downloads
 
+_FILE_STATUS = {
+    "pending": "queued",
+    "queued": "queued",
+    "generating": "generating",
+    "failed": "failed",
+    "ready": "file_missing",  # only when the file is not there
+    "none": "not_requested",
+}
+
+
+def report_files(
+    attempt: NamaPackageAttempt, phone: str, file_exists: Callable[[str, str, str], bool]
+) -> list[dict[str, Any]]:
+    """Every PDF this PSY attempt should have, with its real state. For managers only.
+
+    The state is the one the download route acts on: while a set is being made an older file is
+    not offered, and a failed job with an older complete set still offers that set.
+    """
+    from helper.constants import PSY_PACKAGE_TITLES
+    from helper.psy_reports import REPORT_FILES
+    from helper.report_catalog import PSY_REPORT_KINDS, REPORT_STATUS_MESSAGES
+
+    name = attempt.package_name
+    title = PSY_PACKAGE_TITLES.get(name, name)
+    entries = []
+    for key, file_name in REPORT_FILES.get(name, {}).items():
+        if attempt.state != "completed":
+            status = "quiz_incomplete"
+        elif attempt.report_status not in ("pending", "queued", "generating") and file_exists(
+            attempt.storage_kind, file_name, phone
+        ):
+            status = "ready"
+        else:
+            status = _FILE_STATUS[attempt.report_status]
+        kind = PSY_REPORT_KINDS[key]
+        entries.append(
+            {
+                "report": key,
+                "title": kind["title"].format(title=title),
+                "file_name": file_name,
+                "download_name": f"{kind['download'].format(title=title)}.pdf",
+                "download_action": f"get_psy_pdf/{phone}/{name}/{key}",
+                "attempt_no": attempt.attempt_no,
+                "status": status,
+                "status_message": REPORT_STATUS_MESSAGES[status],
+                "can_download": status == "ready",
+            }
+        )
+    return entries
+
 
 def history(
     session: Session,
@@ -677,18 +772,26 @@ def history(
                             }
                         )
             item["reports"] = reports
+            if not student_api:
+                item["report_files"] = report_files(attempt, phone, file_exists)
             items.append(item)
         completed = sum(1 for attempt in attempts if attempt.state == "completed")
         in_progress = sum(1 for attempt in attempts if attempt.state == "in_progress")
+        state = start_state(entitlement, attempts)
+        start = _start_flag(session, stu_user_id, name)
+        if student_api and state == "restart_required":
+            start = 0  # to the student this is the same as "start is off"
         packages.append(
             {
                 "package": name,
+                "single_completion": name in SINGLE_COMPLETION,
+                "start_state": state,
                 "attempts_allowed": entitlement.attempts_allowed,
                 "attempts_reserved": entitlement.attempts_used,
                 "attempts_completed": completed,
                 "attempts_in_progress": in_progress,
-                "attempts_remaining": max(entitlement.attempts_allowed - entitlement.attempts_used, 0),
-                "start": _start_flag(session, stu_user_id, name),
+                "attempts_remaining": usable_attempts(entitlement),
+                "start": start,
                 "report": _report_flag(session, stu_user_id, name),
                 "attempts": items,
             }

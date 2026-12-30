@@ -10,6 +10,7 @@ from games_samples import PERFECT
 from sqlalchemy import func, select
 
 from games import actions, service
+from games.access import games_switches
 from games.models import Approval, Assignment, PrivateNote, Round
 from helper.db.sqlalchemy.models import Student
 from helper.db.sqlalchemy.session import session_scope
@@ -220,3 +221,61 @@ def test_the_help_card_is_never_held_back_by_the_rate_limit(student, ask, monkey
     assert ask(student, "ags_api", "insert", "game_note_save", game_id="e2", body="امروز خوب بود")["code"] == "rate"
     worrying = ask(student, "ags_api", "insert", "game_note_save", game_id="e2", body="کاش مرده بودم")
     assert data_of(worrying)["help"]["message"]
+
+
+# ------------------------------------------------------------------------------- the counselor's switch
+
+
+def test_the_switch_closes_every_student_route_and_keeps_progress(world, staff, ask):
+    def coins():
+        return data_of(ask(world.student, "ags_api", "select", "game_hub"))
+
+    before = coins()
+    answer = data_of(staff(world.con, "update", "game_access_set", student_id=world.student, enabled=False))
+    assert answer == {"student_id": world.student, "enabled": False}
+    for kind, action in STUDENT_ACTIONS:
+        refused = ask(world.student, "ags_api", kind, action, game_id="m1")
+        assert refused["error"] and refused["code"] == "inactive", (action, refused)
+    data_of(ask(world.own, "ags_api", "select", "game_hub"))  # nobody else is affected
+    assert data_of(staff(world.con, "select", "game_student_detail", student_id=world.student))
+    data_of(staff(world.con, "update", "game_access_set", student_id=world.student, enabled=True))
+    after = coins()
+    assert after == before
+
+
+def test_the_students_school_institute_and_counselor_move_the_switch(world, staff, ask):
+    for user, student in (
+        (world.school, world.student),
+        (world.con, world.student),
+        (world.other_school, world.stranger),  # an institute
+        (world.ocon, world.own),
+    ):
+        for enabled in (False, True):
+            answer = data_of(staff(user, "update", "game_access_set", student_id=student, enabled=enabled))
+            assert answer == {"student_id": student, "enabled": enabled}
+            assert bool(ask(student, "ags_api", "select", "game_hub").get("error")) is not enabled
+    # Only the switch was opened to the owning accounts, not the counselor's own tools.
+    assert staff(world.school, "update", "game_assign_set", student_id=world.student, games=["m1"])["error"]
+
+
+def test_a_wrongly_assigned_counselor_does_not_reach_another_school(world, staff):
+    with session_scope() as session:
+        session.get(Student, world.stranger).consultant_user_id = world.con
+    try:
+        assert staff(world.con, "update", "game_access_set", student_id=world.stranger, enabled=False)["error"]
+    finally:
+        with session_scope() as session:
+            session.get(Student, world.stranger).consultant_user_id = world.other_con
+
+
+def test_nobody_else_moves_the_switch(world, staff):
+    for user in (world.other_school, world.colleague, world.other_con, world.ocon, world.student):
+        answer = staff(user, "update", "game_access_set", student_id=world.student, enabled=False)
+        assert answer["error"], user
+    for bad in (None, 0, "false"):
+        assert staff(world.con, "update", "game_access_set", student_id=world.student, enabled=bad)["error"]
+    with session_scope() as session:
+        assert games_switches(session, [world.student]) == {}
+    data_of(staff(world.ocon, "update", "game_access_set", student_id=world.own, enabled=False))
+    with session_scope() as session:
+        assert games_switches(session, [world.own, world.student]) == {world.own: False}

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import Select, and_, case, exists, func, or_, select
+from sqlalchemy import Select, and_, case, exists, func, not_, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from helper.db.sqlalchemy.filters import StudentFilters
@@ -13,6 +13,8 @@ from helper.db.sqlalchemy.models import (
     Consultant,
     Institute,
     NamaAssignment,
+    NamaEntitlement,
+    NamaPackageAttempt,
     Notification,
     NotificationRead,
     OwnerConsultant,
@@ -120,7 +122,9 @@ def student_list_statement(
     if filters.city:
         statement = statement.where(Student.city == filters.city)
 
-    if filters.package_name:
+    if filters.package_name and (filters.package_access or filters.package_progress):
+        statement = statement.where(*_nama_package_conditions(filters))
+    elif filters.package_name:
         access_conditions = [
             StudentPackageAccess.stu_user_id == Student.user_id,
             StudentPackageAccess.package_name == filters.package_name.upper(),
@@ -139,6 +143,56 @@ def student_list_statement(
         sort_by=sort_by,
         sort_direction=sort_direction,
     )
+
+
+def _nama_package_conditions(filters: StudentFilters) -> list:
+    """One package's access and progress. The current state is the unfinished attempt, else the
+    completed ones; a package outside the student's NAMA has no progress at all."""
+    package = str(filters.package_name).strip().upper()
+    entitled = (
+        select(NamaEntitlement.id)
+        .where(
+            NamaEntitlement.stu_user_id == Student.user_id,
+            NamaEntitlement.package_name == package,
+            NamaEntitlement.attempts_allowed > 0,
+        )
+        .exists()
+    )
+
+    def attempt(*conditions):
+        return (
+            select(NamaPackageAttempt.id)
+            .where(
+                NamaPackageAttempt.stu_user_id == Student.user_id,
+                NamaPackageAttempt.package_name == package,
+                *conditions,
+            )
+            .exists()
+        )
+
+    result = []
+    if filters.package_access:
+        granted = and_(
+            entitled,
+            select(StudentPackageAccess.id)
+            .where(
+                StudentPackageAccess.stu_user_id == Student.user_id,
+                StudentPackageAccess.package_name == package,
+                StudentPackageAccess.permission == 1,
+            )
+            .exists(),
+        )
+        result.append(granted if filters.package_access == "granted" else not_(granted))
+    if filters.package_progress:
+        is_open = attempt(NamaPackageAttempt.state == "in_progress")
+        result.append(entitled)
+        if filters.package_progress == "in_progress":
+            result.append(is_open)
+        elif filters.package_progress == "completed":
+            result += [not_(is_open), attempt(NamaPackageAttempt.state == "completed")]
+        else:
+            result.append(not_(attempt()))
+    return result
 
 
 def _word_search_condition(value: str, *columns):

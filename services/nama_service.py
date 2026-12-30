@@ -229,7 +229,11 @@ def get_dashboard(request_data: dict, user_info: dict) -> dict:
         actor = _user(user_info)
         with session_scope() as session:
             return nama_overview.dashboard(
-                session, role=actor.role or "", user_id=actor.actor_id, range_days=request_data.get("range_days", 30)
+                session,
+                role=actor.role or "",
+                user_id=actor.actor_id,
+                range_days=request_data.get("range_days", 30),
+                include_trend=request_data.get("include_trend") is not False,
             )
 
     return _guarded("SELECT", work)

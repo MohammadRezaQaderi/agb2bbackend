@@ -796,6 +796,19 @@ class NamaEntitlement(Base, TimestampMixin):
     attempts_allowed: Mapped[int] = mapped_column(Integer, nullable=False)
     attempts_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     origin: Mapped[str] = mapped_column(String(20), nullable=False, default="allocation")
+    # Number of the completed attempt after which the counselor enabled the next one. It stops
+    # matching as soon as that next attempt is completed, so every enabling is used once.
+    restart_after_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class StudentGamesAccess(Base, TimestampMixin):
+    """A counselor's games switch for one student. No row means the games are open (the default)."""
+
+    __tablename__ = "student_games_access"
+
+    stu_user_id: Mapped[int] = mapped_column(ForeignKey("stu.user_id"), primary_key=True, autoincrement=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    changed_by: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 
@@ -922,6 +935,7 @@ __all__ = [
     "HedayatField",
     "UsingDiscount",
     "NamaAccountPolicy",
+    "StudentGamesAccess",
     "NamaAssignment",
     "NamaEntitlement",
     "NamaPackageAttempt",
