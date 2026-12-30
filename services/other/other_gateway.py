@@ -1,6 +1,7 @@
 import logging
 
 import config
+from helper import mellat_test_mode
 from helper.db.sqlalchemy import session_scope
 from helper.db.sqlalchemy.queries.students import get_student_access_for_relation
 from helper.request_validation import validate_request_data_fields
@@ -121,7 +122,7 @@ def get_assessment_price_catalog(request_data, user_info):
     if user_info.get("role") not in PURCHASER_ROLES:
         return not_method_access_return()
     catalog = public_price_catalog()
-    catalog["payment_enabled"] = bool(config.MELLAT_ENABLED)
+    catalog["payment_enabled"] = bool(config.MELLAT_ENABLED) and not mellat_test_mode.applies()
     return service_response(
         "SELECT",
         get_tracking_code(),
@@ -134,11 +135,16 @@ def quote_assessment_price(request_data, user_info):
     if user_info.get("role") not in PURCHASER_ROLES:
         return not_method_access_return()
     try:
+        if mellat_test_mode.applies():
+            mellat_test_mode.require_account(user_info)
+            mellat_test_mode.quote(None)  # single assessments are not part of the test
         quote = quote_assessment(
             request_data.get("product_id"),
             request_data.get("quantity"),
             request_data.get("assessment_name"),
         )
+    except mellat_test_mode.TestPaymentRefused as exc:
+        return {**error_response("SELECT", str(exc)), "error_code": exc.code, **exc.details}
     except ProductUnavailableError as exc:
         response = error_response("SELECT", str(exc))
         response["error_code"] = "PRODUCT_UNAVAILABLE"
@@ -153,7 +159,13 @@ def quote_purchase_cart_action(request_data, user_info):
     if user_info.get("role") not in PURCHASER_ROLES:
         return not_method_access_return()
     try:
+        if mellat_test_mode.applies():
+            mellat_test_mode.require_account(user_info)
+            with session_scope() as session:
+                mellat_test_mode.require_unused(session, user_info["user_id"])
         quote = quote_purchase_cart(request_data.get("items"))
+    except mellat_test_mode.TestPaymentRefused as exc:
+        return {**error_response("SELECT", str(exc)), "error_code": exc.code, **exc.details}
     except ProductUnavailableError as exc:
         response = error_response("SELECT", str(exc))
         response["error_code"] = "PRODUCT_UNAVAILABLE"

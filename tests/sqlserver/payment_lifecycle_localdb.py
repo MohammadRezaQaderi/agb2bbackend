@@ -3,7 +3,7 @@
 Not collected by a plain pytest run, because it needs Windows and LocalDB. CI runs it as:
     python -m pytest tests/sqlserver/payment_lifecycle_localdb.py
 It creates its own LocalDB instance and removes it. All rows are synthetic and the bank is fake.
-Every test of tests/test_payment_lifecycle.py runs here too, on the real purchase schema.
+Every test of tests/test_payment_lifecycle.py and tests/test_mellat_test_mode.py runs here too, on the real purchase schema.
 """
 
 import shutil
@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import test_payment_lifecycle as lifecycle
+from test_mellat_test_mode import *  # noqa: F403 - collects its tests here
 from test_payment_lifecycle import *  # noqa: F403 - collects its tests here
 
 from helper import nama_pricing

@@ -198,6 +198,7 @@ def open_shop(engine, monkeypatch):
         "MELLAT_TERMINAL_ID": "1",
         "MELLAT_CALLBACK_URL": "https://api.example.test/ag_api/payment/mellat/callback",
         "MELLAT_RETURN_URL": "https://app.example.test/payment/result",
+        "DB_DATABASE": "SYNTHETIC",  # on the real test database only the restricted test may use the bank
         "NAMA_ENABLED": False,
         "NAMA_PRICE_TIERS": ((1, 1000),),
     }.items():

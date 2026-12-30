@@ -155,6 +155,8 @@ Optional:
 
 Credentials have no source-code defaults. Do not copy secrets into Git or print them in deployment logs. Existing AGUserBackend environment variable names may be reused by the deployment secret store, but the B2B process must receive them explicitly.
 
+On `AGB2B_COPY` payment opens only through the restricted test (`AG_MELLAT_TEST_MODE`): listed accounts, one approved purchase, a fixed total of 10,000 toman. See `docs/MELLAT-TEST-ROLLOUT.md`. Production doesn't use those settings.
+
 ## Important boundaries
 
 - No migration is added in this phase; it uses PaymentAttempt.id for the bank SaleOrderId and existing provider/reference columns.

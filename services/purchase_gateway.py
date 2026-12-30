@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 import config
+from helper import mellat_test_mode
 from helper.assessment_pricing import PURCHASER_ROLES, nama_price_tiers
 from helper.db.sqlalchemy.models import PaymentAttempt, PaymentVerification, PurchaseOrder
 from helper.db.sqlalchemy.session import create_session, session_scope
@@ -57,7 +58,7 @@ MELLAT_REDIRECT_HOSTS = {"mellat": {"bpm.shaparak.ir"}}
 def create_purchase_order_action(request_data, user_info):
     if user_info.get("role") not in PURCHASER_ROLES:
         return error_response("INSERT", "خریدار مجاز نیست.")
-    if config.NAMA_ENABLED and nama_price_tiers() is None:
+    if config.NAMA_ENABLED and not mellat_test_mode.applies() and nama_price_tiers() is None:
         # Old AG/SCL/PSY products are closed at the NAMA cutover; NAMA checkout opens only
         # once the owner configures valid NAMA price tiers (the quote enforces NAMA-only).
         return error_response("INSERT", "قیمت نما هنوز تعیین نشده است؛ خرید نما فعلاً ممکن نیست.")

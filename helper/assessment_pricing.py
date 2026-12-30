@@ -208,7 +208,10 @@ def nama_price_schedule_version() -> str:
 def quote_purchase_cart(items: list[dict], session=None) -> dict:
     """Quote legacy AG/SCL tiers and PSY assessments with existing server rules."""
     import config
+    from helper import mellat_test_mode
 
+    if mellat_test_mode.applies():
+        return mellat_test_mode.quote(items)
     if config.NAMA_ENABLED:
         return quote_nama_cart(items, session)
     if not isinstance(items, list) or not items:

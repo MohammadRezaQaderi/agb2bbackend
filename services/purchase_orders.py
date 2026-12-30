@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 import config
+from helper import mellat_test_mode
 from helper.assessment_pricing import (
     NAMA_PRICE_SOURCE,
     NAMA_PRODUCT,
@@ -138,6 +139,7 @@ def create_purchase_order(
     role = user_info.get("role")
     if role not in PURCHASER_ROLES or type(user_id) is not int or user_id <= 0:
         raise PermissionError("خریدار مجاز نیست.")
+    mellat_test_mode.require_account(user_info)
     if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 100:
         raise ValueError("کلید تکرارپذیری سفارش معتبر نیست.")
     if not isinstance(items, list) or not items:
@@ -164,6 +166,7 @@ def create_purchase_order(
             raise OrderConflictError("این کلید قبلاً برای سفارش دیگری استفاده شده است.")
         return prior
     _require_no_unfinished_payment(session, user_id)
+    mellat_test_mode.require_unused(session, user_id)
 
     quote_items = [
         {
@@ -352,7 +355,7 @@ def purchase_order_summaries(
 def _line_schedule_version(line: Mapping[str, Any]) -> str:
     if line["price_source"] == "assessment_price_schedule":
         return PRICE_SCHEDULE_VERSION
-    if line["price_source"] == NAMA_PRICE_SOURCE:
+    if line["price_source"] in (NAMA_PRICE_SOURCE, mellat_test_mode.PRICE_SOURCE):
         # Taken from the same pricing read as the line's unit price.
         return line.get("price_schedule_version") or nama_price_schedule_version()
     return "legacy-package-catalog"
@@ -506,6 +509,7 @@ def create_payment_attempt(
     *,
     now: datetime | None = None,
 ) -> PaymentAttempt:
+    mellat_test_mode.require_account(user_info)
     order = _locked_order(session, order_id)
     if (
         order is None
@@ -513,12 +517,14 @@ def create_payment_attempt(
         or user_info.get("role") not in PURCHASER_ROLES
     ):
         raise PermissionError("به این سفارش دسترسی ندارید.")
+    mellat_test_mode.require_payable(order)
     require_current_products(session, order.order_id)
     _require_no_confirmed_payment(session, order)
     # Held until the link is recorded, also while the bank issues it, and taken before anything is
     # written: two starts of one account can neither both pass nor wait for each other's rows.
     _lock_account(session, order.purchaser_user_id)
     _require_no_unfinished_payment(session, order.purchaser_user_id, order.order_id)
+    mellat_test_mode.require_unused(session, order.purchaser_user_id, order.order_id)
     timestamp = now or _utc_now()
     if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 100:
         raise ValueError("کلید تکرارپذیری پرداخت معتبر نیست.")
