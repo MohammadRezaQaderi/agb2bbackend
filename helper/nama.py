@@ -32,6 +32,7 @@ from helper.db.sqlalchemy.models import (
     Capacity,
     CapacityLog,
     CapacityPackage,
+    Consultant,
     NamaAccountPolicy,
     NamaAssignment,
     NamaEntitlement,
@@ -43,8 +44,6 @@ from helper.db.sqlalchemy.models import (
 )
 
 CAPACITY_ROLES = frozenset({"ins", "sch", "ocon"})
-# Only the student's own counselor opens the next attempt after a completed one.
-COUNSELOR_ROLES = frozenset({"con", "ocon"})
 MANAGER_RELATION = {
     "ins": "owner_user_id",
     "sch": "owner_user_id",
@@ -72,10 +71,9 @@ MESSAGES = {
     "not_entitled": "این دانش‌آموز مجوز این آزمون را ندارد.",
     "quota_exhausted": "سهمیه این آزمون برای دانش‌آموز تمام شده است.",
     "single_completion": "این آزمون فقط یک بار قابل انجام است و قبلاً تکمیل شده است.",
-    "restart_required": "برای شروع نوبت بعدی، مشاور باید آن را فعال کند.",
+    "restart_required": "برای شروع نوبت بعدی، مدرسه، مؤسسه یا مشاور باید آن را فعال کند.",
     "attempt_open": "دانش‌آموز یک نوبت ناتمام دارد و می‌تواند همان را ادامه دهد.",
     "restart_not_needed": "دانش‌آموز هنوز نوبتی را تکمیل نکرده است؛ نیازی به فعال‌سازی نوبت بعدی نیست.",
-    "counselor_only": "فعال‌سازی نوبت بعدی فقط با مشاور دانش‌آموز است.",
     "busy": "درخواست هم‌زمان دیگری در حال انجام است؛ لطفاً دوباره تلاش کنید.",
 }
 
@@ -640,11 +638,13 @@ def _sync_access_json(student: Student, package_name: str, flags: Mapping[str, i
 def set_permissions(session: Session, actor: Actor, stu_user_id: Any, updates: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Toggle start/report flags inside the student's entitlement. Never touches inventory.
 
-    ``restart`` is a separate, counselor-only permission: it opens exactly one next attempt after a
-    completed one. Turning ``start`` off and on never does that.
+    ``restart`` is a separate permission: it opens exactly one next attempt after a completed one.
+    Turning ``start`` off and on never does that.
     """
     student = authorize_manager(session, actor, stu_user_id)
     updates = list(updates or [])
+    if any(isinstance(item, Mapping) and item.get("restart") is not None for item in updates):
+        _require_same_owner(session, actor, student)
     if not updates:
         raise NamaError("invalid", "updates is required")
     entitlements = _entitlements(session, student.user_id)
@@ -661,8 +661,6 @@ def set_permissions(session: Session, actor: Actor, stu_user_id: Any, updates: I
         restart = None if item.get("restart") is None else int(_flag(item["restart"]))
         if start is None and report is None and restart is None:
             raise NamaError("invalid", "start, report or restart is required")
-        if restart is not None and actor.role not in COUNSELOR_ROLES:
-            raise NamaError("counselor_only", {"package": package_name})
         planned.append((package_name, start, report, restart))
     result = {}
     for name, start, report, restart in planned:
@@ -672,6 +670,18 @@ def set_permissions(session: Session, actor: Actor, stu_user_id: Any, updates: I
                 start = 1  # an enabled next attempt must also be startable
         result[name] = _set_flags(session, student, name, start=start, report=report)
     return {"stu_id": student.user_id, "packages": result}
+
+
+def _require_same_owner(session: Session, actor: Actor, student: Student) -> None:
+    """A school's or institute's counselor acts for that account only, as in ``games.access``.
+
+    The student edit form does not check it, so a wrong assignment must not open another school's student.
+    """
+    if actor.role != "con":
+        return
+    owner = session.scalar(select(Consultant.owner_user_id).where(Consultant.user_id == actor.actor_id))
+    if owner is None or owner != student.owner_user_id:
+        raise NamaError("student_not_found")
 
 
 def _set_restart(session: Session, actor: Actor, student: Student, package_name: str, *, enable: bool) -> None:
@@ -684,6 +694,8 @@ def _set_restart(session: Session, actor: Actor, student: Student, package_name:
     attempts = nama_attempts.attempts_of(session, student.user_id, package_name)
     done = nama_attempts.last_completed_no(attempts)
     if enable:
+        if student.is_archived:
+            raise NamaError("student_archived")
         state = nama_attempts.start_state(entitlement, attempts)
         if state == "in_progress":
             raise NamaError("attempt_open", {"package": package_name})

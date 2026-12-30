@@ -259,7 +259,7 @@ def start_state(entitlement: NamaEntitlement, attempts: list[NamaPackageAttempt]
     in_progress        resume the unfinished attempt; always allowed, its quota is already reserved
     single_completion  completed, and this package is completed only once
     quota_exhausted    no attempt left
-    restart_required   completed, and the counselor has not enabled the next attempt
+    restart_required   completed, and no manager of the student has enabled the next attempt
     available          a new attempt may start
     """
     if any(attempt.state == "in_progress" for attempt in attempts):
@@ -780,7 +780,7 @@ def history(
         state = start_state(entitlement, attempts)
         start = _start_flag(session, stu_user_id, name)
         if student_api and state == "restart_required":
-            start = 0  # to the student this is the same as "waiting for the counselor"
+            start = 0  # to the student this is the same as "start is off"
         packages.append(
             {
                 "package": name,

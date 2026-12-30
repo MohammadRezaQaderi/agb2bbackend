@@ -74,7 +74,8 @@ def fetch_students_for_request(
 def _with_nama(session: Session, students: list[dict], request_data: dict) -> list[dict]:
     """Under NAMA every list row carries a compact assignment/entitlement summary, batch
     loaded for the whole page (no per-row queries). Legacy mode returns rows unchanged.
-    ``summary_package`` adds the same details for one chosen راه‌نما package."""
+    ``summary_package`` adds the same details for one chosen راه‌نما package, ``report_states``
+    the real state of the report files (it looks at the disk, so only the access page asks)."""
     import config
 
     if not config.NAMA_ENABLED:
@@ -82,6 +83,10 @@ def _with_nama(session: Session, students: list[dict], request_data: dict) -> li
     from helper import nama_overview
 
     nama_overview.attach_summaries(session, students, package=request_data.get("summary_package"))
+    if request_data.get("report_states") is True:
+        from helper.nama_report_state import attach_report_states
+
+        attach_report_states(session, students, package=request_data.get("summary_package"))
     if config.GAMES_ENABLED:
         from games.access import games_switches
 

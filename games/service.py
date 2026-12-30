@@ -80,7 +80,7 @@ def require_active(session: Session, user_id: int) -> None:
         raise GameError("بازی‌ها فقط برای حساب فعال دانش‌آموز باز است.", "inactive")
     if not games_switches(session, [user_id]).get(user_id, True):
         # Checked on every request of the student. Nothing is deleted: progress is there again when it is on.
-        raise GameError("مشاورت فعلاً بازی‌ها را برایت بسته است. پیشرفتت سر جایش می‌ماند.", "inactive")
+        raise GameError("بازی‌ها فعلاً برایت بسته است. پیشرفتت سر جایش می‌ماند.", "inactive")
 
 
 # ---------------------------------------------------------------- helpers

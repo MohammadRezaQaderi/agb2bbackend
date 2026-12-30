@@ -23,6 +23,7 @@ from helper.db import db_creator, live_migration, nama_migration
 from helper.db.sqlalchemy.filters import StudentFilters
 from helper.db.sqlalchemy.models import StudentGamesAccess
 from helper.db.sqlalchemy.queries.students import student_list_statement
+from helper.nama_report_state import attach_report_states
 
 pyodbc.pooling = False
 INSTANCE = "AGB2BNamaAccessTest"
@@ -35,6 +36,7 @@ INSERT users (user_id, phone, password, role) VALUES (1, '1', 'x', 'ins'), (4, '
 SET IDENTITY_INSERT users OFF;
 INSERT stu (user_id, first_name, last_name, access, owner_user_id, consultant_user_id)
 SELECT user_id, N'Synthetic', N'S', N'{}', 1, 4 FROM users WHERE role = 'stu';
+INSERT con (user_id, first_name, last_name, owner_user_id) VALUES (4, N'Synthetic', N'C', 1);
 """
 
 
@@ -150,7 +152,8 @@ def test_next_attempt_rule_filters_and_dashboard(engine):
     finish(engine)
     assert listed(engine, package_progress="completed") == {101}
     refused("restart_required", lambda: start(engine, 101, PKG))
-    refused("counselor_only", lambda: restart(engine, PKG, "ins", INS))
+    refused("student_not_found", lambda: restart(engine, PKG, "ins", 999999))
+    restart(engine, PKG, "ins", INS)  # the owning account and the assigned counselor may both do it
     restart(engine, PKG)
 
     # Six real connections at once: the entitlement row lock lets exactly one attempt open.
@@ -184,6 +187,16 @@ def test_next_attempt_rule_filters_and_dashboard(engine):
     assert [view["components"][key]["access"] for key in ("AG", "SCL", "PSY")] == [2, 2, 2]
     summary = run(engine, lambda s: nama_overview.list_summaries(s, STUDENTS, PKG))
     assert summary[101]["selected"]["start_state"] == "restart_required"
+
+    def report_rows(session):
+        rows = [{"user_id": stu, "phone": f"0912{stu}", "education_level": "first"} for stu in STUDENTS]
+        nama_overview.attach_summaries(session, rows, PKG)
+        attach_report_states(session, rows, PKG)
+        return {row["user_id"]: row["nama"] for row in rows}
+
+    states = run(engine, report_rows)[101]
+    assert states["selected"]["report_state"]["status"] == "not_requested"
+    assert states["packages"]["AG"]["report_state"]["status"] == "quiz_incomplete"
 
 
 def test_games_switch_defaults_to_open(engine):
