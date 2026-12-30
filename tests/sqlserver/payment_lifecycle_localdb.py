@@ -94,6 +94,8 @@ def shop(server, monkeypatch):
         cursor.execute(f"DELETE dbo.{table}")
     connection.commit()
     db_creator.create_purchase_schema(connection, cursor)
+    nama_migration.migration_allow_nama_order_items(connection, cursor, False)
+    connection.commit()
     connection.close()
     engine = create_engine("mssql+pyodbc://", creator=lambda: pyodbc.connect(url(), timeout=30), hide_parameters=True)
     yield lifecycle.open_shop(engine, monkeypatch)
