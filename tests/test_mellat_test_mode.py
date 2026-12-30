@@ -8,15 +8,15 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+import test_payment_lifecycle as lifecycle
 from sqlalchemy import select
+from test_payment_lifecycle import NAMA, books, shop  # noqa: F401 - shop is a fixture
 
 import config
-import test_payment_lifecycle as lifecycle
 from helper import mellat_test_mode
 from helper.db.sqlalchemy.models import ApiLog, PurchaseOrder, PurchaseOrderItem, User
 from helper.db.sqlalchemy.session import session_scope
 from scripts import mellat_test_status
-from test_payment_lifecycle import NAMA, books, shop  # noqa: F401 - shop is a fixture
 
 DENIED = "پرداخت آزمایشی برای این حساب در دسترس نیست."
 SITE = "https://testproject1.baazmoon.com"
