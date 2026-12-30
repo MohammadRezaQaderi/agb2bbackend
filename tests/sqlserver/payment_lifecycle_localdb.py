@@ -72,6 +72,9 @@ def server():
         live_migration.ensure_migration_log_table(connection, cursor, False)
         for migration in nama_migration.NAMA_MIGRATIONS:
             migration.apply(connection, cursor, False)
+        # No price is published here; without this row the configured synthetic price applies.
+        cursor.execute("DELETE dbo.nama_price_state")
+        connection.commit()
         connection.close()
         yield
     finally:
