@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 import config
+from helper import mellat_test_mode
 from helper.assessment_pricing import PURCHASER_ROLES, nama_price_tiers
 from helper.db.sqlalchemy.models import PaymentAttempt, PaymentVerification, PurchaseOrder
 from helper.db.sqlalchemy.session import create_session, session_scope
@@ -26,19 +27,24 @@ from services.mellat_gateway import (
 )
 from services.payment_foundation import VerifiedPayment
 from services.purchase_orders import (
+    PAYMENT_LOG_ENDPOINT,
     OrderConflictError,
     PaymentInitialization,
     VerifiedPaymentEvidence,
+    claimed_reference,
     confirmed_payment,
     create_payment_attempt,
     create_purchase_order,
     finalize_verified_payment_with_retry,
     get_purchase_order,
+    is_closed_claim,
     payment_transaction_with_retry,
     purchase_order_summaries,
+    record_payment_claim,
     record_payment_initialization,
     record_payment_progress,
     require_current_products,
+    uncertain_payment,
     verified_payment_predicate,
 )
 
@@ -46,14 +52,13 @@ logger = logging.getLogger(__name__)
 
 MAX_ORDER_PAGE = 10_000
 MAX_ORDER_PAGE_SIZE = 50
-PAYMENT_LOG_ENDPOINT = "payment/mellat"
 MELLAT_REDIRECT_HOSTS = {"mellat": {"bpm.shaparak.ir"}}
 
 
 def create_purchase_order_action(request_data, user_info):
     if user_info.get("role") not in PURCHASER_ROLES:
         return error_response("INSERT", "خریدار مجاز نیست.")
-    if config.NAMA_ENABLED and nama_price_tiers() is None:
+    if config.NAMA_ENABLED and not mellat_test_mode.applies() and nama_price_tiers() is None:
         # Old AG/SCL/PSY products are closed at the NAMA cutover; NAMA checkout opens only
         # once the owner configures valid NAMA price tiers (the quote enforces NAMA-only).
         return error_response("INSERT", "قیمت نما هنوز تعیین نشده است؛ خرید نما فعلاً ممکن نیست.")
@@ -173,7 +178,10 @@ def list_purchase_orders_action(request_data, user_info):
 
 
 def resume_purchase_payment_action(request_data, user_info):
-    """Finish an order of this purchaser that the bank has already confirmed. Never starts a payment."""
+    """Finish a confirmed order of this purchaser, or ask the bank again about an uncertain one.
+
+    Never starts a payment.
+    """
     order_id = request_data.get("order_id")
     if not isinstance(order_id, str) or not order_id.strip():
         return error_response("INSERT", "شناسه سفارش معتبر نیست.")
@@ -181,7 +189,7 @@ def resume_purchase_payment_action(request_data, user_info):
     try:
         with session_scope() as session:
             get_purchase_order(session, order_id, user_info)  # ownership
-        payment_status = resume_confirmed_payment(order_id)
+        payment_status = resume_payment(order_id)
         with session_scope() as session:
             data = get_purchase_order(session, order_id, user_info)
         return service_response("INSERT", get_tracking_code(), {**data, "payment_status": payment_status}, "")
@@ -189,23 +197,26 @@ def resume_purchase_payment_action(request_data, user_info):
         return error_response("INSERT", str(exc))
 
 
-def resume_confirmed_payment(order_id: str) -> str:
-    """Continue from the last step the bank confirmed; returns ``paid`` or a pending status.
+def resume_payment(order_id: str) -> str:
+    """Continue from the last recorded step; returns ``paid`` or a pending status.
 
-    Uses only what is recorded: a payment the bank never confirmed to us cannot be resumed.
+    Uses only what is recorded. For an uncertain payment the bank is asked to confirm it again,
+    and only its "0" counts; an order nobody returned from the bank with cannot be resumed.
     """
     with session_scope() as session:
         order = session.execute(select(PurchaseOrder).where(PurchaseOrder.order_id == order_id)).scalars().first()
-        verification = confirmed_payment(session, order_id) if order is not None else None
+        verification = (
+            confirmed_payment(session, order_id) or uncertain_payment(session, order) if order is not None else None
+        )
         if order is not None and order.state == "paid":
             return "paid"
         if order is None or order.state != "pending" or verification is None:
-            raise OrderConflictError("پرداخت تأییدشده‌ای برای تکمیل این سفارش ثبت نشده است.")
+            raise OrderConflictError("پرداختی برای پیگیری یا تکمیل این سفارش ثبت نشده است.")
         payment = _payment_in_progress(
             session,
             order,
             session.get(PaymentAttempt, verification.payment_attempt_id),
-            verification.provider_reference,
+            claimed_reference(verification),
             verification.verification_payload_hash,
         )
     return _complete_payment(payment)
@@ -251,15 +262,19 @@ def _payment_in_progress(session, order, attempt, sale_reference_id, payload_has
 
 
 def _complete_payment(payment: _PaymentInProgress) -> str:
-    """Confirm, settle and allocate, committing each success before the next step.
+    """Record the claim, confirm, settle and allocate, committing each before the next step.
 
     No database lock is held while waiting for the bank. Only the bank's "0" counts as success:
     any other answer, or none, leaves the recorded state as it is for a retry or an operator.
     """
     evidence = payment.evidence
     pending = "settlement_pending" if payment.confirmed else "verification_pending"
-    step = "check_products"
+    step = "record_claim"
     try:
+        if not payment.settled:
+            # First of all, so that no failure below can hide that the purchaser may have paid.
+            payment_transaction_with_retry(create_session, lambda session: record_payment_claim(session, evidence))
+        step = "check_products"
         if payment.closed_reason:
             # Before any bank request: never complete a sale that can't be delivered.
             _report_payment(payment, step, reason=payment.closed_reason)
@@ -385,7 +400,9 @@ def process_mellat_callback(
             }
 
         reference = str(sale_reference_id or "")
-        claims_payment = str(res_code or "") == "0" and reference.isdecimal()
+        claims_payment = (
+            str(res_code or "") == "0" and reference.isascii() and reference.isdecimal() and len(reference) <= 50
+        )
         payload_hash = hashlib.sha256(
             "|".join((ref_id, str(res_code or ""), sale_order_id, reference)).encode("utf-8")
         ).hexdigest()
@@ -393,9 +410,13 @@ def process_mellat_callback(
         recorded = confirmed_payment(session, order.order_id)
         if recorded is not None and order.state == "pending" and not claims_payment:
             return {"status": "settlement_pending", "order_id": order.order_id}
+        closed = session.execute(
+            select(PaymentVerification).where(PaymentVerification.payment_attempt_id == attempt.id)
+        ).scalars().first()
         if (
             order.state != "pending"
             or attempt.state not in {"initialized", "verified"}
+            or is_closed_claim(closed, reference)
             or (
                 recorded is not None
                 and (recorded.payment_attempt_id, recorded.provider_reference) != (attempt.id, reference)
@@ -420,7 +441,8 @@ def process_mellat_callback(
             _report_payment(payment, "callback_conflict", reason=conflict)
         return {"status": "conflict", "order_id": order_id}
     if unpaid:
-        # Reported by the purchaser's browser, so it is only recorded and closes nothing.
+        # Reported by the purchaser's browser, whatever the code: anyone holding the link can post it.
+        # It is only logged. The payment stays open and the account stays blocked.
         _report_payment(payment, "callback_not_paid", bank_code=res_code)
         return {"status": "not_paid", "order_id": order_id}
     return {"status": _complete_payment(payment), "order_id": order_id}

@@ -9,7 +9,7 @@ import logging
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -113,7 +113,7 @@ class Shop:
     def started(self, *items, **kwargs):
         """An order whose purchaser has been sent to the bank: (order_id, attempt pk, RefId)."""
         order_id = self.order(*items, **kwargs)
-        assert self.start(order_id)["tracking_code"]
+        assert self.start(order_id, user_id=kwargs.get("user_id", 41))["tracking_code"]
         with session_scope() as session:
             attempt = session.scalars(select(PaymentAttempt).where(PaymentAttempt.order_id == order_id)).one()
             return order_id, attempt.id, attempt.provider_payment_id
@@ -167,22 +167,13 @@ def books():
         }
 
 
-@pytest.fixture
-def shop(tmp_path, monkeypatch):
-    engine = create_engine(f"sqlite:///{tmp_path / 'shop.db'}", poolclass=NullPool, connect_args={"timeout": 10})
-
-    @event.listens_for(engine, "connect")
-    def _manual_transactions(connection, _record):
-        connection.isolation_level = None
-
-    @event.listens_for(engine, "begin")
-    def _serialize(connection):
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
-
+def open_shop(engine, monkeypatch):
+    """The real routes on ``engine``, whose purchase tables are empty, with a fake bank."""
     monkeypatch.setattr(session_module, "get_engine", lambda: engine)
     monkeypatch.setattr(engine_module, "get_engine", lambda: engine)
     nama_pricing.reset_cache()
-    Base.metadata.create_all(engine)
+    # SQL Server numbers the profiles itself; SQLite can't, because they are not the primary key.
+    by_hand = engine.dialect.name == "sqlite"
     with session_scope() as session:
         session.add_all(
             [
@@ -193,8 +184,8 @@ def shop(tmp_path, monkeypatch):
         session.flush()
         session.add_all(
             [
-                Institute(user_id=41, ins_id=1041, name="Synthetic institute"),
-                School(user_id=42, sch_id=1042, name="Synthetic school"),
+                Institute(user_id=41, name="Synthetic institute", **({"ins_id": 1041} if by_hand else {})),
+                School(user_id=42, name="Synthetic school", **({"sch_id": 1042} if by_hand else {})),
                 *(Token(token=token, user_id=user_id) for user_id, token in TOKENS.items()),
             ]
         )
@@ -207,6 +198,7 @@ def shop(tmp_path, monkeypatch):
         "MELLAT_TERMINAL_ID": "1",
         "MELLAT_CALLBACK_URL": "https://api.example.test/ag_api/payment/mellat/callback",
         "MELLAT_RETURN_URL": "https://app.example.test/payment/result",
+        "DB_DATABASE": "SYNTHETIC",  # on the real test database only the restricted test may use the bank
         "NAMA_ENABLED": False,
         "NAMA_PRICE_TIERS": ((1, 1000),),
     }.items():
@@ -214,13 +206,30 @@ def shop(tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(actions.router)
     app.include_router(payments.router)
-    yield Shop(TestClient(app), bank)
+    return Shop(TestClient(app), bank)
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'shop.db'}", poolclass=NullPool, connect_args={"timeout": 10})
+
+    @event.listens_for(engine, "connect")
+    def _manual_transactions(connection, _record):
+        connection.isolation_level = None
+
+    @event.listens_for(engine, "begin")
+    def _serialize(connection):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+    Base.metadata.create_all(engine)
+    yield open_shop(engine, monkeypatch)
     nama_pricing.reset_cache()
     engine.dispose()
 
 
 PAID_AG = {"capacity": {"AG": 20}, "logs": 1, "allocations": 1, "verifications": ["700001"]}
 UNTOUCHED = {"capacity": {}, "logs": 0, "allocations": 0, "verifications": []}
+CLAIMED = {**UNTOUCHED, "verifications": ["claim:1:700001"]}  # the bank has not confirmed it
 
 
 def assert_books(expected, order_id, state):
@@ -278,7 +287,7 @@ def test_flag_change_before_the_callback_never_settles(shop, monkeypatch, before
     monkeypatch.setattr(config, "NAMA_ENABLED", not before)
     assert shop.callback(attempt, ref) == ("verification_pending", order_id)
     assert shop.bank.calls == []
-    assert_books(UNTOUCHED, order_id, "pending")
+    assert_books(CLAIMED, order_id, "pending")
     assert reports() == ["check_products"]
     # Nothing was given up: with the flag back, the same callback completes the order.
     monkeypatch.setattr(config, "NAMA_ENABLED", before)
@@ -339,19 +348,22 @@ def test_settlement_outage_resumes_from_the_recorded_confirmation(shop):
     assert_books(PAID_AG, order_id, "paid")
 
 
-def test_verification_outage_records_nothing_and_the_callback_can_repeat(shop):
+def test_verification_outage_can_be_asked_again_by_the_purchaser(shop):
     order_id, attempt, ref = shop.started(AG)
     shop.bank.on["verify"] = ["unreachable"]
     assert shop.callback(attempt, ref) == ("verification_pending", order_id)
-    assert_books(UNTOUCHED, order_id, "pending")
-    assert shop.call("ag_resume_purchase_payment", {"order_id": order_id})["tracking_code"] is None
+    assert_books(CLAIMED, order_id, "pending")
+    shop.bank.on["verify"] = ["unreachable"]
+    assert resume(shop, order_id)["payment_status"] == "verification_pending"
+    assert_books(CLAIMED, order_id, "pending")
     shop.bank.on.clear()
-    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert resume(shop, order_id)["payment_status"] == "paid"
+    assert_books(PAID_AG, order_id, "paid")
 
 
 @pytest.mark.parametrize(
     ("step", "status", "state", "code"),
-    [("verify", "verification_pending", [], "43"), ("settle", "settlement_pending", ["700001"], "45")],
+    [("verify", "verification_pending", ["claim:1:700001"], "43"), ("settle", "settlement_pending", ["700001"], "45")],
 )
 def test_lost_bank_answer_is_left_for_an_operator(shop, step, status, state, code):
     """The bank did the work but its answer was lost: a repeat gets a non-zero code, which is not success."""
@@ -454,18 +466,18 @@ def test_unpaid_return_keeps_the_same_attempt_payable(shop):
     assert shop.callback(attempt, ref, reference=None, code="17") == ("not_paid", order_id)
     assert shop.bank.calls == []
     assert_books(UNTOUCHED, order_id, "pending")
-    assert shop.start(order_id, key="pay-2")["tracking_code"] is None
-    assert shop.start(order_id)["tracking_code"]
+    for key in ("pay-1", "pay-2"):
+        assert link(shop.start(order_id, key=key)).endswith(ref)
+    assert shop.bank.issued == 1
     assert shop.callback(attempt, ref) == ("paid", order_id)
 
 
-def test_expired_order_cannot_start_again_but_a_confirmed_payment_still_counts(shop):
-    order_id, attempt, ref = shop.started(AG)
+def test_expired_order_cannot_be_started(shop):
+    order_id = shop.order(AG)
     with session_scope() as session:
         session.scalars(select(PurchaseOrder)).one().expires_at = datetime(2026, 1, 1)
     assert shop.start(order_id)["tracking_code"] is None
-    assert books()["orders"][order_id] == "pending"
-    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert (shop.bank.issued, books()["orders"][order_id]) == (0, "draft")
 
 
 def test_payment_for_a_canceled_order_is_reported_and_not_settled(shop):
@@ -508,6 +520,8 @@ def test_purchaser_finds_only_their_own_orders(shop):
         "expires_at",
         "paid_at",
         "payment_confirmed",
+        "payment_uncertain",
+        "payment_open",
         "items",
     }
     assert [order["order_id"] for order in listed(open_only=True)["response"]["data"]["orders"]] == [second]
@@ -536,7 +550,9 @@ def test_another_account_cannot_read_pay_or_resume_the_order(shop, monkeypatch):
 
 def test_operator_list_shows_how_far_each_payment_got(shop, capsys):
     order_id, attempt, ref = shop.started(AG)
-    assert [row["step"] for row in mellat_payments.unfinished_payments()] == ["no confirmation from the bank"]
+    assert [row["step"] for row in mellat_payments.unfinished_payments()] == [
+        "bank page open, the account can only continue this order"
+    ]
     assert mellat_payments.main(["--resume", order_id]) == 1
     shop.bank.on["settle"] = "61"
     shop.callback(attempt, ref)
@@ -580,12 +596,14 @@ def test_unpaid_return_and_refused_start_are_recorded(shop, monkeypatch):
     order_id, attempt, ref = shop.started(AG)
     shop.callback(attempt, ref, reference=None, code="17")
     assert events() == [("callback_not_paid", "17")]
+    assert next_steps() == ["WAIT"]
+    release(order_id)
     assert next_steps() == ["NONE"]
 
     second = shop.order(SCL, key="order-2")
     monkeypatch.setattr(shop.bank, "bpPayRequest", lambda **_kwargs: "421")
     assert shop.start(second)["tracking_code"] is None
-    assert events()[1:] == [("bank_start", "421")]
+    assert events()[1:] == [("operator_not_paid", None), ("bank_start", "421")]
     assert books()["orders"][second] == "draft"
 
 
@@ -621,7 +639,7 @@ def test_concurrent_retries_settle_and_allocate_once(shop):
         barrier.wait(timeout=10)
         if index % 2:
             return shop.callback(attempt, ref)[0]
-        return purchase_gateway.resume_confirmed_payment(order_id)
+        return purchase_gateway.resume_payment(order_id)
 
     with ThreadPoolExecutor(6) as pool:
         answers = list(pool.map(retry, range(6)))
@@ -629,6 +647,611 @@ def test_concurrent_retries_settle_and_allocate_once(shop):
     assert set(answers) <= {"paid", "settlement_pending"}
     assert_books(PAID_AG, order_id, "paid")
     assert next_steps() == []
+
+
+# --------------------------------------------------------------------------- uncertain payments
+
+UNCERTAIN = "نامشخص است"
+CONFIRMED = "تأیید شده"
+
+
+def resume(shop, order_id, user_id=41):
+    return shop.call("ag_resume_purchase_payment", {"order_id": order_id}, user_id)["response"]["data"]
+
+
+def states(shop, order_id):
+    """(state, confirmed, uncertain) from the order itself, which must agree with the list."""
+    order = shop.read(order_id)["response"]["data"]
+    listed = shop.call("ag_list_purchase_orders", {}, 41, "select_request")["response"]["data"]["orders"]
+    listed = next(row for row in listed if row["order_id"] == order_id)
+    answers = [(row["state"], row["payment_confirmed"], row["payment_uncertain"]) for row in (order, listed)]
+    assert answers[0] == answers[1]
+    return answers[0]
+
+
+def unclear(shop, step="verify", behaviour="answer lost", **kwargs):
+    order_id, attempt, ref = shop.started(AG, **kwargs)
+    shop.bank.on[step] = [behaviour]
+    shop.callback(attempt, ref)
+    shop.bank.on.clear()
+    return order_id, attempt, ref
+
+
+def age_payments(minutes=31):
+    with session_scope() as session:
+        for row in session.scalars(select(PaymentVerification)):
+            row.edited_time -= timedelta(minutes=minutes)
+
+
+def review(finding, order_id, *extra, apply=True):
+    who = ["--operator", "Synthetic Operator", "--note", "seen in the panel"]
+    return mellat_payments.main([f"--{finding}", order_id, *who, *extra, *(["--apply"] if apply else [])])
+
+
+def release(order_id):
+    """An operator looked it up half an hour later and found no payment."""
+    earlier = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=31)
+    with session_scope() as session:
+        for table in (PaymentAttempt, PaymentVerification):
+            for row in session.scalars(select(table).where(table.order_id == order_id)):
+                row.edited_time = earlier
+    assert review("not-paid", order_id) == 0
+
+
+PANEL = ("--bank-reference", "700001")
+
+
+def panel(order_id):
+    with session_scope() as session:
+        total = session.scalar(select(PurchaseOrder.total_amount_toman).where(PurchaseOrder.order_id == order_id))
+    return (*PANEL, "--amount-rial", str(total * 10))
+
+
+@pytest.mark.parametrize(
+    ("step", "behaviour", "expected", "message"),
+    [
+        ("verify", "answer lost", ("pending", False, True), UNCERTAIN),
+        ("verify", "unreachable", ("pending", False, True), UNCERTAIN),
+        ("verify", "43", ("pending", False, True), UNCERTAIN),
+        ("verify", "61", ("pending", False, True), UNCERTAIN),
+        ("settle", "answer lost", ("pending", True, False), CONFIRMED),
+        ("settle", "45", ("pending", True, False), CONFIRMED),
+    ],
+)
+def test_unclear_payment_blocks_every_new_payment_of_the_account(shop, step, behaviour, expected, message):
+    # Other tabs: two orders, one released after its bank page was opened, exist before this becomes unclear.
+    drafted = shop.order(SCL, key="tab-3")
+    linked, _attempt, _ref = shop.started(SCL, key="tab-2")
+    release(linked)
+    order_id, _attempt, _ref = unclear(shop, step, behaviour)
+    assert states(shop, order_id) == expected
+    issued, before = shop.bank.issued, books()
+
+    refused = [
+        shop.call("ag_create_purchase_order", {"items": [SCL], "idempotency_key": "after"}),
+        shop.start(drafted),
+        shop.start(linked),  # not even the link it already had
+        shop.start(linked, key="pay-2"),
+        shop.start(order_id),
+        shop.start(order_id, key="pay-2"),
+    ]
+    for answer in refused:
+        assert answer["tracking_code"] is None
+        assert message in answer["error"] and "دوباره پرداخت نکنید" in answer["error"]
+    assert shop.bank.issued == issued
+    assert books() == before
+    assert before["allocations"] == 0
+
+
+def test_signing_in_again_does_not_lift_the_block(shop, monkeypatch):
+    unclear(shop)
+    with session_scope() as session:
+        session.query(Token).filter(Token.user_id == 41).delete()
+        session.add(Token(token="synthetic-new-session", user_id=41))
+    monkeypatch.setitem(TOKENS, 41, "synthetic-new-session")
+    answer = shop.call("ag_create_purchase_order", {"items": [SCL], "idempotency_key": "new-session"})
+    assert UNCERTAIN in answer["error"]
+
+
+def test_repeating_the_create_request_returns_the_same_order(shop):
+    order_id, _attempt, _ref = unclear(shop)
+    assert shop.order(AG, key="order-1") == order_id
+    assert states(shop, order_id) == ("pending", False, True)
+
+
+def test_another_account_is_neither_blocked_nor_shown_the_payment(shop):
+    order_id, _attempt, _ref = unclear(shop)
+    foreign, attempt, ref = shop.started(SCL, key="own", user_id=42)
+    assert shop.callback(attempt, ref, reference="700009") == ("paid", foreign)
+    assert shop.read(order_id, 42)["tracking_code"] is None
+    before, calls = books(), list(shop.bank.calls)
+    assert shop.call("ag_resume_purchase_payment", {"order_id": order_id}, 42)["tracking_code"] is None
+    assert (books(), shop.bank.calls) == (before, calls)
+
+
+def test_an_unproven_reference_never_occupies_another_payment(shop):
+    """A purchaser can post any reference for their own attempt; that must not block its real owner."""
+    order_id, attempt, ref = shop.started(AG)
+    shop.bank.on["verify"] = ["61"]
+    shop.callback(attempt, ref, reference="700009")
+    foreign, attempt, ref = shop.started(SCL, key="own", user_id=42)
+    assert shop.callback(attempt, ref, reference="700009") == ("paid", foreign)
+    assert states(shop, order_id) == ("pending", False, True)
+
+
+@pytest.mark.parametrize("reference", ["۷۰۰۰۰۱", "7" * 51, "7:1"])
+def test_unreadable_reference_is_not_a_claim(shop, reference):
+    order_id, attempt, ref = shop.started(AG)
+    assert shop.callback(attempt, ref, reference=reference) == ("not_paid", order_id)
+    assert_books(UNTOUCHED, order_id, "pending")
+
+
+def test_drafts_and_released_orders_do_not_block(shop):
+    shop.order(SCL, key="draft")
+    first, _attempt, _ref = shop.started(AG)
+    release(first)
+    assert states(shop, first) == ("pending", False, False)
+    second, attempt, ref = shop.started(SCL, key="order-2")
+    assert shop.callback(attempt, ref) == ("paid", second)
+
+
+def test_the_claim_survives_a_crash_while_the_bank_is_asked(shop, monkeypatch):
+    draft = shop.order(SCL, key="tab-2")
+    order_id, attempt, ref = shop.started(AG)
+
+    def dying(*_args):
+        raise Crash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(purchase_gateway, "verify_payment", dying)
+        with pytest.raises(Crash):
+            purchase_gateway.process_mellat_callback(
+                ref_id=ref, res_code="0", sale_order_id=str(attempt), sale_reference_id="700001"
+            )
+    assert states(shop, order_id) == ("pending", False, True)
+    assert next_steps() == ["OPERATOR REVIEW"]  # although nothing could be logged
+    assert UNCERTAIN in shop.start(draft)["error"]
+
+
+def test_the_bank_is_not_asked_when_the_claim_cannot_be_recorded(shop, monkeypatch):
+    order_id, attempt, ref = shop.started(AG)
+    with monkeypatch.context() as patch:
+        patch.setattr(purchase_gateway, "record_payment_claim", lambda *_args: 1 / 0)
+        assert shop.callback(attempt, ref) == ("verification_pending", order_id)
+    assert shop.bank.calls == []
+    assert shop.callback(attempt, ref) == ("paid", order_id)
+
+
+def test_starts_racing_an_unclear_callback_never_pay_after_it(shop):
+    """A released payment turns out to be paid while four tabs start new ones."""
+    drafts = [shop.order(SCL, key=f"tab-{index}") for index in range(4)]
+    order_id, attempt, ref = shop.started(AG)
+    release(order_id)
+    shop.bank.on["verify"] = "61"
+    barrier = threading.Barrier(5)
+
+    def go(draft):
+        barrier.wait(timeout=10)
+        return shop.callback(attempt, ref) if draft is None else shop.start(draft)
+
+    with ThreadPoolExecutor(5) as pool:
+        answers = list(pool.map(go, [None, *drafts]))
+    assert answers[0] == ("verification_pending", order_id)
+    assert sum(bool(answer["tracking_code"]) for answer in answers[1:]) <= 1
+    assert shop.bank.issued <= 2
+    for draft in drafts:
+        assert UNCERTAIN in shop.start(draft)["error"]
+    assert_books({"allocations": 0, "capacity": {}}, order_id, "pending")
+
+
+# --------------------------------------------------------------------------- one open bank page per account
+
+OPEN = "صفحه پرداخت سفارش دیگری"
+
+
+def link(answer):
+    return answer["response"]["data"]["redirect_url"]
+
+
+def is_open(shop, order_id):
+    assert states(shop, order_id) == ("pending", False, False)
+    order = shop.read(order_id)["response"]["data"]
+    listed = shop.call("ag_list_purchase_orders", {"open_only": True}, 41, "select_request")["response"]["data"]
+    assert [row["payment_open"] for row in listed["orders"] if row["order_id"] == order_id] == [order["payment_open"]]
+    return order["payment_open"]
+
+
+def age_links(**ago):
+    with session_scope() as session:
+        for row in session.scalars(select(PaymentAttempt)):
+            row.edited_time = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(**ago)
+        for row in session.scalars(select(PurchaseOrder)):
+            row.expires_at = datetime(2026, 1, 1)
+
+
+def test_a_second_bank_page_cannot_be_opened_however_old_the_first_is(shop):
+    draft = shop.order(SCL, key="tab-2")
+    order_id, _attempt, _ref = shop.started(AG)
+    for _ in range(2):
+        assert is_open(shop, order_id)
+        assert OPEN in shop.start(draft)["error"]
+        assert OPEN in shop.call("ag_create_purchase_order", {"items": [SCL], "idempotency_key": "new"})["error"]
+        age_links(days=400)
+    assert shop.bank.issued == 1
+    assert books()["orders"][draft] == "draft"
+
+
+def test_only_one_of_many_concurrent_starts_gets_a_bank_page(shop):
+    drafts = [shop.order(SCL, key=f"tab-{index}") for index in range(5)]
+    barrier = threading.Barrier(5)
+
+    def go(draft):
+        barrier.wait(timeout=10)
+        return shop.start(draft)
+
+    with ThreadPoolExecutor(5) as pool:
+        answers = list(pool.map(go, drafts))
+    assert sum(bool(answer["tracking_code"]) for answer in answers) == 1
+    assert all(OPEN in answer["error"] for answer in answers if not answer["tracking_code"])
+    assert shop.bank.issued == 1
+
+
+def test_the_open_payment_can_be_continued_from_another_tab_even_after_the_order_expired(shop):
+    order_id, attempt, ref = shop.started(AG)
+    assert link(shop.start(order_id, key="another-tab")).endswith(ref)
+    age_links(days=2)
+    assert link(shop.start(order_id, key="after-expiry")).endswith(ref)
+    assert (shop.bank.issued, books()["attempts"]) == (1, {attempt: "initialized"})
+    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert_books(PAID_AG, order_id, "paid")
+
+
+def test_concurrent_starts_of_one_order_share_its_bank_page(shop):
+    order_id = shop.order(AG)
+    with ThreadPoolExecutor(5) as pool:
+        links = {link(answer) for answer in pool.map(lambda key: shop.start(order_id, key=f"tab-{key}"), range(5))}
+    assert (len(links), shop.bank.issued) == (1, 1)
+
+
+def forge_unpaid(shop, attempt, ref, code="17"):
+    """Anyone who has seen the bank link can post this; it carries no session and no proof."""
+    return shop.callback(attempt, ref, reference=None, code=code)
+
+
+def test_a_forged_cancellation_changes_nothing(shop):
+    draft = shop.order(SCL, key="tab-2")
+    order_id, attempt, ref = shop.started(AG)
+    before = books()
+    for _ in range(3):
+        assert forge_unpaid(shop, attempt, ref) == ("not_paid", order_id)
+        assert is_open(shop, order_id)
+        assert OPEN in shop.start(draft)["error"]
+        assert OPEN in shop.call("ag_create_purchase_order", {"items": [SCL], "idempotency_key": "new"})["error"]
+        age_links(days=2)
+    assert (books(), shop.bank.issued, shop.bank.calls) == (before, 1, [])
+    assert next_steps() == ["OPERATOR REVIEW"]
+    # The same order continues with the same link, and its payment counts.
+    assert link(shop.start(order_id, key="another-tab")).endswith(ref)
+    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert forge_unpaid(shop, attempt, ref) == ("conflict", order_id)
+    assert_books(PAID_AG, order_id, "paid")
+
+
+def test_a_forged_cancellation_does_not_shorten_the_operators_wait(shop):
+    order_id, attempt, ref = shop.started(AG)
+    forge_unpaid(shop, attempt, ref)
+    assert review("not-paid", order_id) == 1
+    assert is_open(shop, order_id)
+
+
+def test_forged_cancellations_racing_new_orders_from_several_browsers_free_nothing(shop, monkeypatch):
+    """An account has one token, shared by its browsers and replaced after signing out."""
+    drafts = [shop.order(SCL, key=f"tab-{index}") for index in range(4)]
+    order_id, attempt, ref = shop.started(AG)
+
+    def race():
+        barrier = threading.Barrier(8)
+
+        def go(index):
+            browser = Shop(TestClient(shop.client.app), shop.bank)
+            barrier.wait(timeout=10)
+            return forge_unpaid(browser, attempt, ref) if index % 2 else browser.start(drafts[index // 2])
+
+        with ThreadPoolExecutor(8) as pool:
+            answers = list(pool.map(go, range(8)))
+        assert answers[1::2] == [("not_paid", order_id)] * 4
+        assert all(answer["tracking_code"] is None and OPEN in answer["error"] for answer in answers[::2])
+        assert shop.bank.issued == 1
+        assert is_open(shop, order_id)
+
+    race()
+    with session_scope() as session:
+        session.query(Token).filter(Token.user_id == 41).delete()
+        session.add(Token(token="synthetic-new-session", user_id=41))
+    monkeypatch.setitem(TOKENS, 41, "synthetic-new-session")
+    race()
+
+
+def test_a_forged_cancellation_racing_the_real_payment_does_not_lose_it(shop):
+    order_id, attempt, ref = shop.started(AG)
+    barrier = threading.Barrier(6)
+
+    def go(index):
+        barrier.wait(timeout=10)
+        return forge_unpaid(shop, attempt, ref) if index else shop.callback(attempt, ref)
+
+    with ThreadPoolExecutor(6) as pool:
+        assert list(pool.map(go, range(6)))[0] == ("paid", order_id)
+    assert_books(PAID_AG, order_id, "paid")
+
+
+def test_a_forged_reference_neither_blocks_the_operator_nor_loses_the_payment(shop):
+    """The posted reference was wrong. The panel's own one is accepted with the bank order id."""
+    order_id, attempt, ref = shop.started(AG)
+    shop.bank.on["verify"] = ["61"]
+    shop.callback(attempt, ref, reference="999999")
+    extra = panel(order_id)
+    before = books()
+    assert review("paid", order_id, *extra) == 1
+    assert review("paid", order_id, *extra, "--bank-order-id", str(attempt + 1)) == 1
+    assert books() == before
+    assert review("paid", order_id, *extra, "--bank-order-id", str(attempt)) == 0
+    assert_books(PAID_AG, order_id, "paid")
+
+
+@pytest.mark.parametrize(
+    ("code", "reference"),
+    [
+        ("17", None),
+        ("17", "700001"),
+        ("34", None),
+        ("11", "700001"),
+        ("", None),
+        ("017", None),
+        ("0", None),
+        ("0", "7" * 51),
+    ],
+)
+def test_other_returns_do_not_prove_that_nothing_was_paid(shop, code, reference):
+    draft = shop.order(SCL, key="tab-2")
+    order_id, attempt, ref = shop.started(AG)
+    assert shop.callback(attempt, ref, reference=reference, code=code) == ("not_paid", order_id)
+    assert is_open(shop, order_id)
+    assert OPEN in shop.start(draft)["error"]
+    age_links(minutes=31)
+    assert "proves nothing" in mellat_payments.unfinished_payments()[0]["next"]
+
+
+def test_a_late_payment_after_an_operators_release_is_completed_as_well(shop, capsys):
+    """The residual risk: a release can't revoke the bank link, so both pages can be paid."""
+    draft = shop.order(SCL, key="tab-2")
+    first, attempt, ref = shop.started(AG)
+    release(first)
+    assert "Whether the old bank link can still be paid is not known" in capsys.readouterr().out
+    assert shop.start(draft)["tracking_code"]
+    assert shop.callback(attempt, ref) == ("paid", first)
+    second = next(pk for pk in books()["attempts"] if pk != attempt)
+    assert shop.callback(second, "REF2", reference="700002") == ("paid", draft)
+    assert books()["capacity"] == {"AG": 20, "SCL": 10}
+
+
+def test_a_released_order_is_not_sent_to_the_bank_again(shop):
+    order_id, _attempt, _ref = shop.started(AG)
+    release(order_id)
+    for key in ("pay-1", "pay-2"):
+        assert "سفارش تازه" in shop.start(order_id, key=key)["error"]
+    assert (shop.bank.issued, is_open(shop, order_id)) == (1, False)
+
+
+def test_an_open_page_does_not_block_another_account(shop):
+    shop.started(AG)
+    foreign, _attempt, _ref = shop.started(AG, user_id=42)
+    assert foreign
+
+
+# --------------------------------------------------------------------------- the purchaser never returned
+
+
+def test_never_returned_and_not_paid_frees_the_account_but_keeps_a_late_payment(shop):
+    draft = shop.order(SCL, key="tab-2")
+    order_id, attempt, ref = shop.started(AG)
+    assert next_steps() == ["WAIT"]
+    assert review("not-paid", order_id) == 1
+    age_links(minutes=31)
+    assert next_steps() == ["OPERATOR REVIEW"]
+    assert mellat_payments.main(["--resume", order_id]) == 1
+    assert review("not-paid", order_id) == 0
+    assert (next_steps(), is_open(shop, order_id)) == (["NONE"], False)
+    assert review("not-paid", order_id) == 1  # already closed
+    assert shop.start(order_id)["tracking_code"] is None  # expired
+    assert shop.start(draft)["tracking_code"] is None  # expired as well
+    assert shop.started(SCL, key="order-3")[0]
+    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert_books(PAID_AG, order_id, "paid")
+
+
+def test_opening_the_page_again_restarts_the_waiting_time(shop):
+    order_id, _attempt, _ref = shop.started(AG)
+    age_links(minutes=31)
+    assert shop.start(order_id)["tracking_code"]
+    assert review("not-paid", order_id) == 1
+
+
+@pytest.mark.parametrize(
+    ("finding", "calls"), [("paid", ["verify", "settle"]), ("verified", ["settle"]), ("settled", [])]
+)
+def test_never_returned_but_paid_is_completed_from_the_panel_reference(shop, finding, calls):
+    order_id, attempt, ref = shop.started(AG)
+    extra = (*panel(order_id), "--bank-order-id", str(attempt))
+    before = books()
+    assert review(finding, order_id, *extra, apply=False) == 0
+    assert books() == before
+    assert review(finding, order_id, *extra) == 0
+    assert shop.bank.calls == calls
+    assert_books(PAID_AG, order_id, "paid")
+    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert_books(PAID_AG, order_id, "paid")
+
+
+@pytest.mark.parametrize("code", ["43", "61", "unreachable"])
+def test_a_panel_reference_the_bank_does_not_confirm_stays_uncertain(shop, code):
+    order_id, attempt, _ref = shop.started(AG)
+    shop.bank.on["verify"] = code
+    assert review("paid", order_id, *panel(order_id), "--bank-order-id", str(attempt)) == 1
+    assert states(shop, order_id) == ("pending", False, True)
+    assert books()["allocations"] == 0
+    assert review("paid", order_id, *panel(order_id), "--bank-order-id", str(attempt)) == 1
+    assert states(shop, order_id) == ("pending", False, True)
+
+
+@pytest.mark.parametrize("finding", ["paid", "verified", "settled"])
+def test_panel_data_must_belong_to_the_open_payment(shop, finding):
+    order_id, attempt, _ref = shop.started(AG)
+    good = {"--bank-reference": "700001", "--amount-rial": panel(order_id)[-1], "--bank-order-id": str(attempt)}
+    before = books()
+    for name, wrong in (
+        ("--bank-order-id", str(attempt + 1)),
+        ("--bank-order-id", None),
+        ("--amount-rial", "1"),
+        ("--bank-reference", None),
+    ):
+        values = {**good, name: wrong}
+        extra = [part for key, value in values.items() if value is not None for part in (key, value)]
+        assert review(finding, order_id, *extra) == 1
+    assert books() == before
+    assert (shop.bank.calls, is_open(shop, order_id)) == ([], True)
+
+
+# --------------------------------------------------------------------------- operator findings
+
+
+@pytest.mark.parametrize("step", ["verify", "settle"])
+def test_operator_confirms_a_settled_payment_once(shop, step, capsys):
+    draft = shop.order(SCL, key="tab-2")
+    order_id, attempt, ref = unclear(shop, step)
+    before = books()
+    assert review("settled", order_id, *panel(order_id), apply=False) == 0
+    assert "nothing changed" in capsys.readouterr().out
+    assert books() == before
+
+    shop.bank.calls.clear()
+    assert review("settled", order_id, *panel(order_id)) == 0
+    assert shop.bank.calls == []
+    assert_books(PAID_AG, order_id, "paid")
+    assert review("settled", order_id, *panel(order_id)) == 1
+    assert shop.callback(attempt, ref) == ("paid", order_id)
+    assert_books(PAID_AG, order_id, "paid")
+    assert shop.start(draft)["tracking_code"]
+    with session_scope() as session:
+        audit = session.scalars(select(ApiLog).where(ApiLog.func_name == "operator_settled")).one()
+        assert (audit.user_id, audit.error_p) == (41, "seen in the panel")
+        assert json.loads(audit.data)["operator"] == "Synthetic Operator"
+        assert "700001" not in audit.data
+
+
+def test_operator_confirms_a_verified_payment_and_the_bank_settles_it(shop):
+    order_id, _attempt, _ref = unclear(shop)
+    shop.bank.calls.clear()
+    shop.bank.on["settle"] = ["unreachable"]
+    assert review("verified", order_id, *panel(order_id)) == 1
+    assert states(shop, order_id) == ("pending", True, False)
+    assert mellat_payments.main(["--resume", order_id]) == 0
+    assert shop.bank.calls == ["settle", "settle"]
+    assert_books(PAID_AG, order_id, "paid")
+
+
+@pytest.mark.parametrize("step", ["verify", "settle"])
+def test_operator_finds_it_was_not_paid_and_the_account_can_pay_again(shop, step):
+    order_id, attempt, ref = unclear(shop, step, "61")
+    assert review("not-paid", order_id) == 1  # an answer may still be on its way
+    assert states(shop, order_id) != ("pending", False, False)
+    age_payments()
+    assert review("not-paid", order_id) == 0
+    assert states(shop, order_id) == ("pending", False, False)
+    assert next_steps() == ["NONE"]
+    # Reloading the old return page can neither revive the payment nor block the account again.
+    shop.bank.calls.clear()
+    assert shop.callback(attempt, ref) == ("conflict", order_id)
+    assert shop.bank.calls == []
+    assert shop.call("ag_resume_purchase_payment", {"order_id": order_id})["tracking_code"] is None
+    second, attempt, ref = shop.started(SCL, key="order-2")
+    assert shop.callback(attempt, ref, reference="700002") == ("paid", second)
+    assert books()["capacity"] == {"SCL": 10}
+
+
+@pytest.mark.parametrize("step", ["verify", "settle"])
+def test_another_payment_on_a_released_link_is_not_lost(shop, step):
+    """What the operator closed was one payment, perhaps a forged one. The link itself may still work."""
+    order_id, attempt, ref = unclear(shop, step, "61")
+    release(order_id)
+    shop.bank.on["verify"] = ["unreachable"]
+    assert shop.callback(attempt, ref, reference="700005") == ("verification_pending", order_id)
+    assert states(shop, order_id) == ("pending", False, True)
+    assert UNCERTAIN in shop.call("ag_create_purchase_order", {"items": [SCL], "idempotency_key": "n"})["error"]
+    assert shop.callback(attempt, ref, reference="700005") == ("paid", order_id)
+    assert_books({**PAID_AG, "verifications": ["700005"]}, order_id, "paid")
+
+
+def test_asking_the_bank_again_restarts_the_waiting_time(shop):
+    order_id, attempt, ref = unclear(shop)
+    age_payments()
+    shop.bank.on["verify"] = ["unreachable"]
+    shop.callback(attempt, ref)
+    assert review("not-paid", order_id) == 1
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        (),
+        PANEL,
+        (*PANEL, "--amount-rial", "1"),
+        ("--bank-reference", "700002", "--amount-rial", "right"),
+    ],
+)
+@pytest.mark.parametrize("finding", ["settled", "verified"])
+def test_operator_finding_must_match_the_order(shop, finding, extra):
+    order_id, _attempt, _ref = unclear(shop)
+    extra = [panel(order_id)[-1] if value == "right" else value for value in extra]
+    before = books()
+    assert review(finding, order_id, *extra) == 1
+    assert books() == before
+    assert reports() == ["bank_verify"]
+
+
+def test_operator_finding_needs_a_name_a_note_and_an_unclear_payment(shop):
+    order_id, attempt, ref = shop.started(AG)
+    assert review("not-paid", shop.order(AG, key="order-1")) == 1  # the purchaser may still be paying
+    shop.bank.on["verify"] = ["61"]
+    shop.callback(attempt, ref)
+    age_payments()
+    assert mellat_payments.main(["--not-paid", order_id, "--apply"]) == 1
+    assert mellat_payments.main(["--not-paid", order_id, "--operator", "x", "--note", " ", "--apply"]) == 1
+    assert states(shop, order_id) == ("pending", False, True)
+
+
+def test_a_recorded_settlement_cannot_be_declared_unpaid(shop, monkeypatch):
+    order_id, attempt, ref = shop.started(AG)
+    with monkeypatch.context() as patch:
+        patch.setattr(purchase_orders, "_locked_capacity", lambda *_args: 1 / 0)
+        shop.callback(attempt, ref)
+    age_payments()
+    assert review("not-paid", order_id) == 1
+    assert mellat_payments.main(["--resume", order_id]) == 0
+
+
+def test_operator_and_callback_finish_the_same_payment_once(shop):
+    order_id, attempt, ref = unclear(shop)
+    extra = panel(order_id)
+    barrier = threading.Barrier(6)
+
+    def go(index):
+        barrier.wait(timeout=10)
+        return review("settled", order_id, *extra) if index % 2 else shop.callback(attempt, ref)
+
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(go, range(6)))
+    assert_books(PAID_AG, order_id, "paid")
 
 
 # --------------------------------------------------------------------------- cleanup assessment

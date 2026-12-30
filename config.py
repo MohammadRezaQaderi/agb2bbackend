@@ -22,6 +22,7 @@ deployment environments without changing code.
 
 APP_ENV = os.getenv("AG_ENV", os.getenv("ENV", os.getenv("NODE_ENV", "development"))).strip().lower()
 IS_PRODUCTION = APP_ENV in {"prod", "production"}
+ENV_IS_EXPLICIT = bool(os.getenv("AG_ENV", "").strip())
 
 
 def _env(name: str, default: str = "", *, required_in_prod: bool = False) -> str:
@@ -195,6 +196,11 @@ MELLAT_RETURN_URL = _env(
     "",
     required_in_prod=MELLAT_ENABLED,
 )
+
+# Restricted real-payment test on the test site (helper/mellat_test_mode.py). The raw values are checked
+# there; anything missing or invalid keeps payment closed. Never log or print the phone numbers.
+MELLAT_TEST_MODE = _env("AG_MELLAT_TEST_MODE", "")
+MELLAT_TEST_PHONES = _env("AG_MELLAT_TEST_PHONES", "")
 
 # NAMA unified product. Off until the coordinated cutover: the NAMA tables may exist, but
 # signup, access changes, purchases and the NAMA actions keep the legacy behaviour until

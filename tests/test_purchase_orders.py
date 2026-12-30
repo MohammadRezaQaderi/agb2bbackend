@@ -641,10 +641,13 @@ def test_duplicate_verified_callback_is_idempotent_and_cannot_double_allocate(se
         ).attempt_id
         == attempt.attempt_id
     )
-    with pytest.raises(purchase_orders.OrderConflictError):
+    # Another tab continues the one payment there is.
+    assert (
         purchase_orders.create_payment_attempt(
             session, order.order_id, purchaser(), "second-active-attempt", now=datetime(2026, 1, 1)
         )
+        is attempt
+    )
     proof = evidence(order, attempt)
     purchase_orders.finalize_verified_payment(session, proof)
     purchase_orders.finalize_verified_payment(session, proof)

@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 
 import helper.api_metrics as api_metrics
+from helper import mellat_test_mode
 from routers.actions import router as actions_router
 from routers.files import router as files_router
 from routers.games import router as games_router
@@ -22,6 +23,12 @@ def _nama_readiness_gate() -> None:
     from helper.db.sqlalchemy import session as db_session
 
     nama_attempts.require_ready(db_session.get_engine)
+
+
+@app.on_event("startup")
+def _mellat_test_mode_status() -> None:
+    mellat_test_mode.log_status()
+
 
 app.middleware("http")(api_metrics.prometheus_http_middleware)
 app.include_router(actions_router)
